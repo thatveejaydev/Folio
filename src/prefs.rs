@@ -118,6 +118,20 @@ impl SessionTab {
     }
 }
 
+/// Something opened from the search palette (shown when the palette opens empty).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentLaunch {
+    pub key: String,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    /// Set for apps (`shell:AppsFolder` parsing name).
+    pub app_id: Option<String>,
+    pub is_dir: bool,
+}
+
+/// Recent palette launches kept.
+pub const MAX_RECENT_LAUNCHES: usize = 20;
+
 /// Window position in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlacement {
@@ -187,6 +201,22 @@ pub struct Prefs {
     pub window: Option<WindowPlacement>,
     /// Peek's playback volume, 0–100.
     pub peek_volume: u8,
+    /// Keep running in the notification area when the last window closes (needed for the
+    /// search shortcut).
+    pub run_in_background: bool,
+    /// Start (in the background) when signing in to Windows.
+    pub start_with_windows: bool,
+    /// The global search shortcut, e.g. "Alt+Space".
+    pub hotkey: String,
+    /// Drives / folders the search index covers (`None` = every fixed drive).
+    pub index_drives: Option<Vec<PathBuf>>,
+    /// Folders left out of the search index (besides the built-in system ones).
+    pub index_excludes: Vec<PathBuf>,
+    /// How often each search result was opened (key: lower-case path or app ID), to rank
+    /// favourites first.
+    pub launch_counts: HashMap<String, u32>,
+    /// Most recent first.
+    pub recent_launches: Vec<RecentLaunch>,
 }
 
 impl Default for Prefs {
@@ -225,6 +255,13 @@ impl Default for Prefs {
             new_tab: NewTabTarget::CurrentFolder,
             theme: ThemePref::System,
             window: None,
+            run_in_background: true,
+            start_with_windows: false,
+            hotkey: crate::hotkey::DEFAULT.to_string(),
+            index_drives: None,
+            index_excludes: Vec::new(),
+            launch_counts: HashMap::new(),
+            recent_launches: Vec::new(),
         }
     }
 }
@@ -315,6 +352,21 @@ impl Prefs {
             let Some(oldest) = self.folder_views.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else { break };
             self.folder_views.remove(&oldest);
         }
+    }
+
+    /// Counts a palette launch and moves it to the front of the recent list.
+    pub fn record_launch(&mut self, launch: RecentLaunch) {
+        *self.launch_counts.entry(launch.key.clone()).or_insert(0) += 1;
+        // Keep the map bounded: forget the rarest entries.
+        if self.launch_counts.len() > 2000 {
+            let mut v: Vec<(String, u32)> = self.launch_counts.drain().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.truncate(1500);
+            self.launch_counts = v.into_iter().collect();
+        }
+        self.recent_launches.retain(|r| r.key != launch.key);
+        self.recent_launches.insert(0, launch);
+        self.recent_launches.truncate(MAX_RECENT_LAUNCHES);
     }
 
     pub fn visibility(&self) -> Visibility {

@@ -5483,6 +5483,11 @@ impl Explorer {
                 this.toggle_pin(p.clone(), cx)
             }));
             let p = d.clone();
+            let excluded = cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &p));
+            items.push(item(if excluded { "Include in search again" } else { "Exclude from search" }, move |this: &mut Explorer, _, cx| {
+                this.toggle_search_exclude(p.clone(), cx)
+            }));
+            let p = d.clone();
             items.push(item("Open in Terminal", move |this: &mut Explorer, _, _| this.open_terminal(p.clone())));
             let p = d.clone();
             items.push(item("Open in Windows Explorer", move |_: &mut Explorer, _, _| win::open_in_explorer(&p)));
@@ -5745,6 +5750,98 @@ impl Explorer {
             items.push(item(label, move |this: &mut Explorer, w, cx| this.set_theme(t, w, cx)).checked(theme == t));
         }
         items
+    }
+
+    /// Background and search settings (Settings page only).
+    pub fn background_settings_items(&self, cx: &App) -> Vec<MenuItem> {
+        let p = cx.global::<Prefs>();
+        let primary = cx.global::<crate::Resident>().primary;
+        let mut items = vec![MenuItem::Separator];
+        items.push(
+            item("Keep running in the notification area (needed for the search shortcut)", |this: &mut Explorer, _, cx| {
+                this.update_prefs(cx, |p| p.run_in_background = !p.run_in_background);
+                crate::apply_background_prefs(cx);
+            })
+            .enabled(primary)
+            .checked(p.run_in_background),
+        );
+        items.push(
+            item("Start with Windows (in the background)", |this: &mut Explorer, _, cx| {
+                this.update_prefs(cx, |p| p.start_with_windows = !p.start_with_windows);
+                crate::apply_background_prefs(cx);
+            })
+            .enabled(primary && p.run_in_background)
+            .checked(p.start_with_windows && p.run_in_background),
+        );
+        if !p.run_in_background || !primary {
+            return items;
+        }
+        // Search shortcut: common choices; anything else can be typed into settings.json.
+        items.push(MenuItem::Separator);
+        const PRESETS: [&str; 4] = ["Alt+Space", "Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+`"];
+        let current = crate::hotkey::Hotkey::parse(&p.hotkey).ok();
+        for preset in PRESETS {
+            let chosen = current.is_some() && current == crate::hotkey::Hotkey::parse(preset).ok();
+            items.push(
+                item(format!("Search shortcut: {preset}"), move |this: &mut Explorer, _, cx| {
+                    this.update_prefs(cx, |p| p.hotkey = preset.to_string());
+                    crate::apply_hotkey(cx);
+                    this.announce(format!("Search shortcut: {preset}"));
+                })
+                .checked(chosen),
+            );
+        }
+        if !PRESETS.iter().any(|x| current.is_some() && current == crate::hotkey::Hotkey::parse(x).ok()) {
+            items.push(item(format!("Search shortcut: {} (from settings.json)", p.hotkey), |_: &mut Explorer, _, _| {}).checked(true));
+        }
+        if let Some(problem) = &cx.global::<crate::Resident>().hotkey_error {
+            items.push(item(format!("⚠ {problem}"), |_: &mut Explorer, _, _| {}).enabled(false).checked(true));
+        }
+        // What the search index covers.
+        items.push(MenuItem::Separator);
+        let scope = crate::index::Scope::from_prefs(p);
+        for d in self.drives.iter().filter(|d| d.connected && matches!(d.kind, fs::DriveKind::Fixed | fs::DriveKind::Removable)) {
+            let root = d.root.clone();
+            let on = scope.roots.iter().any(|r| fs::same_path_lexical(r, &root));
+            items.push(
+                item(format!("Search index includes {}", root.display()), move |this: &mut Explorer, _, cx| {
+                    let r = root.clone();
+                    let mut roots = crate::index::Scope::from_prefs(cx.global::<Prefs>()).roots;
+                    if roots.iter().any(|x| fs::same_path_lexical(x, &r)) {
+                        roots.retain(|x| !fs::same_path_lexical(x, &r));
+                    } else {
+                        roots.push(r);
+                    }
+                    this.update_prefs(cx, |p| p.index_drives = Some(roots));
+                    crate::launcher::restart(cx);
+                })
+                .checked(on),
+            );
+        }
+        for x in p.index_excludes.clone() {
+            items.push(item(format!("Excluded from search: {} (click to include)", x.display()), move |this: &mut Explorer, _, cx| {
+                this.toggle_search_exclude(x.clone(), cx)
+            }));
+        }
+        items.push(item("Re-index now", |this: &mut Explorer, _, cx| {
+            crate::launcher::restart(cx);
+            this.announce("Re-indexing");
+        }));
+        items
+    }
+
+    /// Adds or removes a folder from the search index exclusions.
+    pub fn toggle_search_exclude(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let was = cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &dir));
+        self.update_prefs(cx, |p| {
+            if was {
+                p.index_excludes.retain(|x| !fs::same_path_lexical(x, &dir));
+            } else {
+                p.index_excludes.push(dir.clone());
+            }
+        });
+        self.announce(if was { format!("{} is searched again", dir.display()) } else { format!("{} is left out of search", dir.display()) });
+        crate::launcher::restart(cx);
     }
 
     pub fn set_theme(&mut self, t: ThemePref, window: &mut Window, cx: &mut Context<Self>) {

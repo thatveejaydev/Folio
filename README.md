@@ -96,6 +96,24 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   couldn't be read are reported ("Incomplete", with a list). "Open file location" jumps to the item and Back
   returns to the same results, selection and scroll without searching again.
 
+**Search palette (Alt+Space)**
+- Ferrule keeps running in the notification area (tray icon: Open, Search, Settings, Quit) so a global
+  shortcut opens a search palette from anywhere. Launching `ferrule.exe` again hands its folder to the running
+  instance; `--background` starts without a window, `--search` opens the palette, `--standalone` runs a
+  separate process without tray or shortcut. Settings: keep running in the background, start with Windows,
+  the shortcut (Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space, Alt+`, or any `hotkey` in settings.json).
+- Finds files and folders on every fixed drive plus Start-menu apps (desktop and Store). Ranking: exact name,
+  name without extension, prefix, start of a word, anywhere, then fuzzy letters (`vsc` → Visual Studio Code);
+  apps you launch often and items in your profile rise; caches, `node_modules`, `.git` and system folders sink.
+  The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and `projeadme` constrains
+  parent folders. An empty query lists recent launches.
+- Enter opens (folders open in Ferrule), Ctrl+Enter shows the item in Ferrule, Ctrl+Shift+Enter runs as
+  administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
+  right-click shows the Windows menu; drag a result into other apps.
+- The index (`%LOCALAPPDATA%\Ferrule\index.bin`, about 40 bytes per item) loads instantly at start, is
+  rescanned at background priority and kept current by watching each drive. Drives to index, "Exclude from
+  search" (folder background menu) and "Re-index now" are in Settings.
+
 **Drag and drop**
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"
   (same drive moves, other drives copy; Ctrl forces copy, Shift forces move).
@@ -174,6 +192,12 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 - `src/ops.rs` – background copy / move / recycle / delete engine
 - `src/win.rs` – Windows shell integration (clipboard, Recycle Bin, drives, shares, drag-out, launch)
 - `src/prefs.rs` – persistent settings
+- `src/instance.rs` – single instance (named mutex + pipe forwarding)
+- `src/tray.rs` / `src/hotkey.rs` – tray icon, global shortcut, start with Windows
+- `src/index.rs` – system-wide file index (crawl, watch, save / load)
+- `src/apps.rs` – Start-menu apps
+- `src/search.rs` – matching and ranking
+- `src/launcher.rs` – the search palette window
 
 `cargo test` runs the unit tests (filesystem rules, the operation engine with temp fixtures, Windows
 clipboard-format data objects, drives, transfer undo, settings migration, native icons / shortcuts).

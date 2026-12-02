@@ -1,15 +1,22 @@
 // Hide the console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
 mod explorer;
 mod fs;
+mod hotkey;
 mod icons;
+mod index;
+mod instance;
+mod launcher;
 mod media;
 mod ops;
 mod pdf;
 mod prefs;
+mod search;
 mod preview;
 mod shell;
+mod tray;
 mod view;
 mod wic;
 mod win;
@@ -20,7 +27,9 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 
 use crate::fs::Location;
+use crate::instance::Request;
 use crate::prefs::{Prefs, ThemePref, WindowPlacement};
+use crate::tray::AgentEvent;
 
 /// Applies the theme preference (System follows Windows' app mode).
 pub fn apply_theme(t: ThemePref, window: Option<&mut Window>, cx: &mut App) {
@@ -79,7 +88,8 @@ fn window_options(cx: &App) -> WindowOptions {
     let default = || WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(780.)), cx));
     let displays: Vec<Bounds<Pixels>> = cx.displays().iter().map(|d| d.bounds()).collect();
     // Only the first window takes the saved spot; later ones cascade from the default.
-    let saved = cx.global::<Prefs>().window.filter(|p| cx.windows().is_empty() && placement_visible(p, &displays));
+    let first = explorer_windows(cx).is_empty();
+    let saved = cx.global::<Prefs>().window.filter(|p| first && placement_visible(p, &displays));
     let bounds = match saved {
         Some(p) => {
             let b = Bounds::new(point(px(p.x), px(p.y)), size(px(p.width), px(p.height)));
@@ -94,36 +104,221 @@ fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
+/// Process-wide state for running in the background (tray, hotkey, forwarded launches).
+#[derive(Default)]
+pub struct Resident {
+    /// Keep running (in the tray) when the last window closes.
+    pub enabled: bool,
+    /// Quit was chosen while a window was still finishing operations: quit once the last
+    /// window closes.
+    pub quitting: bool,
+    pub explorers: Vec<(AnyWindowHandle, WeakEntity<explorer::Explorer>)>,
+    /// Why the global hotkey couldn't be registered, if it couldn't.
+    pub hotkey_error: Option<String>,
+    /// This is the session's main Ferrule process (others forward to it), so it may own the
+    /// tray icon and hotkey.
+    pub primary: bool,
+}
+
+impl Global for Resident {}
+
+/// Open Explorer windows, most recently opened last.
+pub fn explorer_windows(cx: &App) -> Vec<(AnyWindowHandle, Entity<explorer::Explorer>)> {
+    // A closed window leaves `cx.windows()` before its view is released.
+    let open = cx.windows();
+    cx.try_global::<Resident>()
+        .map(|r| r.explorers.iter().filter(|(h, _)| open.contains(h)).filter_map(|(h, e)| Some((*h, e.upgrade()?))).collect())
+        .unwrap_or_default()
+}
+
+fn register_explorer(handle: AnyWindowHandle, entity: &Entity<explorer::Explorer>, cx: &mut App) {
+    let weak = entity.downgrade();
+    if cx.has_global::<Resident>() {
+        let r = cx.global_mut::<Resident>();
+        r.explorers.retain(|(_, e)| e.upgrade().is_some());
+        r.explorers.push((handle, weak));
+    }
+}
+
 /// Opens a new Explorer window at `location`, optionally selecting an item.
 pub fn open_window(location: Location, select: Option<PathBuf>, cx: &mut App) {
     let options = window_options(cx);
-    if let Err(e) = gpui_kit::open_window(options, cx, |window, cx| {
+    match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| explorer::Explorer::new(location, select, window, cx))
     }) {
-        eprintln!("failed to open window: {e}");
+        Ok((handle, entity)) => register_explorer(handle, &entity, cx),
+        Err(e) => eprintln!("failed to open window: {e}"),
     }
 }
 
 /// Opens a window with several tabs (restored session).
 pub fn open_window_tabs(locations: Vec<Location>, active: usize, cx: &mut App) {
     let options = window_options(cx);
-    if let Err(e) = gpui_kit::open_window(options, cx, |window, cx| {
+    match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| explorer::Explorer::with_tabs(locations, active, None, window, cx))
     }) {
-        eprintln!("failed to open window: {e}");
+        Ok((handle, entity)) => register_explorer(handle, &entity, cx),
+        Err(e) => eprintln!("failed to open window: {e}"),
     }
+}
+
+/// Opens a window the way a plain launch does: the saved session if no window is open,
+/// otherwise the startup location.
+pub fn open_default_window(cx: &mut App) {
+    let prefs = cx.global::<Prefs>();
+    let session = if explorer_windows(cx).is_empty() { prefs.session() } else { None };
+    match session {
+        Some((tabs, active)) => open_window_tabs(tabs, active, cx),
+        None => {
+            let location = prefs.startup_location();
+            open_window(location, None, cx)
+        }
+    }
+}
+
+/// Brings the most recent Explorer window forward, opening one if there is none.
+pub fn show_main_window(cx: &mut App) {
+    match explorer_windows(cx).last() {
+        Some((handle, _)) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        None => open_default_window(cx),
+    }
+}
+
+fn open_settings(cx: &mut App) {
+    if explorer_windows(cx).is_empty() {
+        open_window(Location::Settings, None, cx);
+        return;
+    }
+    if let Some((handle, entity)) = explorer_windows(cx).last().cloned() {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            entity.update(cx, |e, cx| e.open_settings(window, cx));
+        });
+    }
+}
+
+/// Tray "Quit": asks each window that still has operations running (like closing it would),
+/// then exits.
+pub fn quit_app(cx: &mut App) {
+    for (handle, entity) in explorer_windows(cx) {
+        let ok = handle
+            .update(cx, |_, window, cx| entity.update(cx, |e, cx| e.should_close(window, cx)))
+            .unwrap_or(true);
+        if !ok {
+            // That window now asks about its operations; quit once it has closed.
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            cx.global_mut::<Resident>().quitting = true;
+            return;
+        }
+    }
+    tray::remove_icon();
+    cx.quit();
+}
+
+fn on_agent_event(event: AgentEvent, cx: &mut App) {
+    match event {
+        AgentEvent::Open => show_main_window(cx),
+        AgentEvent::Search => launcher::toggle(cx),
+        AgentEvent::Settings => open_settings(cx),
+        AgentEvent::Quit => quit_app(cx),
+        AgentEvent::HotkeyRegistered(result) => {
+            cx.global_mut::<Resident>().hotkey_error = result.err();
+            update_tray_texts(cx);
+        }
+    }
+}
+
+/// Starts the tray icon and hotkey (once).
+fn start_agent(cx: &mut App) {
+    if tray::running() {
+        return;
+    }
+    let (tx, rx) = async_channel::unbounded::<AgentEvent>();
+    tray::start(tx, "Ferrule".into());
+    apply_hotkey(cx);
+    cx.spawn(async move |cx| {
+        while let Ok(event) = rx.recv().await {
+            cx.update(|cx| on_agent_event(event, cx));
+        }
+    })
+    .detach();
+}
+
+/// Applies the "keep running in the background" and "start with Windows" settings.
+pub fn apply_background_prefs(cx: &mut App) {
+    let (background, autostart) = {
+        let p = cx.global::<Prefs>();
+        (p.run_in_background, p.start_with_windows && p.run_in_background)
+    };
+    let primary = cx.global::<Resident>().primary;
+    cx.global_mut::<Resident>().enabled = background && primary;
+    if background && primary {
+        start_agent(cx);
+        launcher::start(cx);
+        // Built ahead of time so the first shortcut press opens it instantly.
+        cx.defer(|cx| {
+            launcher::ensure_window(cx);
+        });
+    } else {
+        tray::stop();
+        launcher::stop(cx);
+        launcher::hide(cx);
+    }
+    if let Err(e) = tray::set_autostart(autostart) {
+        eprintln!("ferrule: {e}");
+    }
+}
+
+/// Registers the configured hotkey with the agent (the outcome comes back as an event).
+pub fn apply_hotkey(cx: &mut App) {
+    match hotkey::Hotkey::parse(&cx.global::<Prefs>().hotkey) {
+        Ok(k) => tray::set_hotkey(k.modifiers, k.vk),
+        Err(e) => {
+            tray::set_hotkey(0, 0);
+            cx.global_mut::<Resident>().hotkey_error = Some(e);
+        }
+    }
+    update_tray_texts(cx);
+}
+
+fn update_tray_texts(cx: &App) {
+    let label = hotkey::Hotkey::parse(&cx.global::<Prefs>().hotkey).map(|k| k.label()).unwrap_or_default();
+    let tooltip = match &cx.global::<Resident>().hotkey_error {
+        None if !label.is_empty() => format!("Ferrule — {label} to search"),
+        _ => "Ferrule — search shortcut unavailable".to_string(),
+    };
+    tray::set_texts(tooltip, label);
+}
+
+/// A launch handed over by another `ferrule.exe`.
+fn on_forwarded(req: Request, cx: &mut App) {
+    if req.has_flag("--search") {
+        on_agent_event(AgentEvent::Search, cx);
+        return;
+    }
+    if req.target().is_some() {
+        let (location, select, explicit) = startup_target(&req, cx.global::<Prefs>());
+        if explicit {
+            open_window(location, select, cx);
+            return;
+        }
+    }
+    if req.has_flag("--background") {
+        return;
+    }
+    open_default_window(cx);
 }
 
 /// Command line: `ferrule [PATH]`. A folder opens in that folder; a file opens its folder
 /// with the file selected. Relative paths and %VARIABLES% are resolved.
-fn startup_target(prefs: &Prefs) -> (Location, Option<PathBuf>, bool) {
-    let arg = std::env::args().skip(1).find(|a| !a.starts_with("--"));
-    if let Some(arg) = arg {
-        if let Some(server) = fs::bare_server(&fs::expand_env(&arg)) {
+fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, bool) {
+    if let Some(arg) = req.target() {
+        if let Some(server) = fs::bare_server(&fs::expand_env(arg)) {
             return (Location::Server(server), None, true);
         }
-        let cwd = std::env::current_dir().ok();
-        let path = fs::resolve_input(&arg, cwd.as_deref());
+        let path = fs::resolve_input(arg, req.cwd.as_deref());
         if path.is_dir() {
             return (Location::Dir(path), None, true);
         }
@@ -139,8 +334,27 @@ fn startup_target(prefs: &Prefs) -> (Location, Option<PathBuf>, bool) {
 
 fn main() {
     win::init_process();
+    let req = Request::current();
+    // Hand the launch to an already running Ferrule (unless asked to run separately).
+    let listener = if req.has_flag("--standalone") {
+        None
+    } else {
+        match instance::claim() {
+            instance::Claim::Primary(listener) => Some(listener),
+            instance::Claim::Secondary if instance::forward(&req) => return,
+            // The other instance didn't answer: run on our own, without tray or hotkey.
+            instance::Claim::Secondary => None,
+        }
+    };
     let prefs = Prefs::load();
-    let (location, select, explicit) = startup_target(&prefs);
+    let primary = listener.is_some();
+    let resident = primary && prefs.run_in_background;
+    let background = req.has_flag("--background");
+    if background && !resident {
+        // Started with Windows, but background mode has since been turned off.
+        return;
+    }
+    let (location, select, explicit) = startup_target(&req, &prefs);
     let session = if explicit { None } else { prefs.session() };
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -148,15 +362,35 @@ fn main() {
         cx.set_cursor_hide_mode(CursorHideMode::Never);
         let theme = prefs.theme;
         cx.set_global(prefs);
+        cx.set_global(Resident { enabled: resident, primary, ..Default::default() });
         apply_theme(theme, None, cx);
         explorer::bind_keys(cx);
-        match session {
-            Some((tabs, active)) => open_window_tabs(tabs, active, cx),
-            None => open_window(location, select, cx),
+        launcher::bind_keys(cx);
+        if let Some(listener) = listener {
+            let (tx, rx) = async_channel::unbounded::<Request>();
+            listener.start(move |req| {
+                let _ = tx.send_blocking(req);
+            });
+            cx.spawn(async move |cx| {
+                while let Ok(req) = rx.recv().await {
+                    cx.update(|cx| on_forwarded(req, cx));
+                }
+            })
+            .detach();
+        }
+        apply_background_prefs(cx);
+        if !background {
+            match session {
+                Some((tabs, active)) => open_window_tabs(tabs, active, cx),
+                None => open_window(location, select, cx),
+            }
         }
         cx.on_window_closed(|cx, _| {
-            // A hidden, reusable Peek window doesn't keep the app alive.
-            if cx.windows().iter().all(|w| w.downcast::<view::PeekWindow>().is_some()) {
+            let r = cx.global::<Resident>();
+            // Hidden, reusable windows (Peek) don't keep the app alive.
+            let last = explorer_windows(cx).is_empty();
+            if last && (!r.enabled || r.quitting) {
+                tray::remove_icon();
                 cx.quit();
             }
         })

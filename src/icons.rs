@@ -115,6 +115,16 @@ pub fn icon_source(e: &Entry) -> Source {
     Source::Type { ext, is_dir: false }
 }
 
+/// Icon for a path known only by name and kind (search results): the type's icon, or the
+/// item's own for programs and shortcuts.
+pub fn path_source(path: &Path, is_dir: bool) -> Source {
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !is_dir && PER_ITEM.contains(&ext.as_str()) {
+        return Source::Item { path: path.to_path_buf(), mode: ImageMode::Icon, modified: None };
+    }
+    Source::Type { ext: if is_dir { String::new() } else { ext }, is_dir }
+}
+
 /// Thumbnail source for a file (cache-only for placeholders so nothing is downloaded).
 pub fn thumb_source(e: &Entry) -> Option<Source> {
     if e.is_dir || !e.is_real() {

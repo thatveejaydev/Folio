@@ -1207,7 +1207,7 @@ impl Explorer {
             .gap_1()
             .child(div().mb_3().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings"));
 
-        for (i, item) in self.settings_items(cx).into_iter().enumerate() {
+        for (i, item) in self.settings_items(cx).into_iter().chain(self.background_settings_items(cx)).enumerate() {
             match item {
                 MenuItem::Separator => {
                     content = content.child(div().h(px(1.)).my_2().bg(border));

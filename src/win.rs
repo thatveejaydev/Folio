@@ -51,6 +51,14 @@ mod imp {
         }
     }
 
+    /// Lowers this thread's disk and CPU priority (indexing shouldn't slow anything down).
+    pub fn background_io_priority() {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+
     pub fn com_init_thread() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -245,6 +253,16 @@ mod imp {
             return Err("The item no longer exists.".into());
         }
         shell_execute(None, path, None)
+    }
+
+    /// Opens anything the shell can parse (`shell:AppsFolder\…`, paths). Blocks briefly.
+    pub fn shell_open(target: &str) -> Result<(), String> {
+        shell_execute(None, Path::new(target), None)
+    }
+
+    /// Starts a program or app as administrator (Windows asks for consent).
+    pub fn run_as_admin(target: &str) -> Result<(), String> {
+        shell_execute(Some("runas"), Path::new(target), None)
     }
 
     /// Shows the Windows "Open with" picker.
@@ -716,6 +734,77 @@ mod imp {
         }
     }
 
+    /// Makes a borderless, always-on-top tool window (no taskbar button) with per-pixel alpha.
+    pub fn style_palette_window(window: &gpui_kit::Window) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        own_peek_window(window, 0);
+        let hwnd = HWND(native_window_id(window) as *mut c_void);
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Work area and DPI scale of the monitor under the mouse pointer.
+    pub fn pointer_monitor() -> Option<(RECT, f32)> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut cursor = POINT::default();
+        unsafe {
+            GetCursorPos(&mut cursor).ok()?;
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            Some((info.rcWork, dx.max(96) as f32 / 96.))
+        }
+    }
+
+    /// Places the palette (logical size) horizontally centered, a fifth of the way down the
+    /// monitor under the pointer, shows it on top and gives it the keyboard.
+    pub fn show_palette_hwnd(hwnd: isize, width: f32, height: f32) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = HWND(hwnd as *mut c_void);
+        unsafe {
+            if let Some((work, scale)) = pointer_monitor() {
+                let w = ((width * scale) as i32).min(work.right - work.left);
+                let h = ((height * scale) as i32).min(work.bottom - work.top);
+                let x = work.left + (work.right - work.left - w) / 2;
+                let y = work.top + (work.bottom - work.top) / 5;
+                let r = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+                if std::env::var_os("FERRULE_DEBUG").is_some() {
+                    eprintln!("palette: placed at {x},{y} {w}x{h} scale {scale}: {r:?}");
+                }
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Changes the palette's height (logical pixels), keeping its top edge.
+    pub fn resize_palette_hwnd(hwnd: isize, width: f32, height: f32, scale: f32) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd as *mut c_void),
+                None,
+                0,
+                0,
+                (width * scale).round() as i32,
+                (height * scale).round() as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn is_foreground(hwnd: isize) -> bool {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize == hwnd }
+    }
+
     fn peek_work_area(owner: isize) -> Option<RECT> {
         use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -974,6 +1063,7 @@ mod imp_fallback {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     pub fn init_process() {}
+    pub fn background_io_priority() {}
     pub fn com_init_thread() {}
     pub fn logical_drive_mask() -> u32 {
         0
@@ -997,6 +1087,12 @@ mod imp_fallback {
     }
     pub fn open_default(p: &Path) -> Result<(), String> {
         std::process::Command::new("xdg-open").arg(p).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+    pub fn shell_open(t: &str) -> Result<(), String> {
+        open_default(Path::new(t))
+    }
+    pub fn run_as_admin(t: &str) -> Result<(), String> {
+        open_default(Path::new(t))
     }
     pub fn open_with(p: &Path) -> Result<(), String> {
         open_default(p)
@@ -1059,6 +1155,10 @@ mod imp_fallback {
     pub fn peek_display_geometry(_: isize) -> Option<(gpui_kit::Size<gpui_kit::Pixels>, f32)> { None }
     pub fn preview_image_pixel_bounds() -> Option<(u32, u32)> { None }
     pub fn show_peek_hwnd(_: isize) {}
+    pub fn style_palette_window(_: &gpui_kit::Window) {}
+    pub fn show_palette_hwnd(_: isize, _: f32, _: f32) {}
+    pub fn resize_palette_hwnd(_: isize, _: f32, _: f32, _: f32) {}
+    pub fn is_foreground(_: isize) -> bool { false }
     pub fn hide_peek_hwnd(_: isize) {}
     pub fn set_clipboard_image(_: &gpui_kit::RenderImage) -> Result<(), String> { Err("not supported".into()) }
     pub fn begin_peek_move(_: isize) {}

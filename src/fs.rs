@@ -801,6 +801,46 @@ impl Query {
         *self == Query::default()
     }
 
+    /// The name words (lower-case; may hold `*` / `?` wildcards).
+    pub fn words(&self) -> &[String] {
+        &self.words
+    }
+
+    /// `ext:` terms, lower-case without the dot.
+    pub fn exts(&self) -> &[String] {
+        &self.exts
+    }
+
+    /// `type:` — `Some(true)` for folders only, `Some(false)` for files only.
+    pub fn kind(&self) -> Option<bool> {
+        self.kind
+    }
+
+    pub fn has_size(&self) -> bool {
+        self.size.is_some()
+    }
+
+    /// Whether a modified time passes the `modified:` term (true without one).
+    pub fn modified_ok(&self, m: Option<SystemTime>) -> bool {
+        match self.modified {
+            None => true,
+            Some((c, t)) => m.is_some_and(|m| match c {
+                Cmp::Gt | Cmp::Eq => m >= t,
+                Cmp::Lt => m < t,
+            }),
+        }
+    }
+
+    /// Whether a size passes the `size:` term (true without one).
+    pub fn size_ok(&self, size: u64) -> bool {
+        match self.size {
+            None => true,
+            Some((Cmp::Gt, n)) => size >= n,
+            Some((Cmp::Lt, n)) => size <= n,
+            Some((Cmp::Eq, n)) => size == n,
+        }
+    }
+
     pub fn matches_name(&self, name: &str) -> bool {
         self.words.iter().all(|w| name_matches(name, w))
             && (self.exts.is_empty()

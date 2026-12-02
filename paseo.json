@@ -1,6 +1,15 @@
 {
   "scripts": {
-    "Run (auto-update)": {
+    "Run (debug)": {
+      "command": "cargo run"
+    },
+    "Run (optimized, no console window)": {
+      "command": "cargo run --release"
+    },
+    "Build only": {
+      "command": "cargo build --release"
+    },
+    "Rebuild and rerun on file changes": {
       "command": "cargo watch -x run"
     }
   }
