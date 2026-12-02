@@ -1,0 +1,3 @@
+[build]
+# Keep multi-GB build output out of the OneDrive-synced Desktop.
+target-dir = "C:/Users/omiso/.cargo-targets/ferrule"

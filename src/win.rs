@@ -1,0 +1,990 @@
+//! Windows shell integration: drives, Recycle Bin, clipboard file transfer, launching,
+//! Open with / Properties dialogs, network shares and dragging files out to other apps.
+//!
+//! Non-Windows builds get inert fallbacks so the rest of the app still compiles.
+
+use std::path::{Path, PathBuf};
+
+use crate::fs::{DriveInfo, DriveKind};
+
+#[cfg(windows)]
+pub use imp::*;
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Foundation::*;
+    use windows::Win32::NetworkManagement::NetManagement::{MAX_PREFERRED_LENGTH, NetApiBufferFree};
+    use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
+    };
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode};
+    use windows::Win32::System::Memory::*;
+    use windows::Win32::System::Ole::*;
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_CONTROL, VK_LBUTTON, VK_SHIFT};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::*;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{BOOL, HRESULT, Interface, PCWSTR, PWSTR, implement, w};
+
+    fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn from_wide(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        std::ffi::OsString::from_wide(&buf[..len]).to_string_lossy().into_owned()
+    }
+
+    /// Stops Windows from showing "insert a disk" dialogs when probing empty drives.
+    pub fn init_process() {
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+        }
+    }
+
+    pub fn com_init_thread() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+    }
+
+    // ---- drives ------------------------------------------------------------------
+
+    pub fn logical_drive_mask() -> u32 {
+        unsafe { GetLogicalDrives() }
+    }
+
+    pub fn drive_kind(root: &Path) -> DriveKind {
+        let w = wide(root);
+        match unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } {
+            2 => DriveKind::Removable,
+            3 => DriveKind::Fixed,
+            4 => DriveKind::Network,
+            5 => DriveKind::CdRom,
+            6 => DriveKind::RamDisk,
+            _ => DriveKind::Unknown,
+        }
+    }
+
+    /// Queries one drive. May block for a while on disconnected network drives, so call it
+    /// off the UI thread.
+    pub fn drive_info(root: &Path) -> DriveInfo {
+        let kind = drive_kind(root);
+        let root_w = wide(root);
+        let mut remote = None;
+        if kind == DriveKind::Network {
+            let local = wide(crate::fs::drive_label(root));
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let r = unsafe { WNetGetConnectionW(PCWSTR(local.as_ptr()), Some(PWSTR(buf.as_mut_ptr())), &mut len) };
+            if r == NO_ERROR || r == ERROR_CONNECTION_UNAVAIL {
+                remote = Some(from_wide(&buf));
+            }
+        }
+        let mut free = 0u64;
+        let mut total = 0u64;
+        let space_ok =
+            unsafe { GetDiskFreeSpaceExW(PCWSTR(root_w.as_ptr()), Some(&mut free), Some(&mut total), None) }.is_ok();
+        let mut label = vec![0u16; 261];
+        let label = if space_ok
+            && unsafe {
+                GetVolumeInformationW(PCWSTR(root_w.as_ptr()), Some(&mut label), None, None, None, None)
+            }
+            .is_ok()
+        {
+            from_wide(&label)
+        } else {
+            String::new()
+        };
+        DriveInfo {
+            root: root.to_path_buf(),
+            label,
+            kind,
+            total: space_ok.then_some(total),
+            free: space_ok.then_some(free),
+            remote,
+            connected: space_ok,
+        }
+    }
+
+    pub fn drive_roots() -> Vec<PathBuf> {
+        let mask = logical_drive_mask();
+        (0..26u8)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+            .collect()
+    }
+
+    pub fn drives() -> Vec<DriveInfo> {
+        // Probe in parallel so one slow network drive doesn't hold up the rest.
+        let handles: Vec<_> = drive_roots()
+            .into_iter()
+            .map(|root| std::thread::spawn(move || drive_info(&root)))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    }
+
+    // ---- type names -------------------------------------------------------------------
+
+    /// Windows' description of a file type ("Text Document"), cached per extension. Reads
+    /// the registry only (no file access).
+    pub fn type_name(ext: &str) -> Option<String> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+        let key = ext.to_lowercase();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(v) = cache.lock().unwrap().get(&key) {
+            return v.clone();
+        }
+        let name = wide(if key.is_empty() { "file".to_string() } else { format!("file.{key}") });
+        let mut info = SHFILEINFOW::default();
+        let r = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(name.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        let desc = (r != 0).then(|| from_wide(&info.szTypeName)).filter(|s| !s.is_empty());
+        let mut c = cache.lock().unwrap();
+        if c.len() > 4000 {
+            c.clear();
+        }
+        c.insert(key, desc.clone());
+        desc
+    }
+
+    // ---- Recycle Bin & deletion ---------------------------------------------------
+
+    /// Whether Windows keeps a Recycle Bin for this location. Network shares and
+    /// removable drives don't, and deleting there would be permanent.
+    pub fn recycle_supported(path: &Path) -> bool {
+        if crate::fs::unc_server(path).is_some() {
+            return false;
+        }
+        let root: PathBuf = path.components().take(2).collect();
+        matches!(drive_kind(&root), DriveKind::Fixed)
+    }
+
+    /// Sends one item to the Recycle Bin. Never deletes permanently without asking: if the
+    /// shell can't recycle (e.g. item too big), Windows shows its own confirmation.
+    pub fn recycle(path: &Path) -> Result<(), String> {
+        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+        from.extend([0, 0]);
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
+            ..Default::default()
+        };
+        let r = unsafe { SHFileOperationW(&mut op) };
+        if op.fAnyOperationsAborted.as_bool() {
+            return Err("Cancelled.".into());
+        }
+        if r != 0 {
+            return Err(shell_op_error(r));
+        }
+        if path.symlink_metadata().is_ok() {
+            return Err("The item is still there; Windows didn't recycle it.".into());
+        }
+        Ok(())
+    }
+
+    fn shell_op_error(code: i32) -> String {
+        match code {
+            0x02 | 0x7C => "The item no longer exists.".into(),
+            0x05 | 0x78 => "Access denied.".into(),
+            0x20 => "The item is open in another program.".into(),
+            0x4C7 | 0x75 => "Cancelled.".into(),
+            c => format!("{} (code {c:#x})", std::io::Error::from_raw_os_error(c)),
+        }
+    }
+
+    // ---- launching -----------------------------------------------------------------
+
+    fn shell_execute(verb: Option<&str>, file: &Path, params: Option<&str>) -> Result<(), String> {
+        com_init_thread();
+        let file_w = wide(file);
+        let verb_w = verb.map(wide);
+        let params_w = params.map(wide);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_INVOKEIDLIST,
+            lpVerb: verb_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: params_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+            let code = e.code().0 as u32 & 0xFFFF;
+            match code {
+                1223 => "Cancelled.".to_string(),
+                1155 => "No app is associated with this file type. Use Open with to pick one.".to_string(),
+                2 | 3 => "The file no longer exists.".to_string(),
+                _ => e.message().to_string(),
+            }
+        })
+    }
+
+    /// Opens a file with its default app. Blocks briefly; call from a background thread.
+    pub fn open_default(path: &Path) -> Result<(), String> {
+        if path.symlink_metadata().is_err() {
+            return Err("The item no longer exists.".into());
+        }
+        shell_execute(None, path, None)
+    }
+
+    /// Shows the Windows "Open with" picker.
+    pub fn open_with(path: &Path) -> Result<(), String> {
+        com_init_thread();
+        let file = wide(path);
+        let info = OPENASINFO {
+            pcszFile: PCWSTR(file.as_ptr()),
+            pcszClass: PCWSTR::null(),
+            oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC,
+        };
+        unsafe { SHOpenWithDialog(None, &info) }.map_err(|e| {
+            if e.code().0 as u32 & 0xFFFF == 1223 { "Cancelled.".to_string() } else { e.message().to_string() }
+        })
+    }
+
+    /// Opens the Windows Properties sheet for a path (non-blocking).
+    pub fn show_properties(path: &Path) -> Result<(), String> {
+        let file = wide(path);
+        let ok = unsafe { SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(file.as_ptr()), PCWSTR::null()) };
+        if ok.as_bool() { Ok(()) } else { Err("Windows couldn't show properties for this item.".into()) }
+    }
+
+    pub fn open_recycle_bin() {
+        let _ = std::process::Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn();
+    }
+
+    pub fn open_in_explorer(path: &Path) {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+
+    /// Opens Explorer with the item selected.
+    pub fn reveal_in_explorer(path: &Path) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+
+    // ---- clipboard (CF_HDROP + Preferred DropEffect, interoperable with Explorer) ----
+
+    const DROPEFFECT_COPY_V: u32 = 1;
+    const DROPEFFECT_MOVE_V: u32 = 2;
+    const DROPEFFECT_LINK_V: u32 = 4;
+
+    struct ClipboardGuard;
+    impl ClipboardGuard {
+        fn open() -> Result<Self, String> {
+            for _ in 0..10 {
+                if unsafe { OpenClipboard(None) }.is_ok() {
+                    return Ok(ClipboardGuard);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err("The clipboard is in use by another app.".into())
+        }
+    }
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn preferred_drop_effect_format() -> u32 {
+        unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
+    }
+
+    unsafe fn global_from_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).map_err(|e| e.message().to_string())?;
+            let p = GlobalLock(h) as *mut u8;
+            if p.is_null() {
+                let _ = GlobalFree(Some(h));
+                return Err("Out of memory.".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(h);
+            Ok(h)
+        }
+    }
+
+    /// Puts files on the clipboard the same way Explorer does, so Explorer can paste them.
+    pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+        let header = std::mem::size_of::<DROPFILES>();
+        let mut list: Vec<u16> = Vec::new();
+        for p in paths {
+            list.extend(p.as_os_str().encode_wide());
+            list.push(0);
+        }
+        list.push(0);
+        let mut bytes = vec![0u8; header + list.len() * 2];
+        let df = DROPFILES { pFiles: header as u32, pt: POINT::default(), fNC: false.into(), fWide: true.into() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, bytes.as_mut_ptr(), header);
+            std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, bytes.as_mut_ptr().add(header), list.len() * 2);
+        }
+        let effect = if cut { DROPEFFECT_MOVE_V } else { DROPEFFECT_COPY_V | DROPEFFECT_LINK_V };
+        let _guard = ClipboardGuard::open()?;
+        unsafe {
+            EmptyClipboard().map_err(|e| e.message().to_string())?;
+            let h = global_from_bytes(&bytes)?;
+            SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0))).map_err(|e| e.message().to_string())?;
+            let h = global_from_bytes(&effect.to_le_bytes())?;
+            SetClipboardData(preferred_drop_effect_format(), Some(HANDLE(h.0))).map_err(|e| e.message().to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Files on the clipboard (from Ferrule or Explorer) and whether they were cut.
+    pub fn clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+                return None;
+            }
+            let _guard = ClipboardGuard::open().ok()?;
+            let h = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+            let hdrop = HDROP(h.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                paths.push(PathBuf::from(from_wide(&buf)));
+            }
+            let mut cut = false;
+            if let Ok(h) = GetClipboardData(preferred_drop_effect_format()) {
+                let hg = HGLOBAL(h.0);
+                let p = GlobalLock(hg) as *const u32;
+                if !p.is_null() {
+                    let effect = p.read_unaligned();
+                    cut = effect & DROPEFFECT_MOVE_V != 0 && effect & DROPEFFECT_COPY_V == 0;
+                    let _ = GlobalUnlock(hg);
+                }
+            }
+            (!paths.is_empty()).then_some((paths, cut))
+        }
+    }
+
+    pub fn clipboard_has_files() -> bool {
+        unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+    }
+
+    pub fn clear_clipboard() {
+        if let Ok(_guard) = ClipboardGuard::open() {
+            unsafe {
+                let _ = EmptyClipboard();
+            }
+        }
+    }
+
+    // ---- network ---------------------------------------------------------------------
+
+    /// Disk shares of `\\server` (hidden `$` shares excluded).
+    pub fn net_shares(server: &str) -> Result<Vec<String>, String> {
+        let server_w = wide(server);
+        let mut buf: *mut u8 = std::ptr::null_mut();
+        let mut read = 0u32;
+        let mut total = 0u32;
+        let r = unsafe {
+            NetShareEnum(
+                PCWSTR(server_w.as_ptr()),
+                1,
+                &mut buf,
+                MAX_PREFERRED_LENGTH,
+                &mut read,
+                &mut total,
+                None,
+            )
+        };
+        if r != 0 && r != 234 {
+            return Err(match r {
+                53 => format!("Can't reach {server}. Check the name and your network connection."),
+                5 => format!("Access to {server} was denied."),
+                c => format!("Couldn't list shares on {server}: {}", std::io::Error::from_raw_os_error(c as i32)),
+            });
+        }
+        let mut shares = Vec::new();
+        if !buf.is_null() {
+            let items = unsafe { std::slice::from_raw_parts(buf as *const SHARE_INFO_1, read as usize) };
+            for item in items {
+                let kind = item.shi1_type.0;
+                // STYPE_DISKTREE = 0; skip IPC/printers and special (admin) shares.
+                if kind & 0xFF == 0 && kind & 0x8000_0000 == 0 {
+                    shares.push(unsafe { item.shi1_netname.to_string() }.unwrap_or_default());
+                }
+            }
+            unsafe {
+                NetApiBufferFree(Some(buf as *const c_void));
+            }
+        }
+        shares.sort_by(|a, b| crate::fs::natural_cmp(a, b));
+        Ok(shares)
+    }
+
+    // ---- input state ---------------------------------------------------------------------
+
+    fn key_down(vk: u16) -> bool {
+        unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+    }
+
+    /// Whether the left mouse button is physically down right now.
+    pub fn left_button_down() -> bool {
+        key_down(VK_LBUTTON.0)
+    }
+
+    /// (Ctrl, Shift) as physically held right now; works during OLE drags too.
+    pub fn modifier_keys() -> (bool, bool) {
+        (key_down(VK_CONTROL.0), key_down(VK_SHIFT.0))
+    }
+
+    // ---- drag out ------------------------------------------------------------------------
+
+    #[implement(IDropSource)]
+    struct DropSource;
+
+    impl IDropSource_Impl for DropSource_Impl {
+        fn QueryContinueDrag(&self, escape: BOOL, _keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            if escape.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if !key_down(VK_LBUTTON.0) {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+
+        fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    /// Builds the shell's own data object for `paths` (what Explorer uses for drags), which
+    /// offers CF_HDROP, shell ID lists and drag-image support.
+    unsafe fn shell_data_object(paths: &[PathBuf]) -> Option<IDataObject> {
+        unsafe {
+            let pidls: Vec<*mut ITEMIDLIST> = paths
+                .iter()
+                .map(|p| {
+                    let w = wide(p);
+                    ILCreateFromPathW(PCWSTR(w.as_ptr()))
+                })
+                .filter(|p| !p.is_null())
+                .collect();
+            if pidls.is_empty() {
+                return None;
+            }
+            let absolute: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
+            let data = SHCreateShellItemArrayFromIDLists(&absolute)
+                .and_then(|items| items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+                .ok();
+            for p in pidls {
+                ILFree(Some(p));
+            }
+            data
+        }
+    }
+
+    /// Starts a native shell drag of `paths` so they can be dropped on Explorer, the desktop
+    /// or other apps (which show their own "Copy to"/"Move to" hint). Runs on its own thread
+    /// because the OLE drag loop is modal.
+    pub fn start_drag_out(paths: Vec<PathBuf>, on_done: impl FnOnce() + Send + 'static) {
+        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        std::thread::spawn(move || unsafe {
+            use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            // Share the UI thread's input state so the OLE drag loop on this thread can
+            // capture the mouse that is already pressed over our window.
+            let me = GetCurrentThreadId();
+            let attached = AttachThreadInput(me, ui_thread, true).as_bool();
+            let _ = OleInitialize(None);
+            let debug = std::env::var_os("FERRULE_DEBUG").is_some();
+            if let Some(data) = shell_data_object(&paths) {
+                // Ask targets to complete the drop synchronously; otherwise Explorer reads the
+                // data object asynchronously after this thread has gone away.
+                if let Ok(async_cap) = data.cast::<IDataObjectAsyncCapability>() {
+                    let _ = async_cap.SetAsyncMode(false);
+                }
+                let source: IDropSource = DropSource.into();
+                let r = SHDoDragDrop(None, &data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+                // Keep serving the data object briefly in case a target still reads it.
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+                while std::time::Instant::now() < until {
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool() {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                        windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                if debug {
+                    eprintln!("SHDoDragDrop -> {r:?}");
+                }
+            } else if debug {
+                eprintln!("no data object for {paths:?}");
+            }
+            OleUninitialize();
+            if attached {
+                let _ = AttachThreadInput(me, ui_thread, false);
+            }
+            on_done();
+        });
+    }
+
+    /// Whether the drag-out data object offers CF_HDROP (so other apps receive file paths).
+    #[allow(dead_code)]
+    pub fn data_object_has_hdrop(paths: &[PathBuf]) -> bool {
+        unsafe {
+            let _ = OleInitialize(None);
+            let Some(data) = shell_data_object(paths) else { return false };
+            let fmt = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            data.QueryGetData(&fmt) == S_OK
+        }
+    }
+
+    /// Renames `src` to `dst` on the same volume in one step. With `replace`, an existing
+    /// file is replaced atomically; without it the call fails if `dst` exists, so a file
+    /// that appears concurrently is never overwritten. A failure leaves both files intact.
+    pub fn move_file(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
+        let (s, d) = (wide(src), wide(dst));
+        let flags = if replace { MOVEFILE_REPLACE_EXISTING } else { MOVE_FILE_FLAGS(0) };
+        unsafe { MoveFileExW(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), flags) }
+            .map_err(|e| std::io::Error::from_raw_os_error((e.code().0 as u32 & 0xFFFF) as i32))
+    }
+
+    /// (volume serial, file index) of an item without following links; `None` when the
+    /// file system doesn't provide stable IDs.
+    pub fn file_id(path: &Path) -> Option<(u32, u64)> {
+        let w = wide(path);
+        unsafe {
+            let h = CreateFileW(
+                PCWSTR(w.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .ok()?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            let ok = GetFileInformationByHandle(h, &mut info).is_ok();
+            let _ = CloseHandle(h);
+            let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+            (ok && index != 0).then_some((info.dwVolumeSerialNumber, index))
+        }
+    }
+
+    /// Window-relative logical position -> screen pixels (for native popup menus).
+    pub fn client_to_screen(window: &gpui_kit::Window, p: gpui_kit::Point<gpui_kit::Pixels>) -> (i32, i32) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let scale = window.scale_factor();
+        let mut pt = POINT { x: (f32::from(p.x) * scale) as i32, y: (f32::from(p.y) * scale) as i32 };
+        if let Ok(h) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(HWND(w.hwnd.get() as *mut c_void), &mut pt);
+                }
+            }
+        }
+        (pt.x, pt.y)
+    }
+
+    /// Includes native video children when determining whether the pointer is over Peek.
+    pub fn pointer_over_client(window: &gpui_kit::Window, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetCursorPos, IsChild, WindowFromPoint};
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
+        let hwnd = HWND(handle.hwnd.get() as *mut c_void);
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            return false;
+        }
+        let (left, top) = client_to_screen(window, bounds.origin);
+        let (right, bottom) = client_to_screen(window, gpui_kit::point(bounds.right(), bounds.bottom()));
+        if cursor.x < left || cursor.x >= right || cursor.y < top || cursor.y >= bottom {
+            return false;
+        }
+        let hit = unsafe { WindowFromPoint(cursor) };
+        hit == hwnd || unsafe { IsChild(hwnd, hit).as_bool()
+            || (!hit.is_invalid() && GetAncestor(hit, GA_ROOTOWNER) == GetAncestor(hwnd, GA_ROOTOWNER)) }
+    }
+
+    pub fn native_window_id(window: &gpui_kit::Window) -> isize {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match HasWindowHandle::window_handle(window).ok().map(|handle| handle.as_raw()) {
+            Some(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+            _ => 0,
+        }
+    }
+
+    pub fn own_peek_window(window: &gpui_kit::Window, owner: isize) {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::s;
+        #[repr(C)]
+        struct AccentPolicy {
+            state: u32,
+            flags: u32,
+            color: u32,
+            animation_id: u32,
+        }
+        #[repr(C)]
+        struct WindowCompositionAttribData {
+            attrib: u32,
+            data: *mut c_void,
+            size: usize,
+        }
+        let hwnd = HWND(native_window_id(window) as *mut c_void);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let style = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0 | WS_SYSMENU.0)) | WS_POPUP.0;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let ex = (ex & !(WS_EX_TOPMOST.0 | WS_EX_WINDOWEDGE.0 | WS_EX_DLGMODALFRAME.0 | WS_EX_CLIENTEDGE.0)) | WS_EX_TOOLWINDOW.0;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+            // Clear GPUI's ACCENT_ENABLE_TRANSPARENTGRADIENT so DirectComposition composites pure per-pixel alpha.
+            if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+                if let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
+                    let set_attr: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL =
+                        std::mem::transmute(proc);
+                    let mut accent = AccentPolicy { state: 0, flags: 0, color: 0, animation_id: 0 };
+                    let mut data = WindowCompositionAttribData {
+                        attrib: 0x13,
+                        data: &mut accent as *mut _ as *mut c_void,
+                        size: std::mem::size_of::<AccentPolicy>(),
+                    };
+                    let _ = set_attr(hwnd, &mut data);
+                }
+            }
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    /// Shows the reused Peek window; showing activates it because Ferrule owns the foreground.
+    pub fn show_peek_hwnd(hwnd: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_SHOW);
+        }
+    }
+
+    /// Hides Peek instead of destroying it, so the next open skips window and GPU setup.
+    pub fn hide_peek_hwnd(hwnd: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_HIDE);
+        }
+    }
+
+    fn peek_work_area(owner: isize) -> Option<RECT> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let monitor = MonitorFromWindow(HWND(owner as *mut c_void), MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcWork)
+        }
+    }
+
+    pub fn peek_display_geometry(owner: isize) -> Option<(gpui_kit::Size<gpui_kit::Pixels>, f32)> {
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        let rect = peek_work_area(owner)?;
+        let dpi = unsafe { GetDpiForWindow(HWND(owner as *mut c_void)) };
+        if dpi == 0 { return None; }
+        let scale = dpi as f32 / 96.;
+        let width = gpui_kit::px((rect.right - rect.left) as f32 / scale);
+        let height = gpui_kit::px((rect.bottom - rect.top) as f32 / scale);
+        Some((gpui_kit::size(width, height), scale))
+    }
+
+    pub fn preview_image_pixel_bounds() -> Option<(u32, u32)> {
+        use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+
+        unsafe extern "system" fn collect(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
+            let rect = unsafe { &*rect };
+            let bounds = unsafe { &mut *(data.0 as *mut (u32, u32)) };
+            bounds.0 = bounds.0.max((rect.right - rect.left).max(0) as u32);
+            bounds.1 = bounds.1.max((rect.bottom - rect.top).max(0) as u32);
+            true.into()
+        }
+
+        let mut bounds = (0, 0);
+        let ok = unsafe {
+            EnumDisplayMonitors(None, None, Some(collect), LPARAM(std::ptr::from_mut(&mut bounds) as isize))
+        };
+        (ok.as_bool() && bounds.0 > 0 && bounds.1 > 0).then_some(bounds)
+    }
+
+    pub fn center_peek_hwnd(hwnd: isize, owner: isize, width: i32, height: i32) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let Some(rect) = peek_work_area(owner) else { return };
+        let width = width.clamp(1, (rect.right - rect.left).max(1));
+        let height = height.clamp(1, (rect.bottom - rect.top).max(1));
+        let x = rect.left + (rect.right - rect.left - width) / 2;
+        let y = rect.top + (rect.bottom - rect.top - height) / 2;
+        unsafe {
+            let _ = SetWindowPos(HWND(hwnd as *mut c_void), None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    /// Lets DWM round a native top-level window with anti-aliased corners (Windows 11, radius
+    /// matches `PEEK_CORNER_RADIUS`). A GDI window region would be a jagged 1-bit staircase.
+    pub(crate) fn round_peek_hwnd(hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+        };
+        unsafe {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, std::mem::size_of_val(&corner) as u32);
+            let border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, std::mem::size_of_val(&border) as u32);
+        }
+    }
+
+    /// Changes whenever any app writes to the clipboard.
+    pub fn clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    // ---- file copy with progress -------------------------------------------------------
+
+    struct CopyCtx<'a> {
+        cancel: &'a AtomicBool,
+        progress: &'a mut dyn FnMut(u64),
+    }
+
+    unsafe extern "system" fn copy_progress(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: HANDLE,
+        _dst: HANDLE,
+        data: *const c_void,
+    ) -> COPYPROGRESSROUTINE_PROGRESS {
+        let ctx = unsafe { &mut *(data as *mut CopyCtx) };
+        (ctx.progress)(transferred as u64);
+        if ctx.cancel.load(Ordering::Relaxed) { PROGRESS_CANCEL } else { PROGRESS_CONTINUE }
+    }
+
+    /// Copies one file (keeping attributes and timestamps), overwriting `dst`, reporting
+    /// bytes copied so far and stopping when `cancel` is set (partial output is removed).
+    pub fn copy_file(
+        src: &Path,
+        dst: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> std::io::Result<()> {
+        let (s, d) = (wide(src), wide(dst));
+        let mut ctx = CopyCtx { cancel, progress };
+        let r = unsafe {
+            CopyFileExW(
+                PCWSTR(s.as_ptr()),
+                PCWSTR(d.as_ptr()),
+                Some(copy_progress),
+                Some(&mut ctx as *mut CopyCtx as *const c_void),
+                None,
+                COPYFILE_FLAGS(0),
+            )
+        };
+        r.map_err(|e| std::io::Error::from_raw_os_error((e.code().0 as u32 & 0xFFFF) as i32))
+    }
+}
+
+// ---- non-Windows fallbacks ------------------------------------------------------------
+
+#[cfg(not(windows))]
+mod imp_fallback {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    pub fn init_process() {}
+    pub fn com_init_thread() {}
+    pub fn logical_drive_mask() -> u32 {
+        0
+    }
+    pub fn drives() -> Vec<DriveInfo> {
+        vec![DriveInfo {
+            root: PathBuf::from("/"),
+            label: String::new(),
+            kind: DriveKind::Fixed,
+            total: None,
+            free: None,
+            remote: None,
+            connected: true,
+        }]
+    }
+    pub fn recycle_supported(_: &Path) -> bool {
+        false
+    }
+    pub fn recycle(_: &Path) -> Result<(), String> {
+        Err("The Recycle Bin isn't available on this platform.".into())
+    }
+    pub fn open_default(p: &Path) -> Result<(), String> {
+        std::process::Command::new("xdg-open").arg(p).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+    pub fn open_with(p: &Path) -> Result<(), String> {
+        open_default(p)
+    }
+    pub fn show_properties(_: &Path) -> Result<(), String> {
+        Err("Not supported on this platform.".into())
+    }
+    pub fn open_recycle_bin() {}
+    pub fn open_in_explorer(_: &Path) {}
+    pub fn reveal_in_explorer(_: &Path) {}
+    pub fn set_clipboard_files(_: &[PathBuf], _: bool) -> Result<(), String> {
+        Err("Not supported on this platform.".into())
+    }
+    pub fn clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+        None
+    }
+    pub fn clipboard_has_files() -> bool {
+        false
+    }
+    pub fn clear_clipboard() {}
+    pub fn net_shares(_: &str) -> Result<Vec<String>, String> {
+        Err("Not supported on this platform.".into())
+    }
+    pub fn modifier_keys() -> (bool, bool) {
+        (false, false)
+    }
+    pub fn left_button_down() -> bool {
+        false
+    }
+    pub fn start_drag_out(_: Vec<PathBuf>, on_done: impl FnOnce() + Send + 'static) {
+        on_done()
+    }
+    pub fn move_file(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
+        if !replace && dst.symlink_metadata().is_ok() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        std::fs::rename(src, dst)
+    }
+    pub fn clipboard_sequence() -> u32 {
+        0
+    }
+    pub fn file_id(_: &Path) -> Option<(u32, u64)> {
+        None
+    }
+    pub fn type_name(_: &str) -> Option<String> {
+        None
+    }
+    pub fn client_to_screen(_: &gpui_kit::Window, p: gpui_kit::Point<gpui_kit::Pixels>) -> (i32, i32) {
+        (f32::from(p.x) as i32, f32::from(p.y) as i32)
+    }
+
+    pub fn pointer_over_client(window: &gpui_kit::Window, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+        bounds.contains(&window.mouse_position())
+    }
+
+    pub fn native_window_id(_: &gpui_kit::Window) -> isize { 0 }
+    pub fn own_peek_window(_: &gpui_kit::Window, _: isize) {}
+    pub fn center_peek_hwnd(_: isize, _: isize, _: i32, _: i32) {}
+    pub fn peek_display_geometry(_: isize) -> Option<(gpui_kit::Size<gpui_kit::Pixels>, f32)> { None }
+    pub fn preview_image_pixel_bounds() -> Option<(u32, u32)> { None }
+    pub fn show_peek_hwnd(_: isize) {}
+    pub fn hide_peek_hwnd(_: isize) {}
+    pub fn drive_roots() -> Vec<PathBuf> {
+        vec![PathBuf::from("/")]
+    }
+    pub fn copy_file(src: &Path, dst: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> std::io::Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = std::fs::copy(src, dst)?;
+        progress(n);
+        Ok(())
+    }
+}
+#[cfg(not(windows))]
+pub use imp_fallback::*;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::fs::tests::TempDir;
+
+    #[test]
+    fn drag_data_object_offers_file_paths() {
+        let t = TempDir::new("dragobj");
+        let a = t.0.join("a.txt");
+        let b = t.0.join("b");
+        std::fs::write(&a, "x").unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert!(data_object_has_hdrop(&[a, b]));
+    }
+
+    #[test]
+    fn drives_include_system_drive() {
+        let drives = drives();
+        let sys = std::env::var("SystemDrive").unwrap_or("C:".into()).to_uppercase();
+        let d = drives.iter().find(|d| crate::fs::drive_label(&d.root) == sys).expect("system drive");
+        assert_eq!(d.kind, DriveKind::Fixed);
+        assert!(d.connected && d.total.unwrap() > 0 && d.free.is_some());
+    }
+
+    /// Puts a small temp file in the real Recycle Bin; run explicitly with `--ignored`.
+    #[test]
+    #[ignore]
+    fn recycle_bin_round_trip() {
+        let t = TempDir::new("recycle");
+        let f = t.0.join("recycle-me.txt");
+        std::fs::write(&f, "bye").unwrap();
+        assert!(recycle_supported(&f));
+        recycle(&f).unwrap();
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn network_paths_never_recycle() {
+        assert!(!recycle_supported(Path::new(r"\\server\share\file.txt")));
+    }
+
+    #[test]
+    fn copy_file_reports_progress_and_cancels() {
+        use std::sync::atomic::AtomicBool;
+        let t = TempDir::new("copyfile");
+        let (src, dst) = (t.0.join("src.bin"), t.0.join("dst.bin"));
+        std::fs::write(&src, vec![7u8; 3 * 1024 * 1024]).unwrap();
+        let mut last = 0;
+        copy_file(&src, &dst, &AtomicBool::new(false), &mut |n| last = n).unwrap();
+        assert_eq!(last, 3 * 1024 * 1024);
+        assert_eq!(std::fs::read(&dst).unwrap().len(), 3 * 1024 * 1024);
+        let dst2 = t.0.join("dst2.bin");
+        let err = copy_file(&src, &dst2, &AtomicBool::new(true), &mut |_| {}).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(1235));
+        assert!(!dst2.exists());
+    }
+}
