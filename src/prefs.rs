@@ -201,6 +201,20 @@ pub struct Prefs {
     pub window: Option<WindowPlacement>,
     /// Peek's playback volume, 0–100.
     pub peek_volume: u8,
+    /// Peek starts audio and video on its own.
+    pub peek_autoplay: bool,
+    /// Peek's media starts with repeat on.
+    pub peek_repeat: bool,
+    /// Peek's media starts muted.
+    pub peek_muted: bool,
+    /// Seconds before Peek's playback bar hides (0 = never).
+    pub peek_bar_seconds: u8,
+    /// Keep a Peek size dragged by the user across restarts.
+    pub peek_remember_size: bool,
+    /// The remembered Peek size (logical pixels).
+    pub peek_size: Option<(f32, f32)>,
+    /// Peek opens full screen.
+    pub peek_fullscreen: bool,
     /// Keep running in the notification area when the last window closes (needed for the
     /// search shortcut).
     pub run_in_background: bool,
@@ -231,6 +245,13 @@ impl Default for Prefs {
             show_protected: false,
             sidebar_width: 220.,
             peek_volume: 100,
+            peek_autoplay: true,
+            peek_repeat: false,
+            peek_muted: false,
+            peek_bar_seconds: 3,
+            peek_remember_size: false,
+            peek_size: None,
+            peek_fullscreen: false,
             col_date: 170.,
             col_type: 140.,
             col_size: 110.,

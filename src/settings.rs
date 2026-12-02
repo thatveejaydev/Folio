@@ -1,0 +1,826 @@
+//! The Settings page (a tab in the Explorer window): Windows 11 Settings-style cards grouped
+//! into sections, with a "Find a setting" filter. State and actions live in `explorer.rs`.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::explorer::{Explorer, FolderSetting, PEEK_BAR_CHOICES, ToggleDetailsPane, TogglePreview, ToggleHidden, ToggleProtected, hotkey_is_custom};
+use crate::fs::{self, DriveKind};
+use crate::prefs::{NewTabTarget, Prefs, Startup, ThemePref};
+
+fn icon(path: &'static str) -> Icon {
+    Icon::new(IconName::File).path(path)
+}
+
+/// Colours of the page, after Windows 11 Settings on top of Explorer's palette.
+#[derive(Clone, Copy)]
+struct Palette {
+    page: Hsla,
+    card: Hsla,
+    sub: Hsla,
+    border: Hsla,
+    fg: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    on_accent: Hsla,
+    control: Hsla,
+    control_hover: Hsla,
+    control_border: Hsla,
+    ring: Hsla,
+    info: (Hsla, Hsla, Hsla),
+    warn: (Hsla, Hsla, Hsla),
+}
+
+impl Palette {
+    fn new(cx: &App) -> Self {
+        let t = cx.theme();
+        let c = |hex: u32| -> Hsla { rgb(hex).into() };
+        if t.mode.is_dark() {
+            Palette {
+                page: t.background,
+                card: c(0x232323),
+                sub: c(0x1f1f1f),
+                border: c(0x2e2e2e),
+                fg: t.foreground,
+                muted: t.muted_foreground,
+                accent: c(0x4cc2ff),
+                on_accent: c(0x000000),
+                control: c(0x2d2d2d),
+                control_hover: c(0x353535),
+                control_border: c(0x3d3d3d),
+                ring: c(0xffffff),
+                info: (c(0x242b33), c(0x314152), c(0x4cc2ff)),
+                warn: (c(0x3b3019), c(0x594620), c(0xfce100)),
+            }
+        } else {
+            Palette {
+                page: c(0xf3f3f3),
+                card: c(0xffffff),
+                sub: c(0xfafafa),
+                border: c(0xe5e5e5),
+                fg: t.foreground,
+                muted: t.muted_foreground,
+                accent: c(0x0067c0),
+                on_accent: c(0xffffff),
+                control: c(0xffffff),
+                control_hover: c(0xf6f6f6),
+                control_border: c(0xd6d6d6),
+                ring: c(0x000000),
+                info: (c(0xf4f8fc), c(0xd6e4f0), c(0x0067c0)),
+                warn: (c(0xfff4ce), c(0xf0dca0), c(0x9d5d00)),
+            }
+        }
+    }
+}
+
+/// One row of a card: icon, title and description, and its control on the right.
+struct Row {
+    icon: Option<&'static str>,
+    title: SharedString,
+    desc: Option<SharedString>,
+    control: Option<AnyElement>,
+    enabled: bool,
+}
+
+fn row(icon: &'static str, title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Row {
+    Row { icon: Some(icon), title: title.into(), desc: Some(desc.into()), control: None, enabled: true }
+}
+
+/// A nested row under a parent setting (indented, no icon).
+fn sub_row(title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Row {
+    Row { icon: None, title: title.into(), desc: Some(desc.into()), control: None, enabled: true }
+}
+
+impl Row {
+    fn control(mut self, e: impl IntoElement) -> Self {
+        self.control = Some(e.into_any_element());
+        self
+    }
+
+    fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+
+    fn render(self, c: Palette, nested: bool) -> Div {
+        h_flex()
+            .min_h(px(if nested { 56. } else { 68. }))
+            .px_4()
+            .py_3()
+            .gap_4()
+            .when(nested, |d| d.pl(px(56.)).bg(c.sub))
+            .when_some(self.icon, |d, p| d.child(icon(p).text_color(c.fg).flex_shrink_0()))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!self.enabled, |d| d.opacity(0.45))
+                    .child(div().text_sm().child(self.title))
+                    .when_some(self.desc, |d, t| d.child(div().text_xs().text_color(c.muted).child(t))),
+            )
+            .when_some(self.control, |d, e| d.child(div().flex_shrink_0().when(!self.enabled, |d| d.opacity(0.45)).child(e)))
+    }
+}
+
+/// A card made of rows (the first is the parent; the rest are nested under it).
+fn card(c: Palette, first: Row, nested: Vec<AnyElement>) -> AnyElement {
+    v_flex()
+        .bg(c.card)
+        .border_1()
+        .border_color(c.border)
+        .rounded(px(4.))
+        .overflow_hidden()
+        .child(first.render(c, false))
+        .children(nested.into_iter().map(|e| div().border_t_1().border_color(c.border).child(e)))
+        .into_any_element()
+}
+
+/// An informational or warning bar.
+fn info_bar(c: Palette, warn: bool, text: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
+    let (bg, border, fg) = if warn { c.warn } else { c.info };
+    h_flex()
+        .px_4()
+        .py_2p5()
+        .gap_3()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .rounded(px(4.))
+        .child(icon(if warn { "icons/triangle-alert.svg" } else { "icons/info.svg" }).small().text_color(fg).flex_shrink_0())
+        .child(div().flex_1().min_w_0().text_sm().child(text.into()))
+        .children(action)
+}
+
+/// A section: heading and its cards, or nothing when the filter hides every card.
+struct Section {
+    id: &'static str,
+    title: &'static str,
+    cards: Vec<AnyElement>,
+}
+
+impl Explorer {
+    fn control_style(&self, id: impl Into<ElementId>, c: Palette, enabled: bool) -> Stateful<Div> {
+        h_flex()
+            .id(id.into())
+            .focusable()
+            .tab_stop(enabled)
+            .h(px(32.))
+            .px_3()
+            .gap_2()
+            .rounded(px(4.))
+            .text_sm()
+            .bg(c.control)
+            .border_1()
+            .border_color(c.control_border)
+            .focus_visible(move |s| s.border_color(c.ring))
+            .when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.control_hover)))
+    }
+
+    /// A standard push button.
+    fn settings_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        c: Palette,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.control_style(id, c, enabled)
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_shrink_0()
+            .child(label)
+            .when(enabled, |d| d.on_click(cx.listener(move |this, _, w, cx| on(this, w, cx))))
+    }
+
+    /// An On/Off toggle switch.
+    fn switch(
+        &self,
+        id: &'static str,
+        label: &str,
+        on: bool,
+        enabled: bool,
+        c: Palette,
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let track = div()
+            .w(px(40.))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .px(px(3.))
+            .rounded_full()
+            .border_1()
+            .when(on, |d| d.justify_end().bg(c.accent).border_color(c.accent))
+            .when(!on, |d| d.justify_start().border_color(c.muted))
+            .child(div().size(px(12.)).rounded_full().bg(if on { c.on_accent } else { c.muted }));
+        h_flex()
+            .id(id)
+            .focusable()
+            .tab_stop(enabled)
+            .role(Role::Switch)
+            .aria_label(SharedString::from(label.to_string()))
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .gap_3()
+            .px_1()
+            .py_0p5()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(c.ring))
+            .text_sm()
+            .child(div().w(px(24.)).text_right().child(if on { "On" } else { "Off" }))
+            .child(track)
+            .when(enabled, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, w, cx| set(this, !on, w, cx))))
+    }
+
+    /// A drop-down showing `value`; its choices open as a menu under it.
+    fn combo(&self, key: &'static str, label: &str, value: String, enabled: bool, c: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let anchors = self.settings_anchors.clone();
+        self.control_style(key, c, enabled)
+            .role(Role::ComboBox)
+            .aria_label(SharedString::from(format!("{label}: {value}")))
+            .relative()
+            .w(px(240.))
+            .justify_between()
+            .child(div().min_w_0().truncate().child(value))
+            .child(icon("icons/chevron-down.svg").xsmall().text_color(c.muted))
+            .child(
+                canvas(move |bounds, _, _| {
+                    anchors.borrow_mut().insert(key, bounds);
+                }, |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+            )
+            .when(enabled, |d| d.on_click(cx.listener(move |this, _, w, cx| this.open_settings_combo(key, w, cx))))
+    }
+
+    /// A 0–100 volume slider (click or Left/Right/Home/End).
+    fn volume_slider(&self, volume: u8, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let anchors = self.settings_anchors.clone();
+        let fraction = f32::from(volume.min(100)) / 100.;
+        let track = div()
+            .id("peek-volume")
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Slider)
+            .aria_label(SharedString::from(format!("Peek volume, {volume}%")))
+            .relative()
+            .w(px(160.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(c.ring))
+            .child(
+                div()
+                    .mx(px(7.))
+                    .flex_1()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(c.control_border)
+                    .child(div().h_full().w(relative(fraction)).rounded_full().bg(c.accent)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(146. * fraction))
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(c.accent)
+                    .border_2()
+                    .border_color(c.card),
+            )
+            .child(
+                canvas(move |bounds, _, _| {
+                    anchors.borrow_mut().insert("peek-volume", bounds);
+                }, |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    let Some(b) = this.settings_anchors.borrow().get("peek-volume").copied() else { return };
+                    let inner = (f32::from(b.size.width) - 14.).max(1.);
+                    let f = ((f32::from(ev.position.x - b.origin.x) - 7.) / inner).clamp(0., 1.);
+                    this.set_peek_volume((f * 100.).round() as u8, true, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let v = i16::from(this.peek_volume);
+                let next = match ev.keystroke.key.as_str() {
+                    "left" | "down" => v - 5,
+                    "right" | "up" => v + 5,
+                    "home" => 0,
+                    "end" => 100,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                this.set_peek_volume(next.clamp(0, 100) as u8, true, cx);
+                cx.notify();
+            }));
+        h_flex().gap_3().child(div().w(px(36.)).text_sm().text_right().child(format!("{volume}%"))).child(track)
+    }
+
+    /// The chosen folder of a "A specific folder…" setting, with Browse….
+    fn folder_row(&self, id: &'static str, path: &PathBuf, which: FolderSetting, c: Palette, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .pl(px(56.))
+            .pr_4()
+            .py_3()
+            .gap_2()
+            .bg(c.sub)
+            .child(
+                div()
+                    .id((id, 0usize))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(c.control_border)
+                    .text_sm()
+                    .text_color(c.muted)
+                    .role(Role::TextInput)
+                    .aria_label(SharedString::from(format!("Folder: {}", path.display())))
+                    .child(div().truncate().child(path.display().to_string())),
+            )
+            .child(self.settings_button(id, "Browse…", true, c, cx, move |this, w, cx| this.pick_setting_folder(which, w, cx)))
+            .into_any_element()
+    }
+
+    /// The header of an expander card: shows a summary and toggles its rows.
+    fn expander(&self, key: &'static str, first: Row, summary: String, c: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.settings_expanded.contains(key);
+        let title = first.title.clone();
+        div()
+            .id(key)
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("{title}, {summary}")))
+            .aria_expanded(open)
+            .cursor_pointer()
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(c.ring))
+            .hover(move |d| d.bg(c.control_hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_settings_expander(key, cx)))
+            .child(
+                first
+                    .control(
+                        h_flex()
+                            .gap_3()
+                            .text_sm()
+                            .text_color(c.muted)
+                            .child(summary)
+                            .child(icon(if open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }).xsmall()),
+                    )
+                    .render(c, false),
+            )
+    }
+
+    pub fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = Palette::new(cx);
+        let query = self.settings_query(cx);
+        let hit = |texts: &[&str]| query.is_empty() || texts.iter().any(|t| t.to_lowercase().contains(&query));
+        let p = cx.global::<Prefs>();
+        let resident = cx.global::<crate::Resident>();
+        let primary = resident.primary;
+        let hotkey_error = resident.hotkey_error.clone();
+        let startup = p.startup.clone();
+        let new_tab = p.new_tab.clone();
+        let theme = p.theme;
+        let (restore_tabs, show_ext, show_boxes, show_thumbs) = (p.restore_tabs, p.show_extensions, p.show_checkboxes, p.show_thumbnails);
+        let (show_hidden, show_protected, tree_follow) = (p.show_hidden, p.show_protected && p.show_hidden, p.tree_follow);
+        let (background, autostart) = (p.run_in_background, p.start_with_windows && p.run_in_background);
+        let hotkey = if hotkey_is_custom(p) { format!("Custom: {}", p.hotkey) } else { p.hotkey.clone() };
+        let excludes = p.index_excludes.clone();
+        let (preview_pane, details_pane) = (p.preview_pane, p.details_pane);
+        let (peek_autoplay, peek_repeat, peek_muted, peek_fullscreen, peek_remember) =
+            (p.peek_autoplay, p.peek_repeat, p.peek_muted, p.peek_fullscreen, p.peek_remember_size);
+        let peek_bar = PEEK_BAR_CHOICES.iter().find(|(s, _)| *s == p.peek_bar_seconds).map_or_else(|| format!("{} seconds", p.peek_bar_seconds), |(_, l)| l.to_string());
+        let roots = crate::index::Scope::from_prefs(p).roots;
+        let mut sections = Vec::new();
+
+        // ---- General
+        let mut cards = Vec::new();
+        if hit(&["Open Ferrule to", "startup start in home this pc last location folder"]) {
+            let value = match &startup {
+                Startup::Home => "Home",
+                Startup::ThisPc => "This PC",
+                Startup::LastLocation => "Last location",
+                Startup::Folder(_) => "A specific folder…",
+            };
+            let first = row("icons/folder-open.svg", "Open Ferrule to", "Where a new window starts when no tabs are restored")
+                .control(self.combo("startup", "Open Ferrule to", value.into(), true, c, cx));
+            let nested = match &startup {
+                Startup::Folder(f) => vec![self.folder_row("startup-browse", f, FolderSetting::Startup, c, cx)],
+                _ => Vec::new(),
+            };
+            cards.push(card(c, first, nested));
+        }
+        if hit(&["Restore tabs from last session", "session reopen startup"]) {
+            let first = row("icons/rotate-ccw.svg", "Restore tabs from last session", "Reopen the tabs you had open; takes priority over the location above")
+                .control(self.switch("restore-tabs", "Restore tabs from last session", restore_tabs, true, c, cx, |this, on, _, cx| {
+                    this.update_prefs(cx, |p| p.restore_tabs = on)
+                }));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["New tabs open to", "Ctrl+T new tab current folder home this pc"]) {
+            let value = match &new_tab {
+                NewTabTarget::CurrentFolder => "Current folder",
+                NewTabTarget::Home => "Home",
+                NewTabTarget::ThisPc => "This PC",
+                NewTabTarget::Folder(_) => "A specific folder…",
+            };
+            let first = row("icons/plus.svg", "New tabs open to", "Where Ctrl+T and the + button open a new tab")
+                .control(self.combo("new-tab", "New tabs open to", value.into(), true, c, cx));
+            let nested = match &new_tab {
+                NewTabTarget::Folder(f) => vec![self.folder_row("new-tab-browse", f, FolderSetting::NewTab, c, cx)],
+                _ => Vec::new(),
+            };
+            cards.push(card(c, first, nested));
+        }
+        sections.push(Section { id: "general", title: "General", cards });
+
+        // ---- Appearance
+        let mut cards = Vec::new();
+        if hit(&["App theme", "dark light mode colour color system"]) {
+            let value = match theme {
+                ThemePref::System => "Use system setting",
+                ThemePref::Light => "Light",
+                ThemePref::Dark => "Dark",
+            };
+            let first = row("icons/palette.svg", "App theme", "Light, dark, or follow Windows' app mode")
+                .control(self.combo("theme", "App theme", value.into(), true, c, cx));
+            cards.push(card(c, first, Vec::new()));
+        }
+        let toggles: [(&'static str, &'static str, &'static str, &'static str, bool, fn(&mut Prefs, bool)); 3] = [
+            ("show-ext", "icons/file-type.svg", "Show file name extensions", "Display .txt, .jpg and other extensions after file names", show_ext, |p, on| {
+                p.show_extensions = on
+            }),
+            ("show-boxes", "icons/square-check.svg", "Show item check boxes", "Select items with check boxes in the file list", show_boxes, |p, on| {
+                p.show_checkboxes = on
+            }),
+            ("show-thumbs", "icons/image.svg", "Show thumbnails", "Preview pictures and videos instead of showing file type icons", show_thumbs, |p, on| {
+                p.show_thumbnails = on
+            }),
+        ];
+        for (id, ico, title, desc, value, set) in toggles {
+            if hit(&[title, desc]) {
+                let first = row(ico, title, desc).control(self.switch(id, title, value, true, c, cx, move |this, on, _, cx| this.update_prefs(cx, |p| set(p, on))));
+                cards.push(card(c, first, Vec::new()));
+            }
+        }
+        if hit(&["Show preview pane", "Alt+P pane preview"]) {
+            let first = row("icons/panel-right.svg", "Show preview pane", "Alt+P · a preview of the selected file beside the list")
+                .control(self.switch("preview-pane", "Show preview pane", preview_pane, true, c, cx, |this, _, w, cx| this.toggle_preview(&TogglePreview, w, cx)));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Show details pane", "Alt+Shift+P pane properties"]) {
+            let first = row("icons/panel-right-open.svg", "Show details pane", "Alt+Shift+P · size, dates and other details of the selected item")
+                .control(self.switch("details-pane", "Show details pane", details_pane, true, c, cx, |this, _, w, cx| {
+                    this.toggle_details_pane(&ToggleDetailsPane, w, cx)
+                }));
+            cards.push(card(c, first, Vec::new()));
+        }
+        sections.push(Section { id: "appearance", title: "Appearance", cards });
+
+        // ---- Files and folders
+        let mut cards = Vec::new();
+        if hit(&["Show hidden files and folders", "Ctrl+H", "Show protected operating system files", "system"]) {
+            let first = row("icons/eye.svg", "Show hidden files and folders", "Ctrl+H")
+                .control(self.switch("show-hidden", "Show hidden files and folders", show_hidden, true, c, cx, |this, _, w, cx| {
+                    this.toggle_hidden(&ToggleHidden, w, cx)
+                }));
+            let mut nested = vec![
+                sub_row("Show protected operating system files", "Hidden files that Windows marks as system files")
+                    .enabled(show_hidden)
+                    .control(self.switch("show-protected", "Show protected operating system files", show_protected, show_hidden, c, cx, |this, _, w, cx| {
+                        this.toggle_protected(&ToggleProtected, w, cx)
+                    }))
+                    .render(c, true)
+                    .into_any_element(),
+            ];
+            if show_protected {
+                nested.push(
+                    div()
+                        .pl(px(56.))
+                        .pr_4()
+                        .py_3()
+                        .bg(c.sub)
+                        .child(info_bar(c, true, "Deleting or editing these files can make Windows unusable.", None))
+                        .into_any_element(),
+                );
+            }
+            cards.push(card(c, first, nested));
+        }
+        if hit(&["Expand navigation pane to current folder", "tree sidebar"]) {
+            let first = row("icons/folder-tree.svg", "Expand navigation pane to current folder", "Open the folder tree down to the folder you're in")
+                .control(self.switch("tree-follow", "Expand navigation pane to current folder", tree_follow, true, c, cx, |this, on, _, cx| {
+                    this.set_tree_follow(on, cx)
+                }));
+            cards.push(card(c, first, Vec::new()));
+        }
+        sections.push(Section { id: "files", title: "Files and folders", cards });
+
+        // ---- Peek
+        let mut cards = Vec::new();
+        let peek_toggles: [(&'static str, &'static str, &'static str, &'static str, bool, fn(&mut Prefs, bool)); 4] = [
+            ("peek-autoplay", "icons/play.svg", "Play audio and video automatically", "Media starts as soon as Peek opens; otherwise press Play", peek_autoplay, |p, on| {
+                p.peek_autoplay = on
+            }),
+            ("peek-repeat", "icons/repeat.svg", "Repeat media", "Audio and video start over when they end", peek_repeat, |p, on| p.peek_repeat = on),
+            ("peek-muted", "icons/volume-x.svg", "Start muted", "Media opens with the sound off; unmute from the playback bar", peek_muted, |p, on| {
+                p.peek_muted = on
+            }),
+            ("peek-fullscreen", "icons/maximize-2.svg", "Open in full screen", "Peek fills the screen instead of opening as a window", peek_fullscreen, |p, on| {
+                p.peek_fullscreen = on
+            }),
+        ];
+        for (id, ico, title, desc, value, set) in peek_toggles {
+            if hit(&[title, desc, "Peek media"]) {
+                let first = row(ico, title, desc).control(self.switch(id, title, value, true, c, cx, move |this, on, _, cx| this.update_prefs(cx, |p| set(p, on))));
+                cards.push(card(c, first, Vec::new()));
+            }
+        }
+        if hit(&["Volume", "Peek sound audio"]) {
+            let first = row("icons/volume-2.svg", "Volume", "Playback volume; also changes with Peek's volume slider").control(self.volume_slider(self.peek_volume, c, cx));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Hide the playback bar after", "Peek controls transport timer"]) {
+            let first = row("icons/timer.svg", "Hide the playback bar after", "Moving the pointer to the bottom edge shows it again")
+                .control(self.combo("peek-bar", "Hide the playback bar after", peek_bar, true, c, cx));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Remember Peek's size", "Peek window resize"]) {
+            let first = row("icons/scaling.svg", "Remember Peek's size", "Keep the size you drag Peek to, also after a restart")
+                .control(self.switch("peek-remember", "Remember Peek's size", peek_remember, true, c, cx, |this, on, _, cx| this.set_peek_remember_size(on, cx)));
+            cards.push(card(c, first, Vec::new()));
+        }
+        sections.push(Section { id: "peek", title: "Peek", cards });
+
+        // ---- Quickdraw
+        let mut cards = Vec::new();
+        let locked = !primary || !background;
+        let quickdraw_words = ["Quickdraw", "search palette index shortcut hotkey drives excluded folders re-index"];
+        if hit(&quickdraw_words) {
+            if !primary {
+                cards.push(info_bar(c, false, "These settings are managed by the Ferrule that's already running.", None).into_any_element());
+            } else if !background {
+                let turn_on = self.settings_button("quickdraw-turn-on", "Turn on", true, c, cx, |this, _, cx| this.set_run_in_background(true, cx));
+                cards.push(info_bar(c, false, "Quickdraw needs Ferrule running in the background.", Some(turn_on.into_any_element())).into_any_element());
+            }
+        }
+        if hit(&["Shortcut", "Quickdraw hotkey keyboard Alt+Space"]) {
+            let first = row("icons/keyboard.svg", "Shortcut", "Opens Quickdraw from anywhere in Windows")
+                .enabled(!locked)
+                .control(self.combo("hotkey", "Quickdraw shortcut", hotkey, !locked, c, cx));
+            let nested = match hotkey_error.filter(|_| !locked) {
+                Some(problem) => vec![div().pl(px(56.)).pr_4().py_3().bg(c.sub).child(info_bar(c, true, problem, None)).into_any_element()],
+                None => Vec::new(),
+            };
+            cards.push(card(c, first, nested));
+        }
+        let drives: Vec<_> = self.drives.iter().filter(|d| d.connected && matches!(d.kind, DriveKind::Fixed | DriveKind::Removable)).cloned().collect();
+        if hit(&["Indexed locations", "Quickdraw drives index"]) {
+            let indexed = drives.iter().filter(|d| roots.iter().any(|r| fs::same_path_lexical(r, &d.root))).count();
+            let summary = format!("{indexed} of {} drive{}", drives.len(), if drives.len() == 1 { "" } else { "s" });
+            let header = self.expander("indexed", row("icons/hard-drive.svg", "Indexed locations", "Drives Quickdraw searches").enabled(!locked), summary, c, cx);
+            let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(header);
+            if self.settings_expanded.contains("indexed") {
+                for (i, d) in drives.iter().enumerate() {
+                    let on = roots.iter().any(|r| fs::same_path_lexical(r, &d.root));
+                    let root = d.root.clone();
+                    let name = d.display_name();
+                    let free = d.free.map(|f| format!("{} free", fs::format_size(f))).unwrap_or_default();
+                    let check = div()
+                        .id(("index-drive", i))
+                        .focusable()
+                        .tab_stop(!locked)
+                        .role(Role::CheckBox)
+                        .aria_label(SharedString::from(format!("Index {name}")))
+                        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(transparent_black())
+                        .focus_visible(move |s| s.border_color(c.ring))
+                        .when(locked, |d| d.opacity(0.45))
+                        .when(!locked, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.toggle_index_root(root.clone(), cx))))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .border_1()
+                                .when(on, |d| d.bg(c.accent).border_color(c.accent).child(icon("icons/check.svg").xsmall().text_color(c.on_accent)))
+                                .when(!on, |d| d.border_color(c.muted)),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                        .child(div().flex_shrink_0().text_xs().text_color(c.muted).child(free));
+                    group = group.child(h_flex().pl(px(56.)).pr_4().py_2p5().bg(c.sub).border_t_1().border_color(c.border).child(check));
+                }
+            }
+            cards.push(group.into_any_element());
+        }
+        if hit(&["Excluded folders", "Quickdraw exclude leave out"]) {
+            let summary = match excludes.len() {
+                0 => "None".to_string(),
+                1 => "1 folder".to_string(),
+                n => format!("{n} folders"),
+            };
+            let header = self.expander("excluded", row("icons/folder-x.svg", "Excluded folders", "Folders Quickdraw leaves out").enabled(!locked), summary, c, cx);
+            let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(header);
+            if self.settings_expanded.contains("excluded") {
+                let sub = || h_flex().pl(px(56.)).pr_4().py_2p5().gap_3().bg(c.sub).border_t_1().border_color(c.border).text_sm();
+                if excludes.is_empty() {
+                    group = group.child(sub().text_color(c.muted).child("No folders are excluded."));
+                }
+                for (i, x) in excludes.into_iter().enumerate() {
+                    let label = x.display().to_string();
+                    let remove = self
+                        .control_style(("exclude-remove", i), c, !locked)
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Remove {label}")))
+                        .flex_shrink_0()
+                        .child("Remove")
+                        .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| this.toggle_search_exclude(x.clone(), cx))));
+                    group = group.child(
+                        sub()
+                            .child(icon("icons/folder.svg").small().text_color(c.muted).flex_shrink_0())
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(remove),
+                    );
+                }
+                group = group.child(
+                    sub()
+                        .child(div().flex_1().min_w_0().text_xs().text_color(c.muted).child("Windows' system folders are always left out."))
+                        .child(self.settings_button("exclude-add", "Add folder…", !locked, c, cx, |this, w, cx| {
+                            this.pick_setting_folder(FolderSetting::Exclude, w, cx)
+                        })),
+                );
+            }
+            cards.push(group.into_any_element());
+        }
+        if hit(&["Search index", "Quickdraw re-index status"]) {
+            let (status, busy) = self.settings_index.clone().unwrap_or_else(|| ("Quickdraw is off".into(), false));
+            let first = row(if busy { "icons/loader-circle.svg" } else { "icons/database.svg" }, "Search index", status)
+                .enabled(!locked)
+                .control(self.settings_button("reindex", "Re-index now", !locked && !busy, c, cx, |this, _, cx| this.reindex(cx)));
+            cards.push(card(c, first, Vec::new()));
+        }
+        sections.push(Section { id: "quickdraw", title: "Quickdraw", cards });
+
+        // ---- Background
+        let mut cards = Vec::new();
+        if hit(&["Keep Ferrule running in the notification area", "Start with Windows", "background tray autostart sign in"]) {
+            if !primary {
+                cards.push(info_bar(c, false, "These settings are managed by the Ferrule that's already running.", None).into_any_element());
+            }
+            let first = row("icons/app-window.svg", "Keep Ferrule running in the notification area", "Closing the last window keeps Ferrule in the tray. Needed for Quickdraw.")
+                .enabled(primary)
+                .control(self.switch("run-background", "Keep Ferrule running in the notification area", background, primary, c, cx, |this, on, _, cx| {
+                    this.set_run_in_background(on, cx)
+                }));
+            let nested = vec![
+                sub_row("Start with Windows", "Start in the background when you sign in")
+                    .enabled(primary && background)
+                    .control(self.switch("autostart", "Start with Windows", autostart, primary && background, c, cx, |this, on, _, cx| {
+                        this.set_start_with_windows(on, cx)
+                    }))
+                    .render(c, true)
+                    .into_any_element(),
+            ];
+            cards.push(card(c, first, nested));
+        }
+        sections.push(Section { id: "background", title: "Background", cards });
+
+        let searching = !query.is_empty();
+        let page = self.settings_page;
+        // Category list, like Windows Settings: every section, the open one marked.
+        let nav = sections.iter().map(|s| {
+            let id = s.id;
+            let selected = !searching && id == page;
+            let matches = !s.cards.is_empty();
+            div()
+                .id(SharedString::from(format!("settings-nav-{id}")))
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Tab)
+                .aria_label(s.title)
+                .aria_selected(selected)
+                .relative()
+                .h(px(36.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .rounded(px(4.))
+                .text_sm()
+                .cursor_pointer()
+                .border_1()
+                .border_color(transparent_black())
+                .focus_visible(move |st| st.border_color(c.ring))
+                .when(selected, |d| d.bg(c.control_hover))
+                .when(!selected, |d| d.hover(move |d| d.bg(c.control_hover)))
+                .when(searching && !matches, |d| d.opacity(0.45))
+                .on_click(cx.listener(move |this, _, w, cx| this.open_settings_page(id, w, cx)))
+                .when(selected, |d| {
+                    d.child(div().absolute().left(px(-1.)).top(px(9.)).w(px(3.)).h(px(16.)).rounded_full().bg(c.accent))
+                })
+                .child(icon(section_icon(id)).small().text_color(c.fg))
+                .child(s.title)
+        });
+        let side = v_flex()
+            .w(px(240.))
+            .flex_shrink_0()
+            .h_full()
+            .pt_6()
+            .px_3()
+            .gap_1()
+            .child(div().px_1().pb_3().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
+            .child(div().pb_2().child(Input::new(&self.settings_filter).prefix(icon("icons/search.svg").small().text_color(c.muted))))
+            .children(nav);
+
+        // The open category, or every match while searching (each under its heading).
+        let shown: Vec<Section> = if searching {
+            sections.into_iter().filter(|s| !s.cards.is_empty()).collect()
+        } else {
+            sections.into_iter().filter(|s| s.id == page).collect()
+        };
+        let empty = (searching && shown.is_empty()).then(|| {
+            div().text_sm().text_color(c.muted).child(format!("No settings match “{}”.", self.settings_filter.read(cx).value()))
+        });
+        let groups = shown.into_iter().map(|s| {
+            v_flex()
+                .id(s.id)
+                .w_full()
+                .max_w(px(1000.))
+                .pb_6()
+                .gap_2()
+                .role(Role::Group)
+                .aria_label(s.title)
+                .child(div().pb_2().text_size(px(if searching { 16. } else { 20. })).font_weight(FontWeight::SEMIBOLD).child(s.title))
+                .children(s.cards)
+        });
+        h_flex()
+            .id("settings-page")
+            .track_focus(&self.list_focus)
+            .flex_1()
+            .min_h_0()
+            .items_start()
+            .bg(c.page)
+            .text_color(c.fg)
+            .child(side)
+            .child(
+                v_flex()
+                    .id("settings-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
+                    .pt_6()
+                    .pl_3()
+                    .pr(px(24.))
+                    .pb_6()
+                    .children(groups)
+                    .children(empty),
+            )
+    }
+}
+
+fn section_icon(id: &str) -> &'static str {
+    match id {
+        "general" => "icons/settings.svg",
+        "appearance" => "icons/palette.svg",
+        "files" => "icons/folder.svg",
+        "quickdraw" => "icons/zap.svg",
+        "peek" => "icons/scan-eye.svg",
+        _ => "icons/app-window.svg",
+    }
+}

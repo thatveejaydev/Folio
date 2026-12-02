@@ -1199,45 +1199,6 @@ impl Explorer {
         )
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let mut content = v_flex()
-            .w_full()
-            .max_w(px(560.))
-            .gap_1()
-            .child(div().mb_3().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings"));
-
-        for (i, item) in self.settings_items(cx).into_iter().chain(self.background_settings_items(cx)).enumerate() {
-            match item {
-                MenuItem::Separator => {
-                    content = content.child(div().h(px(1.)).my_2().bg(border));
-                }
-                MenuItem::Action { label, enabled, checked, handler, .. } => {
-                    if !enabled && checked != Some(true) {
-                        continue;
-                    }
-                    let row = self.button(("setting", i), None, None, &label, enabled, cx, move |this, _, w, cx| {
-                        handler(this, w, cx)
-                    });
-                    content = content.child(
-                        row.w_full()
-                            .when_some(checked, |d, selected| d.aria_selected(selected))
-                            .child(div().w(px(16.)).flex_shrink_0().when(checked == Some(true), |d| d.child(icon("icons/check.svg").xsmall())))
-                            .child(div().min_w_0().truncate().child(label)),
-                    );
-                }
-            }
-        }
-        div()
-            .id("settings-page")
-            .track_focus(&self.list_focus)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_6()
-            .child(content)
-    }
-
     // ---- file list ---------------------------------------------------------------------------------
 
     /// The Details columns actually shown at the current width.
@@ -1864,7 +1825,9 @@ impl Explorer {
         let tab = self.tab();
         let theme = cx.theme();
         let n = tab.entries.len();
-        let mut text = if n == 0 && tab.all.is_empty() && tab.loading && !matches!(tab.location, Location::Search { .. }) {
+        let mut text = if tab.location == Location::Settings
+            || (n == 0 && tab.all.is_empty() && tab.loading && !matches!(tab.location, Location::Search { .. }))
+        {
             String::new()
         } else {
             format!("{n} item{}", if n == 1 { "" } else { "s" })
@@ -3066,7 +3029,7 @@ impl PeekWindow {
             if this.peek_session() != Some(session) { return None; }
             this.sync_preview(window, cx);
             this.peek_index()?;
-            this.start_peek_media(window);
+            this.start_peek_media(window, cx);
             this.sync_peek_media_status(true);
             Some(this.peek_size(viewport, scale))
         })?;
@@ -3090,7 +3053,7 @@ impl Render for PeekWindow {
             // window renders first; checking before it would blank Peek for a frame.
             this.sync_preview(window, cx);
             let index = this.peek_index()?;
-            this.start_peek_media(window);
+            this.start_peek_media(window, cx);
             if this.peek_resizing && !this.peek_fullscreen {
                 // The system sizing loop is running: what the user drags to is the new size.
                 this.peek_user_size = Some(window.viewport_size());
@@ -3311,7 +3274,7 @@ impl Render for Explorer {
             self.render_list(window, cx).into_any_element()
         };
         root.child(TitleBar::new().pl(px(8.)).child(self.render_tabs(cx)))
-            .when(!is_settings || self.editing_path, |d| d.child(self.render_toolbar(cx)))
+            .child(self.render_toolbar(cx))
             .when(!is_settings, |d| d.child(self.render_command_bar(cx)).child(self.render_banners(cx)))
             .child(
                 h_flex()
@@ -3326,7 +3289,7 @@ impl Render for Explorer {
                             .children(header)
                             .child(main)
                             .child(self.render_ops(cx))
-                            .when(!is_settings, |d| d.child(self.render_status(cx))),
+                            .child(self.render_status(cx)),
                     )
                     .children(side),
             )

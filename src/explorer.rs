@@ -58,7 +58,6 @@ const PEEK_SCRUB_HOLD: Duration = Duration::from_millis(800);
 const COPY_IMAGE_MAX_BYTES: u64 = 256 << 20;
 const PEEK_TRANSPORT_LINGER: Duration = Duration::from_millis(600);
 pub const PEEK_TRANSPORT_HEIGHT: f32 = 42.;
-const PEEK_TRANSPORT_GRACE: Duration = Duration::from_secs(3);
 /// Longest Peek waits, hidden, for a video's size before showing anyway.
 const PEEK_SHOW_WAIT: Duration = media::VIDEO_SIZE_WAIT;
 /// Longest Peek waits, hidden, for an image's header dimensions.
@@ -948,6 +947,8 @@ pub struct Explorer {
     full_image_requested: Option<u64>,
     /// Peek's size set by the user (resized by dragging an edge), kept for later openings.
     pub peek_user_size: Option<Size<Pixels>>,
+    /// How long Peek's playback bar stays after showing (from the Peek settings).
+    peek_bar_grace: Duration,
     pub peek_fullscreen: bool,
     peek: Option<Peek>,
     next_peek_session: u64,
@@ -981,6 +982,17 @@ pub struct Explorer {
     pending_typed: Option<(String, PathBuf, Result<bool, String>)>,
     applied: fs::Visibility,
     next_props_key: u64,
+    /// "Find a setting" box on the Settings page.
+    pub settings_filter: Entity<InputState>,
+    /// Expanded expander cards on the Settings page.
+    pub settings_expanded: HashSet<&'static str>,
+    /// Where each Settings drop-down was drawn, so its list opens under it.
+    pub settings_anchors: Rc<std::cell::RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    /// Last shown Quickdraw index state (refreshed by the ticker while Settings is open).
+    pub settings_index: Option<(String, bool)>,
+    pub settings_scroll: ScrollHandle,
+    /// The Settings category shown (its section id).
+    pub settings_page: &'static str,
     _subscriptions: Vec<Subscription>,
     _ticker: Task<()>,
     _listing_receiver: Task<()>,
@@ -1002,6 +1014,7 @@ impl Explorer {
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a path, %VARIABLE% or \\\\server"));
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name or a pattern like *.pdf; Enter looks in subfolders too"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
                                handler: fn(&mut Self, &Entity<InputState>, &InputEvent, &mut Window, &mut Context<Self>),
@@ -1021,6 +1034,7 @@ impl Explorer {
             subscribe_input(&path_input, Self::on_path_input_event, cx),
             subscribe_input(&filter_input, Self::on_filter_input_event, cx),
             subscribe_input(&rename_input, Self::on_rename_input_event, cx),
+            subscribe_input(&settings_filter, Self::on_settings_filter_event, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -1148,7 +1162,11 @@ impl Explorer {
             peek_pan: None,
             peek_image_area: Rc::new(Cell::new(None)),
             full_image_requested: None,
-            peek_user_size: None,
+            peek_user_size: {
+                let p = cx.global::<Prefs>();
+                p.peek_size.filter(|_| p.peek_remember_size).map(|(w, h)| size(px(w), px(h)))
+            },
+            peek_bar_grace: peek_bar_grace(cx.global::<Prefs>()),
             peek_fullscreen: false,
             peek: None,
             next_peek_session: 1,
@@ -1175,6 +1193,12 @@ impl Explorer {
             pending_typed: None,
             applied,
             next_props_key: 1,
+            settings_filter,
+            settings_expanded: HashSet::new(),
+            settings_anchors: Rc::default(),
+            settings_index: None,
+            settings_scroll: ScrollHandle::new(),
+            settings_page: "general",
             _subscriptions: subscriptions,
             _ticker: ticker,
             _listing_receiver: listing_receiver,
@@ -1331,6 +1355,13 @@ impl Explorer {
             });
         }
         self.tick_explorer(window, cx, changed);
+        if self.tab().location == Location::Settings {
+            let index = crate::launcher::index_summary(cx);
+            if index != self.settings_index {
+                self.settings_index = index;
+                cx.notify();
+            }
+        }
     }
 
     /// Copies the playback thread's latest status; true when it changed.
@@ -1342,13 +1373,7 @@ impl Explorer {
             return false;
         }
         if status.ready && !self.peek_media_status.ready {
-            self.peek_transport_until = Some(Instant::now() + PEEK_TRANSPORT_GRACE);
-            // The saved volume; the player starts at full volume.
-            if status.volume != self.peek_volume {
-                if let Some(playback) = &self.peek_playback {
-                    playback.send(media::Command::Volume(self.peek_volume));
-                }
-            }
+            self.peek_transport_until = Some(Instant::now() + self.peek_bar_grace);
         }
         let position_only = media::Status { position: self.peek_media_status.position, ..status.clone() } == self.peek_media_status;
         self.peek_media_status = status;
@@ -1908,6 +1933,7 @@ impl Explorer {
     }
 
     fn on_prefs_changed(&mut self, cx: &mut Context<Self>) {
+        self.peek_bar_grace = peek_bar_grace(self.prefs(cx));
         let now = self.prefs(cx).visibility();
         if now != self.applied {
             self.applied = now;
@@ -3667,7 +3693,7 @@ impl Explorer {
         self.peek_transport_hovered = false;
         // Each opening starts centered and windowed; a size the user dragged is kept.
         self.peek_user_moved = false;
-        self.peek_fullscreen = false;
+        self.peek_fullscreen = cx.global::<Prefs>().peek_fullscreen;
         self.peek_scroll = ScrollHandle::new();
         self.type_buffer.clear();
         let explorer = cx.entity();
@@ -3879,6 +3905,10 @@ impl Explorer {
 
     pub fn close_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(peek) = self.peek.take() {
+            let size = self.peek_user_size.map(|s| (f32::from(s.width), f32::from(s.height)));
+            if size.is_some() && cx.global::<Prefs>().peek_remember_size && cx.global::<Prefs>().peek_size != size {
+                self.update_prefs(cx, |p| p.peek_size = size);
+            }
             // Hide now, before playback stops: a deferred hide let the controls linger for a
             // frame after the video window had already gone.
             win::hide_peek_hwnd(win::native_window_id(window));
@@ -3917,15 +3947,16 @@ impl Explorer {
                 return;
             }
         }
-        self.start_peek_playback(entry.path.clone(), *kind, window);
+        self.start_peek_playback(entry.path.clone(), *kind, window, cx);
         cx.notify();
     }
 
-    fn start_peek_playback(&mut self, path: PathBuf, kind: media::Kind, window: &Window) {
-        let result = media::Playback::start(path, kind, window);
+    fn start_peek_playback(&mut self, path: PathBuf, kind: media::Kind, window: &Window, cx: &App) {
+        let p = cx.global::<Prefs>();
+        let options = media::Options { autoplay: p.peek_autoplay, muted: p.peek_muted, repeat: p.peek_repeat, volume: self.peek_volume };
+        let result = media::Playback::start(path, kind, window, options);
         self.stop_peek_playback();
-        // The saved volume is applied once the player is ready (see `sync_peek_media_status`).
-        self.peek_transport_until = Some(Instant::now() + PEEK_TRANSPORT_GRACE);
+        self.peek_transport_until = Some(Instant::now() + self.peek_bar_grace);
         match result {
             Ok(playback) => self.peek_playback = Some(playback),
             Err(error) => self.peek_media_status.error = Some(error),
@@ -4350,10 +4381,11 @@ impl Explorer {
         }
     }
 
-    pub fn start_peek_media(&mut self, window: &Window) {
+    pub fn start_peek_media(&mut self, window: &Window, cx: &App) {
         if self.peek_playback.is_none() && self.peek_media_status.error.is_none() {
             if let Some(Preview { entry, content: PreviewContent::Media(kind), .. }) = &self.preview {
-                self.start_peek_playback(entry.path.clone(), *kind, window);
+                let (path, kind) = (entry.path.clone(), *kind);
+                self.start_peek_playback(path, kind, window, cx);
             }
         }
     }
@@ -5484,7 +5516,7 @@ impl Explorer {
             }));
             let p = d.clone();
             let excluded = cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &p));
-            items.push(item(if excluded { "Include in search again" } else { "Exclude from search" }, move |this: &mut Explorer, _, cx| {
+            items.push(item(if excluded { "Include in Quickdraw again" } else { "Exclude from Quickdraw" }, move |this: &mut Explorer, _, cx| {
                 this.toggle_search_exclude(p.clone(), cx)
             }));
             let p = d.clone();
@@ -5752,82 +5784,203 @@ impl Explorer {
         items
     }
 
-    /// Background and search settings (Settings page only).
-    pub fn background_settings_items(&self, cx: &App) -> Vec<MenuItem> {
-        let p = cx.global::<Prefs>();
-        let primary = cx.global::<crate::Resident>().primary;
-        let mut items = vec![MenuItem::Separator];
-        items.push(
-            item("Keep running in the notification area (needed for the search shortcut)", |this: &mut Explorer, _, cx| {
-                this.update_prefs(cx, |p| p.run_in_background = !p.run_in_background);
-                crate::apply_background_prefs(cx);
-            })
-            .enabled(primary)
-            .checked(p.run_in_background),
-        );
-        items.push(
-            item("Start with Windows (in the background)", |this: &mut Explorer, _, cx| {
-                this.update_prefs(cx, |p| p.start_with_windows = !p.start_with_windows);
-                crate::apply_background_prefs(cx);
-            })
-            .enabled(primary && p.run_in_background)
-            .checked(p.start_with_windows && p.run_in_background),
-        );
-        if !p.run_in_background || !primary {
-            return items;
+    fn on_settings_filter_event(&mut self, _: &Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
         }
-        // Search shortcut: common choices; anything else can be typed into settings.json.
-        items.push(MenuItem::Separator);
-        const PRESETS: [&str; 4] = ["Alt+Space", "Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+`"];
+    }
+
+    /// The lower-cased "Find a setting" text.
+    pub fn settings_query(&self, cx: &App) -> String {
+        self.settings_filter.read(cx).value().trim().to_lowercase()
+    }
+
+    /// Shows a Settings category (clearing the search, which spans every category).
+    pub fn open_settings_page(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page = id;
+        if !self.settings_filter.read(cx).value().is_empty() {
+            self.settings_filter.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn toggle_settings_expander(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if !self.settings_expanded.remove(key) {
+            self.settings_expanded.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Opens the list of a Settings drop-down under it.
+    pub fn open_settings_combo(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let (label, items) = match key {
+            "startup" => ("Open Ferrule to", self.startup_choices(cx)),
+            "new-tab" => ("New tabs open to", self.new_tab_choices(cx)),
+            "theme" => ("App theme", self.theme_choices(cx)),
+            "hotkey" => ("Quickdraw shortcut", self.hotkey_choices(cx)),
+            "peek-bar" => ("Hide the playback bar after", self.peek_bar_choices(cx)),
+            _ => return,
+        };
+        let position = self.settings_anchors.borrow().get(key).map(|b| b.bottom_left() + point(px(0.), px(4.))).unwrap_or_default();
+        self.open_menu(label, position, items, window, cx);
+    }
+
+    fn startup_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let current = cx.global::<Prefs>().startup.clone();
+        let mut items: Vec<MenuItem> = [("Home", Startup::Home), ("This PC", Startup::ThisPc), ("Last location", Startup::LastLocation)]
+            .into_iter()
+            .map(|(label, s)| {
+                let chosen = current == s;
+                item(label, move |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.startup = s.clone())).checked(chosen)
+            })
+            .collect();
+        let is_folder = matches!(current, Startup::Folder(_));
+        items.push(
+            item("A specific folder…", move |this: &mut Explorer, w, cx| {
+                if !is_folder {
+                    this.pick_setting_folder(FolderSetting::Startup, w, cx);
+                }
+            })
+            .checked(is_folder),
+        );
+        items
+    }
+
+    fn new_tab_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let current = cx.global::<Prefs>().new_tab.clone();
+        let mut items: Vec<MenuItem> =
+            [("Current folder", NewTabTarget::CurrentFolder), ("Home", NewTabTarget::Home), ("This PC", NewTabTarget::ThisPc)]
+                .into_iter()
+                .map(|(label, t)| {
+                    let chosen = current == t;
+                    item(label, move |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.new_tab = t.clone())).checked(chosen)
+                })
+                .collect();
+        let is_folder = matches!(current, NewTabTarget::Folder(_));
+        items.push(
+            item("A specific folder…", move |this: &mut Explorer, w, cx| {
+                if !is_folder {
+                    this.pick_setting_folder(FolderSetting::NewTab, w, cx);
+                }
+            })
+            .checked(is_folder),
+        );
+        items
+    }
+
+    fn theme_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let theme = cx.global::<Prefs>().theme;
+        [("Use system setting", ThemePref::System), ("Light", ThemePref::Light), ("Dark", ThemePref::Dark)]
+            .into_iter()
+            .map(|(label, t)| item(label, move |this: &mut Explorer, w, cx| this.set_theme(t, w, cx)).checked(theme == t))
+            .collect()
+    }
+
+    fn peek_bar_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let current = cx.global::<Prefs>().peek_bar_seconds;
+        PEEK_BAR_CHOICES
+            .into_iter()
+            .map(|(secs, label)| item(label, move |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.peek_bar_seconds = secs)).checked(current == secs))
+            .collect()
+    }
+
+    fn hotkey_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let p = cx.global::<Prefs>();
         let current = crate::hotkey::Hotkey::parse(&p.hotkey).ok();
-        for preset in PRESETS {
-            let chosen = current.is_some() && current == crate::hotkey::Hotkey::parse(preset).ok();
-            items.push(
-                item(format!("Search shortcut: {preset}"), move |this: &mut Explorer, _, cx| {
+        let mut items: Vec<MenuItem> = HOTKEY_PRESETS
+            .into_iter()
+            .map(|preset| {
+                let chosen = current.is_some() && current == crate::hotkey::Hotkey::parse(preset).ok();
+                item(preset, move |this: &mut Explorer, _, cx| {
                     this.update_prefs(cx, |p| p.hotkey = preset.to_string());
                     crate::apply_hotkey(cx);
-                    this.announce(format!("Search shortcut: {preset}"));
+                    this.announce(format!("Quickdraw shortcut: {preset}"));
                 })
-                .checked(chosen),
-            );
+                .checked(chosen)
+            })
+            .collect();
+        if hotkey_is_custom(p) {
+            items.push(MenuItem::Separator);
+            items.push(item(format!("Custom (from settings.json): {}", p.hotkey), |_: &mut Explorer, _, _| {}).checked(true));
         }
-        if !PRESETS.iter().any(|x| current.is_some() && current == crate::hotkey::Hotkey::parse(x).ok()) {
-            items.push(item(format!("Search shortcut: {} (from settings.json)", p.hotkey), |_: &mut Explorer, _, _| {}).checked(true));
-        }
-        if let Some(problem) = &cx.global::<crate::Resident>().hotkey_error {
-            items.push(item(format!("⚠ {problem}"), |_: &mut Explorer, _, _| {}).enabled(false).checked(true));
-        }
-        // What the search index covers.
-        items.push(MenuItem::Separator);
-        let scope = crate::index::Scope::from_prefs(p);
-        for d in self.drives.iter().filter(|d| d.connected && matches!(d.kind, fs::DriveKind::Fixed | fs::DriveKind::Removable)) {
-            let root = d.root.clone();
-            let on = scope.roots.iter().any(|r| fs::same_path_lexical(r, &root));
-            items.push(
-                item(format!("Search index includes {}", root.display()), move |this: &mut Explorer, _, cx| {
-                    let r = root.clone();
-                    let mut roots = crate::index::Scope::from_prefs(cx.global::<Prefs>()).roots;
-                    if roots.iter().any(|x| fs::same_path_lexical(x, &r)) {
-                        roots.retain(|x| !fs::same_path_lexical(x, &r));
-                    } else {
-                        roots.push(r);
-                    }
-                    this.update_prefs(cx, |p| p.index_drives = Some(roots));
-                    crate::launcher::restart(cx);
-                })
-                .checked(on),
-            );
-        }
-        for x in p.index_excludes.clone() {
-            items.push(item(format!("Excluded from search: {} (click to include)", x.display()), move |this: &mut Explorer, _, cx| {
-                this.toggle_search_exclude(x.clone(), cx)
-            }));
-        }
-        items.push(item("Re-index now", |this: &mut Explorer, _, cx| {
-            crate::launcher::restart(cx);
-            this.announce("Re-indexing");
-        }));
         items
+    }
+
+    /// Shows Windows' folder picker (on its own thread) and stores the chosen folder.
+    pub fn pick_setting_folder(&mut self, which: FolderSetting, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = win::native_window_id(window);
+        let p = cx.global::<Prefs>();
+        let (title, initial) = match which {
+            FolderSetting::Startup => ("Choose the folder Ferrule opens to", match &p.startup {
+                Startup::Folder(f) => Some(f.clone()),
+                _ => None,
+            }),
+            FolderSetting::NewTab => ("Choose the folder new tabs open to", match &p.new_tab {
+                NewTabTarget::Folder(f) => Some(f.clone()),
+                _ => None,
+            }),
+            FolderSetting::Exclude => ("Choose a folder to leave out of Quickdraw", None),
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(win::pick_folder(owner, title, initial.as_deref()));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(dir)) = rx.recv().await else { return };
+            let _ = this.update(cx, |this, cx| match which {
+                FolderSetting::Startup => this.update_prefs(cx, |p| p.startup = Startup::Folder(dir)),
+                FolderSetting::NewTab => this.update_prefs(cx, |p| p.new_tab = NewTabTarget::Folder(dir)),
+                FolderSetting::Exclude => {
+                    if !cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &dir)) {
+                        this.toggle_search_exclude(dir, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_run_in_background(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.run_in_background = on);
+        crate::apply_background_prefs(cx);
+    }
+
+    pub fn set_start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.start_with_windows = on);
+        crate::apply_background_prefs(cx);
+    }
+
+    /// Adds or removes a drive from what Quickdraw indexes.
+    pub fn toggle_index_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let mut roots = crate::index::Scope::from_prefs(cx.global::<Prefs>()).roots;
+        if roots.iter().any(|x| fs::same_path_lexical(x, &root)) {
+            roots.retain(|x| !fs::same_path_lexical(x, &root));
+        } else {
+            roots.push(root);
+        }
+        self.update_prefs(cx, |p| p.index_drives = Some(roots));
+        crate::launcher::restart(cx);
+    }
+
+    pub fn set_tree_follow(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.tree_follow = on);
+        self.reveal_in_tree(cx);
+    }
+
+    /// Turns "remember Peek's size" on or off (off forgets the saved size).
+    pub fn set_peek_remember_size(&mut self, on: bool, cx: &mut Context<Self>) {
+        let size = self.peek_user_size.map(|s| (f32::from(s.width), f32::from(s.height)));
+        self.update_prefs(cx, |p| {
+            p.peek_remember_size = on;
+            p.peek_size = if on { size } else { None };
+        });
+    }
+
+    pub fn reindex(&mut self, cx: &mut Context<Self>) {
+        crate::launcher::restart(cx);
+        self.announce("Re-indexing");
+        cx.notify();
     }
 
     /// Adds or removes a folder from the search index exclusions.
@@ -5840,7 +5993,7 @@ impl Explorer {
                 p.index_excludes.push(dir.clone());
             }
         });
-        self.announce(if was { format!("{} is searched again", dir.display()) } else { format!("{} is left out of search", dir.display()) });
+        self.announce(if was { format!("{} is back in Quickdraw", dir.display()) } else { format!("{} is left out of Quickdraw", dir.display()) });
         crate::launcher::restart(cx);
     }
 
@@ -6669,6 +6822,34 @@ fn preview_frames(frames: image::Frames<'_>, bounds: Option<(u32, u32)>, cancel:
 }
 
 /// A list entry for an item in the Recycle Bin: its original name and folder, date deleted.
+/// How long Peek's playback bar stays visible; "never hide" is a very long time.
+fn peek_bar_grace(p: &Prefs) -> Duration {
+    match p.peek_bar_seconds {
+        0 => Duration::from_secs(60 * 60 * 24 * 365),
+        s => Duration::from_secs(u64::from(s)),
+    }
+}
+
+/// A folder chosen in Settings with Windows' folder picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSetting {
+    Startup,
+    NewTab,
+    Exclude,
+}
+
+/// Playback-bar delays offered in Settings (0 = never hide).
+pub const PEEK_BAR_CHOICES: [(u8, &str); 4] = [(2, "2 seconds"), (3, "3 seconds"), (5, "5 seconds"), (0, "Never")];
+
+/// Quickdraw shortcuts offered in Settings; anything else can be typed into settings.json.
+pub const HOTKEY_PRESETS: [&str; 4] = ["Alt+Space", "Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+`"];
+
+/// The configured shortcut isn't one of the presets (set by hand in settings.json).
+pub fn hotkey_is_custom(p: &Prefs) -> bool {
+    let current = crate::hotkey::Hotkey::parse(&p.hotkey).ok();
+    !HOTKEY_PRESETS.iter().any(|x| current.is_some() && current == crate::hotkey::Hotkey::parse(x).ok())
+}
+
 pub fn recycled_entry(i: &shell::RecycledItem) -> Entry {
     let name = i.original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| i.original.display().to_string());
     Entry {

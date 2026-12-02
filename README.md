@@ -96,23 +96,24 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   couldn't be read are reported ("Incomplete", with a list). "Open file location" jumps to the item and Back
   returns to the same results, selection and scroll without searching again.
 
-**Search palette (Alt+Space)**
+**Quickdraw (Alt+Space)**
 - Ferrule keeps running in the notification area (tray icon: Open, Search, Settings, Quit) so a global
-  shortcut opens a search palette from anywhere. Launching `ferrule.exe` again hands its folder to the running
+  shortcut opens Quickdraw, a search palette, from anywhere. Launching `ferrule.exe` again hands its folder to the running
   instance; `--background` starts without a window, `--search` opens the palette, `--standalone` runs a
   separate process without tray or shortcut. Settings: keep running in the background, start with Windows,
   the shortcut (Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space, Alt+`, or any `hotkey` in settings.json).
 - Finds files and folders on every fixed drive plus Start-menu apps (desktop and Store). Ranking: exact name,
   name without extension, prefix, start of a word, anywhere, then fuzzy letters (`vsc` → Visual Studio Code);
   apps you launch often and items in your profile rise; caches, `node_modules`, `.git` and system folders sink.
-  The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and `projeadme` constrains
+  The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and `proj
+eadme` constrains
   parent folders. An empty query lists recent launches.
 - Enter opens (folders open in Ferrule), Ctrl+Enter shows the item in Ferrule, Ctrl+Shift+Enter runs as
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
   right-click shows the Windows menu; drag a result into other apps.
 - The index (`%LOCALAPPDATA%\Ferrule\index.bin`, about 40 bytes per item) loads instantly at start, is
   rescanned at background priority and kept current by watching each drive. Drives to index, "Exclude from
-  search" (folder background menu) and "Re-index now" are in Settings.
+  Quickdraw" (folder background menu) and "Quickdraw: re-index now" are in Settings.
 
 **Drag and drop**
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"
@@ -133,7 +134,8 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 - Peek (Space on one selected item, or **Peek** in its context menu) shows images, scrollable text,
   Windows thumbnails, and folder sizes and item counts. Supported audio and video play automatically.
   Peek opens in a rounded window centered on the Explorer window's monitor and fits images and video
-  to that screen. The translucent playback bar hides after three seconds.
+  to that screen. The translucent playback bar hides after three seconds. Settings > Peek sets autoplay,
+  repeat, start muted, volume, the playback-bar delay, full screen and a remembered size.
   Hover over the top or bottom edge for the corresponding controls, or use Tab to focus them.
   Use Left/Right to seek and Up/Down to browse the current list. Enter opens
   the item, and Space or Esc closes Peek and stops playback.
@@ -186,6 +188,7 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 - `src/main.rs` – startup, command line, windows
 - `src/explorer.rs` – window state and behaviour: tabs, history, selection, operations, menus, dialogs
 - `src/view.rs` – rendering
+- `src/settings.rs` – the Settings page
 - `src/fs.rs` – listing, sorting, name validation, path resolution / completion, search
 - `src/icons.rs` – native icon / thumbnail cache with background workers
 - `src/shell.rs` – shell images, Windows context menu, shortcuts, terminal, Recycle Bin list / restore
@@ -197,7 +200,7 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 - `src/index.rs` – system-wide file index (crawl, watch, save / load)
 - `src/apps.rs` – Start-menu apps
 - `src/search.rs` – matching and ranking
-- `src/launcher.rs` – the search palette window
+- `src/launcher.rs` – Quickdraw, the search palette window
 
 `cargo test` runs the unit tests (filesystem rules, the operation engine with temp fixtures, Windows
 clipboard-format data objects, drives, transfer undo, settings migration, native icons / shortcuts).

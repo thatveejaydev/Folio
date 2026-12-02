@@ -119,8 +119,8 @@ mod imp {
         let search = STATE.with(|s| {
             let s = s.borrow();
             match s.as_ref().map(|s| s.hotkey_label.as_str()) {
-                Some(k) if !k.is_empty() => format!("Search files and apps\t{k}"),
-                _ => "Search files and apps".to_string(),
+                Some(k) if !k.is_empty() => format!("Quickdraw\t{k}"),
+                _ => "Quickdraw".to_string(),
             }
         });
         let search: Vec<u16> = search.encode_utf16().chain(std::iter::once(0)).collect();

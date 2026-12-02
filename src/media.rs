@@ -62,6 +62,15 @@ impl Default for Status {
     }
 }
 
+/// How playback starts (from the Peek settings).
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub autoplay: bool,
+    pub muted: bool,
+    pub repeat: bool,
+    pub volume: u8,
+}
+
 pub enum Command {
     Toggle,
     Seek(f64),
@@ -122,12 +131,12 @@ impl Drop for Playback {
 }
 
 impl Playback {
-    pub fn start(path: PathBuf, kind: Kind, window: &Window) -> Result<Self, String> {
+    pub fn start(path: PathBuf, kind: Kind, window: &Window, options: Options) -> Result<Self, String> {
         #[cfg(windows)]
         let parent =
             native::parent_handle(window).ok_or("Can't find the window for media playback.")?;
         #[cfg(not(windows))]
-        let _ = (path, kind, window);
+        let _ = (path, kind, window, options);
         #[cfg(not(windows))]
         return Err("Peek playback requires Windows.".into());
 
@@ -151,6 +160,7 @@ impl Playback {
                         &worker_status,
                         &worker_surface,
                         &worker_cancelled,
+                        options,
                     ) {
                         *worker_status.lock().unwrap() = Status {
                             error: Some(error),
@@ -353,6 +363,7 @@ mod native {
         status: &Mutex<Status>,
         surface: &Surface,
         cancelled: &AtomicBool,
+        options: Options,
     ) -> Result<(), String> {
         use windows::core::Interface;
 
@@ -401,7 +412,7 @@ mod native {
         unsafe {
             create(
                 PCWSTR(path.as_ptr()),
-                true.into(),
+                options.autoplay.into(),
                 MFP_OPTION_FREE_THREADED_CALLBACK,
                 callback.as_raw(),
                 video.0,
@@ -457,6 +468,13 @@ mod native {
                 if !state.ready {
                     if let Ok(item) = mp.GetMediaItem() {
                         state.ready = true;
+                        state.repeating = options.repeat;
+                        if mp.SetVolume(f32::from(options.volume) / 100.).is_ok() {
+                            state.volume = options.volume;
+                        }
+                        if options.muted && mp.SetMute(true).is_ok() {
+                            state.muted = true;
+                        }
                         if kind == Kind::Video {
                             let (mut has_video, mut selected) = (BOOL::default(), BOOL::default());
                             if item.HasVideo(Some(&mut has_video), Some(&mut selected)).is_ok() {

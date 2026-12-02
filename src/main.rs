@@ -14,6 +14,7 @@ mod ops;
 mod pdf;
 mod prefs;
 mod search;
+mod settings;
 mod preview;
 mod shell;
 mod tray;
@@ -286,8 +287,8 @@ pub fn apply_hotkey(cx: &mut App) {
 fn update_tray_texts(cx: &App) {
     let label = hotkey::Hotkey::parse(&cx.global::<Prefs>().hotkey).map(|k| k.label()).unwrap_or_default();
     let tooltip = match &cx.global::<Resident>().hotkey_error {
-        None if !label.is_empty() => format!("Ferrule — {label} to search"),
-        _ => "Ferrule — search shortcut unavailable".to_string(),
+        None if !label.is_empty() => format!("Ferrule — {label} for Quickdraw"),
+        _ => "Ferrule — Quickdraw shortcut unavailable".to_string(),
     };
     tray::set_texts(tooltip, label);
 }

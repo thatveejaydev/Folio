@@ -1,4 +1,4 @@
-//! The search palette: a borderless, always-on-top window opened by the global hotkey that
+//! Quickdraw, the search palette: a borderless, always-on-top window opened by the global hotkey that
 //! finds files, folders and apps. The window is created once and then only shown and hidden,
 //! so it appears instantly; the index and app list live in [`Engine`] for the whole session.
 
@@ -178,7 +178,7 @@ fn refresh_apps(cx: &mut App) {
 /// The text for the index state.
 fn index_status(cx: &App) -> String {
     let Some(engine) = cx.try_global::<Launcher>().and_then(|l| l.engine.as_ref()) else {
-        return "Search is off: turn on \"Keep running in the notification area\" in Settings".into();
+        return "Quickdraw is off: turn on \"Keep running in the notification area\" in Settings".into();
     };
     let s = engine.index.status();
     let n = thousands(s.items);
@@ -188,6 +188,14 @@ fn index_status(cx: &App) -> String {
         Phase::Scanning { root } => format!("Indexing {root} — {n} items so far"),
         Phase::Ready => format!("{n} items indexed"),
     }
+}
+
+/// The index state for Settings: its text, and whether a scan is still running. `None`
+/// while Quickdraw is off.
+pub fn index_summary(cx: &App) -> Option<(String, bool)> {
+    let engine = cx.try_global::<Launcher>().and_then(|l| l.engine.as_ref())?;
+    let busy = !matches!(engine.index.status().phase, Phase::Ready);
+    Some((index_status(cx), busy))
 }
 
 fn thousands(n: usize) -> String {
@@ -269,7 +277,7 @@ pub fn ensure_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Palette>, 
     let result = cx.open_window(options, |window, cx| {
         win::style_palette_window(window);
         hwnd = win::native_window_id(window);
-        window.set_window_title("Ferrule search");
+        window.set_window_title("Quickdraw");
         window.on_window_should_close(cx, |_, cx| {
             // Alt+F4 hides it; it is reused.
             hide(cx);
@@ -330,7 +338,7 @@ pub struct Palette {
 
 impl Palette {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files, folders and apps"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Quickdraw: search files, folders and apps"));
         let input_events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
                 this.on_query_changed(cx);
@@ -774,7 +782,7 @@ impl Render for Palette {
         let rows = self.rows();
         let mut list = div().id("palette-results").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).py_1();
         if rows.is_empty() && !self.query.trim().is_empty() {
-            let text = if cx.try_global::<Launcher>().is_some_and(|l| l.engine.is_some()) { "No matches" } else { "Search is off" };
+            let text = if cx.try_global::<Launcher>().is_some_and(|l| l.engine.is_some()) { "No matches" } else { "Quickdraw is off" };
             list = list.child(h_flex().h(px(ROW_HEIGHT)).px_4().text_sm().text_color(muted).child(text));
         }
         for row in rows {
