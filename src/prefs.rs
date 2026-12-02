@@ -185,6 +185,8 @@ pub struct Prefs {
     #[serde(default = "dark")]
     pub theme: ThemePref,
     pub window: Option<WindowPlacement>,
+    /// Peek's playback volume, 0–100.
+    pub peek_volume: u8,
 }
 
 impl Default for Prefs {
@@ -198,6 +200,7 @@ impl Default for Prefs {
             show_hidden: false,
             show_protected: false,
             sidebar_width: 220.,
+            peek_volume: 100,
             col_date: 170.,
             col_type: 140.,
             col_size: 110.,

@@ -973,6 +973,11 @@ pub struct DirStats {
 
 /// Total size of a file or folder tree (doesn't follow junctions).
 pub fn tree_stats(path: &Path, cancel: &AtomicBool) -> DirStats {
+    tree_stats_progress(path, cancel, &mut |_| {})
+}
+
+/// [`tree_stats`] that reports running totals after each folder it reads.
+pub fn tree_stats_progress(path: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(&DirStats)) -> DirStats {
     let mut stats = DirStats::default();
     if cancel.load(AtomicOrdering::Relaxed) {
         return stats;
@@ -1024,6 +1029,7 @@ pub fn tree_stats(path: &Path, cancel: &AtomicBool) -> DirStats {
                 stats.bytes += md.len();
             }
         }
+        progress(&stats);
     }
     stats
 }

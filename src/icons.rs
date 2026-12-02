@@ -5,6 +5,10 @@
 //! worker threads (separate pools for icons and for slower thumbnails), so the rows on
 //! screen come first while scrolling. The cache is bounded; evicted images release their
 //! GPU textures.
+//!
+//! The selected item's preview uses an urgent lane ([`Icons::get_urgent`]): its own worker
+//! and a tiny newest-first queue, so a folder full of slow thumbnails can't delay it. (The
+//! design follows RustyFiles' thumbnail service, MIT License; see `THIRD_PARTY_NOTICES.md`.)
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -48,8 +52,17 @@ struct Queue {
 
 /// Most queued requests per pool; older ones are dropped (and re-requested if still visible).
 const MAX_QUEUE: usize = 600;
+/// Urgent requests kept; older ones are dropped (only the newest selection matters).
+const MAX_URGENT: usize = 3;
 /// Most cached images per window.
 const MAX_CACHED: usize = 2500;
+/// Images above this size are preview thumbnails ([`PREVIEW_THUMB_PX`]), cached separately.
+const LARGE_PX: u32 = 256;
+/// How many preview-sized thumbnails stay cached (each up to 4 MB).
+const MAX_LARGE: usize = 6;
+/// The shell thumbnail shown while a preview image decodes. Windows caches photo thumbnails
+/// at this size, so it's usually instant and sharp enough not to look like a placeholder.
+pub const PREVIEW_THUMB_PX: u32 = 1024;
 
 /// File types whose icon depends on the file itself (embedded resources, link targets).
 const PER_ITEM: [&str; 13] = ["exe", "ico", "lnk", "url", "cur", "ani", "scr", "msc", "cpl", "appref-ms", "website", "msi", "icl"];
@@ -149,6 +162,9 @@ pub struct Icons {
     clock: u64,
     icons: Arc<Queue>,
     thumbs: Arc<Queue>,
+    urgent: Arc<Queue>,
+    /// Keys queued on the urgent lane (so repeated renders don't queue them again).
+    urgent_keys: std::collections::HashSet<Key>,
     tx: mpsc::Sender<Reply>,
     rx: mpsc::Receiver<Reply>,
     /// Native images disabled (tests / non-Windows).
@@ -159,17 +175,49 @@ impl Icons {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let mk = || Arc::new(Queue { items: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false) });
-        let (icons, thumbs) = (mk(), mk());
+        let (icons, thumbs, urgent) = (mk(), mk(), mk());
         let enabled = cfg!(windows);
         if enabled {
-            for (q, n) in [(&icons, 2), (&thumbs, 2)] {
+            for (q, n) in [(&icons, 2), (&thumbs, 2), (&urgent, 1)] {
                 for _ in 0..n {
                     let (q, tx) = (q.clone(), tx.clone());
                     std::thread::spawn(move || worker(q, tx));
                 }
             }
         }
-        Self { map: HashMap::new(), clock: 0, icons, thumbs, tx, rx, enabled }
+        Self { map: HashMap::new(), clock: 0, icons, thumbs, urgent, urgent_keys: Default::default(), tx, rx, enabled }
+    }
+
+    /// Like [`Icons::get`], but a miss (or a request still waiting in the bulk queue) goes to
+    /// the urgent lane, ahead of every folder thumbnail.
+    pub fn get_urgent(&mut self, source: Source, px: u32) -> Option<Arc<RenderImage>> {
+        if !self.enabled {
+            return None;
+        }
+        self.clock += 1;
+        let key = Key { source, px };
+        match self.map.get_mut(&key) {
+            Some(Slot::Ready(img, used)) => {
+                *used = self.clock;
+                return Some(img.clone());
+            }
+            Some(Slot::Failed) => return None,
+            _ => {}
+        }
+        if !self.urgent_keys.insert(key.clone()) {
+            return None;
+        }
+        self.map.entry(key.clone()).or_insert(Slot::Pending);
+        let mut items = self.urgent.items.lock().unwrap();
+        items.push_back(key);
+        while items.len() > MAX_URGENT {
+            if let Some(old) = items.pop_front() {
+                self.urgent_keys.remove(&old);
+                let _ = self.tx.send((old, Err(())));
+            }
+        }
+        self.urgent.ready.notify_one();
+        None
     }
 
     /// The image for `source` at `px` device pixels, if ready; otherwise queues it.
@@ -211,13 +259,32 @@ impl Icons {
         let mut changed = false;
         while let Ok((key, reply)) = self.rx.try_recv() {
             changed = true;
+            self.urgent_keys.remove(&key);
             match reply {
                 Err(()) => {
-                    self.map.remove(&key);
+                    // Dropped from a full queue; it may still be ready (the other lane got it).
+                    if matches!(self.map.get(&key), Some(Slot::Pending)) {
+                        self.map.remove(&key);
+                    }
                 }
+                // Both lanes may fetch the same key; keep the first result.
+                Ok(_) if matches!(self.map.get(&key), Some(Slot::Ready(..))) => {}
                 Ok(bmp) => {
                     let slot = bmp.and_then(to_image).map(|i| Slot::Ready(i, self.clock)).unwrap_or(Slot::Failed);
                     self.map.insert(key, slot);
+                }
+            }
+        }
+        // Preview-sized thumbnails are megabytes each: keep only the few most recently used.
+        let large = |k: &Key| k.px > LARGE_PX;
+        if self.map.iter().filter(|(k, s)| large(k) && matches!(s, Slot::Ready(..))).count() > MAX_LARGE {
+            let mut ready: Vec<(u64, Key)> = self.map.iter()
+                .filter_map(|(k, s)| match s { Slot::Ready(_, used) if large(k) => Some((*used, k.clone())), _ => None })
+                .collect();
+            ready.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+            for (_, k) in ready.into_iter().skip(MAX_LARGE) {
+                if let Some(Slot::Ready(img, _)) = self.map.remove(&k) {
+                    cx.drop_image(img, Some(window));
                 }
             }
         }
@@ -249,7 +316,7 @@ impl Icons {
 
 impl Drop for Icons {
     fn drop(&mut self) {
-        for q in [&self.icons, &self.thumbs] {
+        for q in [&self.icons, &self.thumbs, &self.urgent] {
             q.closed.store(true, Ordering::Relaxed);
             q.ready.notify_all();
         }

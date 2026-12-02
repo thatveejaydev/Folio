@@ -20,6 +20,12 @@ version = "0.62"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Globalization",
+    "Win32_Graphics_Imaging",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

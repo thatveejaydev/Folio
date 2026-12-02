@@ -507,8 +507,9 @@ mod imp {
 
     /// Starts a native shell drag of `paths` so they can be dropped on Explorer, the desktop
     /// or other apps (which show their own "Copy to"/"Move to" hint). Runs on its own thread
-    /// because the OLE drag loop is modal.
-    pub fn start_drag_out(paths: Vec<PathBuf>, on_done: impl FnOnce() + Send + 'static) {
+    /// because the OLE drag loop is modal. `on_ended` runs as soon as the drag loop returns
+    /// (the drop has happened); `on_done` runs after the data object is no longer served.
+    pub fn start_drag_out(paths: Vec<PathBuf>, on_ended: impl FnOnce() + Send + 'static, on_done: impl FnOnce() + Send + 'static) {
         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         unsafe {
             let _ = ReleaseCapture();
@@ -521,6 +522,7 @@ mod imp {
             let attached = AttachThreadInput(me, ui_thread, true).as_bool();
             let _ = OleInitialize(None);
             let debug = std::env::var_os("FERRULE_DEBUG").is_some();
+            let mut on_ended = Some(on_ended);
             if let Some(data) = shell_data_object(&paths) {
                 // Ask targets to complete the drop synchronously; otherwise Explorer reads the
                 // data object asynchronously after this thread has gone away.
@@ -529,6 +531,9 @@ mod imp {
                 }
                 let source: IDropSource = DropSource.into();
                 let r = SHDoDragDrop(None, &data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+                if let Some(f) = on_ended.take() {
+                    f();
+                }
                 // Keep serving the data object briefly in case a target still reads it.
                 let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
                 let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
@@ -544,6 +549,9 @@ mod imp {
                 }
             } else if debug {
                 eprintln!("no data object for {paths:?}");
+            }
+            if let Some(f) = on_ended.take() {
+                f();
             }
             OleUninitialize();
             if attached {
@@ -758,6 +766,141 @@ mod imp {
         }
     }
 
+    /// Puts a decoded image (first frame, BGRA) on the clipboard as a 32-bit DIB with alpha
+    /// and as PNG, which apps that keep transparency prefer.
+    pub fn set_clipboard_image(image: &gpui_kit::RenderImage) -> Result<(), String> {
+        use image::ImageEncoder;
+        use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER};
+        let size = image.size(0);
+        let (width, height) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
+        let bgra = image.as_bytes(0).ok_or("no pixels")?;
+        let stride = width as usize * 4;
+        if width == 0 || height == 0 || bgra.len() < stride * height as usize {
+            return Err("no pixels".into());
+        }
+        let mut rgba = bgra[..stride * height as usize].to_vec();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| e.to_string())?;
+        let header = BITMAPV5HEADER {
+            bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: width as i32,
+            bV5Height: height as i32,
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5SizeImage: (stride * height as usize) as u32,
+            bV5RedMask: 0x00ff_0000,
+            bV5GreenMask: 0x0000_ff00,
+            bV5BlueMask: 0x0000_00ff,
+            bV5AlphaMask: 0xff00_0000,
+            bV5CSType: 0x7352_4742, // LCS_sRGB
+            bV5Intent: 4,           // LCS_GM_IMAGES
+            ..Default::default()
+        };
+        let header_len = std::mem::size_of::<BITMAPV5HEADER>();
+        let mut dib = Vec::with_capacity(header_len + stride * height as usize);
+        dib.extend_from_slice(unsafe { std::slice::from_raw_parts(&header as *const BITMAPV5HEADER as *const u8, header_len) });
+        // Bottom-up rows: some apps mishandle top-down (negative height) DIBs.
+        for row in (0..height as usize).rev() {
+            dib.extend_from_slice(&bgra[row * stride..(row + 1) * stride]);
+        }
+        let _guard = ClipboardGuard::open()?;
+        unsafe {
+            EmptyClipboard().map_err(|e| e.message().to_string())?;
+            let h = global_from_bytes(&dib)?;
+            SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(h.0))).map_err(|e| e.message().to_string())?;
+            let format = RegisterClipboardFormatW(w!("PNG"));
+            if format != 0 {
+                let h = global_from_bytes(&png)?;
+                let _ = SetClipboardData(format, Some(HANDLE(h.0)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the system move loop for Peek (dragging its header). Posted, so it begins after
+    /// the current mouse handler returns.
+    pub fn begin_peek_move(hwnd: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND};
+        unsafe {
+            let _ = ReleaseCapture();
+            // SC_MOVE | HTCAPTION: move with the mouse rather than the keyboard.
+            let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_SYSCOMMAND, WPARAM(SC_MOVE as usize | 2), LPARAM(0));
+        }
+    }
+
+    /// Starts the system sizing loop from an edge or corner (`WMSZ_*`: 1 left, 2 right, 3 top,
+    /// 4 top-left, 5 top-right, 6 bottom, 7 bottom-left, 8 bottom-right).
+    pub fn begin_peek_resize(hwnd: isize, edge: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_SIZE, WM_SYSCOMMAND};
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_SYSCOMMAND, WPARAM(SC_SIZE as usize | edge as usize), LPARAM(0));
+        }
+    }
+
+    /// Resizes Peek around its current center, kept on its monitor's work area (after the
+    /// user moved it).
+    pub fn resize_peek_in_place(hwnd: isize, width: i32, height: i32) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = HWND(hwnd as *mut c_void);
+        let mut rect = RECT::default();
+        unsafe {
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return;
+            }
+        }
+        let Some(work) = peek_work_area(hwnd.0 as isize) else { return };
+        let width = width.clamp(1, (work.right - work.left).max(1));
+        let height = height.clamp(1, (work.bottom - work.top).max(1));
+        let x = ((rect.left + rect.right) / 2 - width / 2).clamp(work.left, work.right - width);
+        let y = ((rect.top + rect.bottom) / 2 - height / 2).clamp(work.top, work.bottom - height);
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    /// Covers the whole monitor the owner is on, taskbar included.
+    pub fn fullscreen_peek_hwnd(hwnd: isize, owner: isize) {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let monitor = MonitorFromWindow(HWND(owner as *mut c_void), MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let r = info.rcMonitor;
+            let _ = SetWindowPos(HWND(hwnd as *mut c_void), None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    /// The owner's monitor in logical pixels (full screen), with its scale.
+    pub fn peek_monitor_geometry(owner: isize) -> Option<(gpui_kit::Size<gpui_kit::Pixels>, f32)> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let monitor = MonitorFromWindow(HWND(owner as *mut c_void), MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            let dpi = GetDpiForWindow(HWND(owner as *mut c_void));
+            if dpi == 0 {
+                return None;
+            }
+            let scale = dpi as f32 / 96.;
+            let r = info.rcMonitor;
+            Some((gpui_kit::size(gpui_kit::px((r.right - r.left) as f32 / scale), gpui_kit::px((r.bottom - r.top) as f32 / scale)), scale))
+        }
+    }
+
     /// Lets DWM round a native top-level window with anti-aliased corners (Windows 11, radius
     /// matches `PEEK_CORNER_RADIUS`). A GDI window region would be a jagged 1-bit staircase.
     pub(crate) fn round_peek_hwnd(hwnd: HWND) {
@@ -883,7 +1026,8 @@ mod imp_fallback {
     pub fn left_button_down() -> bool {
         false
     }
-    pub fn start_drag_out(_: Vec<PathBuf>, on_done: impl FnOnce() + Send + 'static) {
+    pub fn start_drag_out(_: Vec<PathBuf>, on_ended: impl FnOnce() + Send + 'static, on_done: impl FnOnce() + Send + 'static) {
+        on_ended();
         on_done()
     }
     pub fn move_file(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
@@ -916,6 +1060,12 @@ mod imp_fallback {
     pub fn preview_image_pixel_bounds() -> Option<(u32, u32)> { None }
     pub fn show_peek_hwnd(_: isize) {}
     pub fn hide_peek_hwnd(_: isize) {}
+    pub fn set_clipboard_image(_: &gpui_kit::RenderImage) -> Result<(), String> { Err("not supported".into()) }
+    pub fn begin_peek_move(_: isize) {}
+    pub fn begin_peek_resize(_: isize, _: u32) {}
+    pub fn resize_peek_in_place(_: isize, _: i32, _: i32) {}
+    pub fn fullscreen_peek_hwnd(_: isize, _: isize) {}
+    pub fn peek_monitor_geometry(_: isize) -> Option<(gpui_kit::Size<gpui_kit::Pixels>, f32)> { None }
     pub fn drive_roots() -> Vec<PathBuf> {
         vec![PathBuf::from("/")]
     }

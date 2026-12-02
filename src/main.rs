@@ -6,9 +6,12 @@ mod fs;
 mod icons;
 mod media;
 mod ops;
+mod pdf;
 mod prefs;
+mod preview;
 mod shell;
 mod view;
+mod wic;
 mod win;
 
 use std::path::PathBuf;
@@ -26,6 +29,39 @@ pub fn apply_theme(t: ThemePref, window: Option<&mut Window>, cx: &mut App) {
         ThemePref::Light => Theme::change(ThemeMode::Light, window, cx),
         ThemePref::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
+    if cx.global::<Theme>().mode.is_dark() {
+        Theme::update(cx, explorer_dark);
+    }
+}
+
+/// Windows 11 File Explorer's dark palette (sampled from Explorer itself): a #202020 tab
+/// strip, #2c2c2c active tab and address row, #383838 boxes, #191919 panes, #333333 selection.
+fn explorer_dark(t: &mut Theme) {
+    let c = |hex: u32| -> Hsla { rgb(hex).into() };
+    t.background = c(0x191919);
+    t.foreground = c(0xffffff);
+    t.muted_foreground = c(0xa6a6a6);
+    t.muted = c(0x2c2c2c);
+    t.border = c(0x2e2e2e);
+    t.input = c(0x383838);
+    t.secondary = c(0x383838);
+    t.secondary_hover = c(0x3f3f3f);
+    t.secondary_active = c(0x333333);
+    t.popover = c(0x2c2c2c);
+    t.colors.list = c(0x191919);
+    t.list_hover = c(0x2d2d2d);
+    t.list_active = c(0x333333);
+    t.sidebar = c(0x191919);
+    t.sidebar_border = c(0x3a3a3a);
+    t.sidebar_accent = c(0x2d2d2d);
+    t.title_bar = c(0x202020);
+    t.title_bar_border = c(0x202020);
+    t.tab_bar = c(0x202020);
+    t.tab = c(0x202020);
+    t.tab_active = c(0x2c2c2c);
+    t.status_bar = c(0x1c1c1c);
+    t.status_bar_border = c(0x1c1c1c);
+    t.window_border = c(0x2e2e2e);
 }
 
 /// Whether a saved window rectangle is still usable: big enough and with its title bar

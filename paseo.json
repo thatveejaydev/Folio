@@ -1,0 +1,7 @@
+{
+  "scripts": {
+    "Run (auto-update)": {
+      "command": "cargo watch -x run"
+    }
+  }
+}

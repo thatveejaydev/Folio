@@ -278,7 +278,7 @@ mod native {
     }
 
     impl VideoWindow {
-        fn place(&self, target: VideoPlacement, layer: HWND, player: &IMFPMediaPlayer) {
+        fn place(&self, target: VideoPlacement, video_size: Option<(u32, u32)>, layer: HWND, player: &IMFPMediaPlayer) {
             let VideoPlacement {
                 x,
                 y,
@@ -295,6 +295,11 @@ mod native {
                     height,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 );
+                // Fill instead of leaving a pixel-wide letterbox from rounding.
+                let [left, top, right, bottom] = video_size
+                    .and_then(|(w, h)| crate::preview::zoom::snug_crop((w as f32, h as f32), (width as f32, height as f32)))
+                    .unwrap_or([0., 0., 1., 1.]);
+                let _ = player.SetVideoSourceRect(&MFVideoNormalizedRect { left, top, right, bottom });
                 let _ = player.UpdateVideo();
             }
         }
@@ -422,7 +427,7 @@ mod native {
         }
         let mut state = Status::default();
         let mut ended = false;
-        let mut rect = None;
+        let mut rect = (None, None);
         let started = Instant::now();
         let mut video_size_deadline = None;
 
@@ -542,10 +547,10 @@ mod native {
                     seconds(mp.GetPosition(&MFP_POSITIONTYPE_100NS))
                 };
                 if state.ready && state.has_video != Some(false) && !video.0.is_invalid() {
-                    let target = *surface.0.lock().unwrap();
+                    let target = (*surface.0.lock().unwrap(), state.video_size);
                     if target != rect {
-                        if let Some(target) = target {
-                            video.place(target, layer, mp);
+                        if let Some(placement) = target.0 {
+                            video.place(placement, target.1, layer, mp);
                         }
                         rect = target;
                     }

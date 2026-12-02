@@ -17,7 +17,7 @@ use crate::fs::{self, DirStats, DriveInfo, Entry, Location, SortKey};
 use crate::ops::{self, Kind, Operation, Outcome, Resolution};
 use crate::prefs::{NewTabTarget, Prefs, Startup, ThemePref, ViewMode};
 use crate::win;
-use crate::{icons, media, shell};
+use crate::{icons, media, pdf, preview, shell, wic};
 
 actions!(
     ferrule,
@@ -41,11 +41,28 @@ pub const CONTEXT: &str = "Explorer";
 pub const LIST_CONTEXT: &str = "FileList";
 pub const PEEK_CONTEXT: &str = "Peek";
 /// Matches DWM's Windows 11 round-corner radius, which clips Peek's native video window.
-pub const PEEK_CORNER_RADIUS: f32 = 8.;pub const PEEK_HEADER_HEIGHT: f32 = 44.;
+pub const PEEK_CORNER_RADIUS: f32 = 8.;
+/// Width of Peek's outline; content inside it is rounded by the radius less this.
+pub const PEEK_BORDER: f32 = 1.;
+pub const PEEK_HEADER_HEIGHT: f32 = 44.;
+/// Peek's focusable controls: the header's, then the transport's.
+pub const PEEK_HEADER_CONTROLS: usize = 9;
+pub const PEEK_CONTROL_COUNT: usize = PEEK_HEADER_CONTROLS + 4;
+pub const PEEK_VOLUME_CONTROL: usize = PEEK_CONTROL_COUNT - 1;
+/// Seeks sent at most this often while scrubbing; the last position is sent on release.
+const PEEK_SCRUB_INTERVAL: Duration = Duration::from_millis(80);
+/// After a release the dragged position stays shown while the player catches up (no snapback).
+const PEEK_SCRUB_HOLD: Duration = Duration::from_millis(800);
+/// The transport stays this long after the pointer leaves it (no flicker at the edge).
+/// Largest file Copy image reads into memory.
+const COPY_IMAGE_MAX_BYTES: u64 = 256 << 20;
+const PEEK_TRANSPORT_LINGER: Duration = Duration::from_millis(600);
 pub const PEEK_TRANSPORT_HEIGHT: f32 = 42.;
 const PEEK_TRANSPORT_GRACE: Duration = Duration::from_secs(3);
 /// Longest Peek waits, hidden, for a video's size before showing anyway.
 const PEEK_SHOW_WAIT: Duration = media::VIDEO_SIZE_WAIT;
+/// Longest Peek waits, hidden, for an image's header dimensions.
+const PEEK_IMAGE_HEADER_WAIT: Duration = Duration::from_millis(150);
 
 fn peek_control_regions(bounds: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
     let header = Bounds::new(bounds.origin, size(bounds.size.width, px(PEEK_HEADER_HEIGHT)));
@@ -209,8 +226,18 @@ pub struct TreeNode {
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
     Loading,
-    Image { image: Arc<RenderImage>, dimensions: (u32, u32) },
-    Text { text: SharedString, truncated: bool },
+    /// An image is decoding: its shell thumbnail shows meanwhile, sized by the header's
+    /// dimensions (when read) so the final image doesn't change Peek's size.
+    ImagePending { dimensions: Option<(u32, u32)> },
+    /// `dimensions` are the source pixels (after orientation); `full` means the texture has
+    /// every source pixel (no display downscale), so zooming past it gains nothing.
+    Image { image: Arc<RenderImage>, dimensions: (u32, u32), alpha: bool, full: bool, info: Arc<Vec<(String, String)>> },
+    Text(Arc<preview::TextDoc>),
+    Table(Arc<preview::Table>),
+    Hex { bytes: Arc<[u8]>, truncated: bool },
+    Pdf(Arc<pdf::PdfInfo>),
+    /// The content is a PDF (found by sniffing); the UI starts the PDF viewer.
+    PdfFound,
     Media(media::Kind),
     Folder { stats: Option<DirStats>, measuring: bool },
     Thumbnail,
@@ -218,7 +245,7 @@ pub enum PreviewContent {
 }
 
 pub struct Preview {
-    key: u64,
+    pub key: u64,
     pub entry: Arc<Entry>,
     pub content: PreviewContent,
     cancel: Arc<AtomicBool>,
@@ -228,6 +255,37 @@ impl Drop for Preview {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZoomTarget {
+    Step(f32),
+    Fit,
+    Actual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageZoom {
+    pub zoom: f32,
+    pub offset: (f32, f32),
+}
+
+/// Peek's draggable transport sliders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubTrack {
+    Position,
+    Volume,
+}
+
+pub struct PeekScrub {
+    pub track: ScrubTrack,
+    pub fraction: f32,
+    last_sent: Instant,
+}
+
+/// Whether a throttled scrub update should be sent now (always on release).
+fn scrub_due(last_sent: Instant, now: Instant, release: bool) -> bool {
+    release || now.duration_since(last_sent) >= PEEK_SCRUB_INTERVAL
 }
 
 struct Peek {
@@ -330,6 +388,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", ClearSelection, l),
         KeyBinding::new("f2", Rename, l),
         KeyBinding::new("delete", Delete, l),
+        KeyBinding::new("ctrl-d", Delete, l),
         KeyBinding::new("shift-delete", DeletePermanently, l),
         KeyBinding::new("ctrl-c", Copy, l),
         KeyBinding::new("ctrl-x", Cut, l),
@@ -652,8 +711,6 @@ pub enum Modal {
 pub struct OpEntry {
     pub op: Operation,
     pub status: ops::Status,
-    pub finished_at: Option<Instant>,
-    pub summary: Option<(String, bool)>,
     /// Clipboard sequence number when a cut was pasted; cleanup only if unchanged since.
     clip_seq: Option<u32>,
     /// Whether finishing this operation adds an undo step (undo operations don't).
@@ -717,13 +774,6 @@ impl UndoStep {
             }
         }
     }
-}
-
-#[derive(Clone, PartialEq)]
-pub struct Notice {
-    pub text: String,
-    pub error: bool,
-    pub at: Instant,
 }
 
 #[derive(Clone)]
@@ -794,13 +844,17 @@ enum Msg {
     Children { dir: PathBuf, list: Result<Vec<PathBuf>, String>, menu_at: Option<Point<Pixels>> },
     ShellMenuDone { result: Result<Option<String>, String>, paths: Vec<PathBuf> },
     Preview { key: u64, content: PreviewContent },
+    Pdf { key: u64, reply: pdf::Reply },
     RestoreDone { results: Vec<(PathBuf, Result<PathBuf, String>)> },
     Completions { generation: u64, list: Vec<String> },
     TypedPath { generation: u64, raw: String, path: PathBuf, result: Result<bool, String> },
     Drives(Vec<DriveInfo>),
     FsChanged(Vec<PathBuf>),
-    Notice(String, bool),
+    /// Text for the screen-reader live region, from a worker thread.
+    Announce(String),
     PropsStats { key: u64, stats: DirStats },
+    /// The shell drag loop for drag-out `generation` returned (the drop is over).
+    DragOutEnded(u64),
     DragOutDone,
 }
 
@@ -819,6 +873,8 @@ pub struct Explorer {
     suppress_path_change: bool,
     pub filter_input: Entity<InputState>,
     suppress_filter_change: bool,
+    /// The address box shows the search field instead of the path (kept open while filtering).
+    pub search_open: bool,
     pub rename_input: Entity<InputState>,
     pub renaming: Option<Renaming>,
     pub drives: Vec<DriveInfo>,
@@ -829,7 +885,6 @@ pub struct Explorer {
     pub ops: Vec<OpEntry>,
     pub menu: Option<Menu>,
     pub modal: Option<Modal>,
-    pub notice: Option<Notice>,
     pub announcement: String,
     pub cut_paths: HashSet<PathBuf>,
     type_buffer: String,
@@ -848,6 +903,10 @@ pub struct Explorer {
     /// The file list has keyboard focus (cursor ring shown).
     pub list_focus_visible: Cell<bool>,
     pub tab_scroll: ScrollHandle,
+    /// Items in a shell drag started from this window, until that drag ends.
+    /// Cleared as soon as the shell drag loop returns, so the next drag-out isn't blocked.
+    dragging_out: Option<(u64, Vec<PathBuf>)>,
+    drag_out_gen: u64,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     listing_tx: async_channel::Sender<Msg>,
@@ -873,12 +932,39 @@ pub struct Explorer {
     next_preview_key: u64,
     preview_jobs: Option<async_channel::Sender<Option<PreviewJob>>>,
     preview_image: Option<Arc<RenderImage>>,
+    /// The open PDF of the current preview (its own worker renders pages).
+    pub pdf_view: Option<pdf::PdfView>,
+    pdf_retired: Vec<pdf::PdfView>,
+    preview_trace: Option<preview::Trace>,
+    /// Virtual lists for text / table / hex previews (pane and Peek scroll separately).
+    pub pane_list_scroll: UniformListScrollHandle,
+    pub peek_list_scroll: UniformListScrollHandle,
+    pub pane_pdf_scroll: ScrollHandle,
+    /// Peek image zoom: `None` fits the image; otherwise zoom factor and image offset.
+    pub peek_zoom: Option<ImageZoom>,
+    pub peek_pan: Option<Point<Pixels>>,
+    pub peek_image_area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A full-resolution decode was requested for this preview key.
+    full_image_requested: Option<u64>,
+    /// Peek's size set by the user (resized by dragging an edge), kept for later openings.
+    pub peek_user_size: Option<Size<Pixels>>,
+    pub peek_fullscreen: bool,
     peek: Option<Peek>,
     next_peek_session: u64,
     /// Hidden Peek window kept for reuse, with its HWND.
     peek_window: Option<(WindowHandle<crate::view::PeekWindow>, isize)>,
     pub peek_focus: FocusHandle,
-    pub peek_controls: [FocusHandle; 8],
+    pub peek_controls: [FocusHandle; PEEK_CONTROL_COUNT],
+    /// A transport slider being dragged, and the position held after release.
+    pub peek_scrub: Option<PeekScrub>,
+    /// When the shown animated image started, so frames advance from its first paint.
+    pub peek_image_epoch: Rc<Cell<Option<(ImageId, Instant)>>>,
+    pub peek_scrub_hold: Option<(ScrubTrack, f32, Instant)>,
+    /// Volume used for new playback (saved in preferences).
+    pub peek_volume: u8,
+    /// The user moved Peek, or is resizing it from an edge.
+    pub peek_user_moved: bool,
+    pub peek_resizing: bool,
     pub peek_scroll: ScrollHandle,
     pub peek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub peek_header_hovered: bool,
@@ -914,7 +1000,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> Self {
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a path, %VARIABLE% or \\\\server"));
-        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter (Enter: search subfolders)"));
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name or a pattern like *.pdf; Enter looks in subfolders too"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
@@ -939,7 +1025,7 @@ impl Explorer {
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
                 if cx.global::<Prefs>().theme == ThemePref::System {
-                    gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                    crate::apply_theme(ThemePref::System, Some(window), cx);
                 }
             }),
         ];
@@ -1001,6 +1087,7 @@ impl Explorer {
             completion_ix: None,
             suppress_path_change: false,
             filter_input,
+            search_open: false,
             suppress_filter_change: false,
             rename_input,
             renaming: None,
@@ -1012,7 +1099,6 @@ impl Explorer {
             ops: Vec::new(),
             menu: None,
             modal: None,
-            notice: None,
             announcement: String::new(),
             cut_paths: HashSet::new(),
             type_buffer: String::new(),
@@ -1027,6 +1113,8 @@ impl Explorer {
             name_start: Cell::new(16.),
             list_focus_visible: Cell::new(false),
             tab_scroll: ScrollHandle::new(),
+            dragging_out: None,
+            drag_out_gen: 0,
             tx,
             rx,
             listing_tx,
@@ -1050,11 +1138,29 @@ impl Explorer {
             next_preview_key: 1,
             preview_jobs: None,
             preview_image: None,
+            pdf_view: None,
+            pdf_retired: Vec::new(),
+            preview_trace: None,
+            pane_list_scroll: UniformListScrollHandle::new(),
+            peek_list_scroll: UniformListScrollHandle::new(),
+            pane_pdf_scroll: ScrollHandle::new(),
+            peek_zoom: None,
+            peek_pan: None,
+            peek_image_area: Rc::new(Cell::new(None)),
+            full_image_requested: None,
+            peek_user_size: None,
+            peek_fullscreen: false,
             peek: None,
             next_peek_session: 1,
             peek_window: None,
             peek_focus: cx.focus_handle(),
             peek_controls: std::array::from_fn(|_| cx.focus_handle()),
+            peek_scrub: None,
+            peek_image_epoch: Rc::new(Cell::new(None)),
+            peek_scrub_hold: None,
+            peek_volume: cx.global::<Prefs>().peek_volume.min(100),
+            peek_user_moved: false,
+            peek_resizing: false,
             peek_scroll: ScrollHandle::new(),
             peek_bounds: Rc::new(Cell::new(None)),
             peek_header_hovered: false,
@@ -1101,7 +1207,7 @@ impl Explorer {
     }
 
     fn running_ops(&self) -> usize {
-        self.ops.iter().filter(|e| e.finished_at.is_none()).count()
+        self.ops.len()
     }
 
     /// Asks before closing a window that still has operations running.
@@ -1118,9 +1224,7 @@ impl Explorer {
         }
         let on_confirm: Handler = Rc::new(|this: &mut Explorer, _w: &mut Window, cx: &mut Context<Explorer>| {
             for e in &this.ops {
-                if e.finished_at.is_none() {
-                    e.op.cancel();
-                }
+                e.op.cancel();
             }
             this.close_when_idle = true;
             this.announce("Cancelling operations, then closing…");
@@ -1217,12 +1321,6 @@ impl Explorer {
         self.announcement = text.into();
     }
 
-    pub fn notify_user(&mut self, text: impl Into<String>, error: bool) {
-        let text = text.into();
-        self.announcement = text.clone();
-        self.notice = Some(Notice { text, error, at: Instant::now() });
-    }
-
     // ---- background messages ---------------------------------------------------------
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1236,16 +1334,33 @@ impl Explorer {
     }
 
     /// Copies the playback thread's latest status; true when it changed.
-    pub fn sync_peek_media_status(&mut self) -> bool {
+    /// While the transport is hidden a position-only change isn't drawn anywhere, so it
+    /// doesn't count (a playing video would otherwise redraw Peek every poll).
+    pub fn sync_peek_media_status(&mut self, transport_visible: bool) -> bool {
         let Some(status) = self.peek_playback.as_ref().map(|playback| playback.status()) else { return false };
         if status == self.peek_media_status {
             return false;
         }
         if status.ready && !self.peek_media_status.ready {
             self.peek_transport_until = Some(Instant::now() + PEEK_TRANSPORT_GRACE);
+            // The saved volume; the player starts at full volume.
+            if status.volume != self.peek_volume {
+                if let Some(playback) = &self.peek_playback {
+                    playback.send(media::Command::Volume(self.peek_volume));
+                }
+            }
         }
+        let position_only = media::Status { position: self.peek_media_status.position, ..status.clone() } == self.peek_media_status;
         self.peek_media_status = status;
-        true
+        !(position_only && !transport_visible)
+    }
+
+    /// Whether the transport bar is on screen (hover, its linger/grace time, a drag, or
+    /// keyboard focus inside it).
+    fn peek_transport_visible(&self, window: &Window) -> bool {
+        self.peek_transport_hovered || self.peek_transport_until.is_some() || self.peek_scrub.is_some()
+            || (window.last_input_was_keyboard()
+                && self.peek_controls[PEEK_HEADER_CONTROLS..].iter().any(|control| control.is_focused(window)))
     }
 
     fn tick_peek(&mut self, window: &mut Window, cx: &mut App) -> bool {
@@ -1256,6 +1371,11 @@ impl Explorer {
                 let (header, transport) = peek_control_regions(bounds);
                 (win::pointer_over_client(window, header), win::pointer_over_client(window, transport))
             });
+        if self.peek_transport_hovered && !transport_hovered {
+            // Hysteresis: leaving the bar keeps it a moment (never shortens the start grace).
+            let linger = Instant::now() + PEEK_TRANSPORT_LINGER;
+            self.peek_transport_until = Some(self.peek_transport_until.map_or(linger, |until| until.max(linger)));
+        }
         if (header_hovered, transport_hovered) != (self.peek_header_hovered, self.peek_transport_hovered) {
             self.peek_header_hovered = header_hovered;
             self.peek_transport_hovered = transport_hovered;
@@ -1265,11 +1385,31 @@ impl Explorer {
             self.peek_transport_until = None;
             changed = true;
         }
-        changed |= self.sync_peek_media_status();
+        // A drag released outside every window (no mouse-up reached Peek).
+        if self.peek_scrub.is_some() && !win::left_button_down() {
+            if let Some(scrub) = &self.peek_scrub {
+                let (track, fraction) = (scrub.track, scrub.fraction);
+                self.scrub_peek(track, fraction, true);
+                if track == ScrubTrack::Volume {
+                    self.set_peek_volume(self.peek_volume, true, cx);
+                }
+            }
+            changed = true;
+        }
+        if self.peek_scrub_hold.is_some_and(|(_, _, until)| Instant::now() >= until) {
+            self.peek_scrub_hold = None;
+            changed = true;
+        }
+        if self.peek_resizing && !win::left_button_down() {
+            self.peek_resizing = false;
+        }
+        let transport_visible = self.peek_transport_visible(window);
+        changed |= self.sync_peek_media_status(transport_visible);
         if self.peek.is_some() && !window.last_input_was_keyboard() {
-            let hidden_header_focus = !header_hovered && self.peek_controls[..4].iter().any(|control| control.is_focused(window));
-            let hidden_transport_focus = !transport_hovered && self.peek_transport_until.is_none()
-                && self.peek_controls[4..].iter().any(|control| control.is_focused(window));
+            let hidden_header_focus = !header_hovered
+                && self.peek_controls[..PEEK_HEADER_CONTROLS].iter().any(|control| control.is_focused(window));
+            let hidden_transport_focus = !transport_hovered && self.peek_transport_until.is_none() && self.peek_scrub.is_none()
+                && self.peek_controls[PEEK_HEADER_CONTROLS..].iter().any(|control| control.is_focused(window));
             if hidden_header_focus || hidden_transport_focus {
                 window.focus(&self.peek_focus, cx);
                 changed = true;
@@ -1361,9 +1501,6 @@ impl Explorer {
         let mut finished = Vec::new();
         let mut progress_note = None;
         for (i, entry) in self.ops.iter_mut().enumerate() {
-            if entry.finished_at.is_some() {
-                continue;
-            }
             entry.status = entry.op.snapshot();
             changed = true;
             let quarter = (entry.status.fraction() * 4.0) as u8;
@@ -1372,15 +1509,18 @@ impl Explorer {
                 progress_note = Some(format!("{}: {}%", entry.op.label(), quarter as u32 * 25));
             }
             if entry.status.finished {
-                entry.finished_at = Some(now);
                 finished.push(i);
             }
         }
         if let Some(note) = progress_note {
             self.announce(note);
         }
-        for i in finished {
+        // Finished operations leave the progress area at once (History keeps their details).
+        for &i in &finished {
             self.on_op_finished(i, cx);
+        }
+        if !finished.is_empty() {
+            self.ops.retain(|e| !e.status.finished);
         }
         if self.close_when_idle && self.running_ops() == 0 {
             self.close_when_idle = false;
@@ -1391,7 +1531,7 @@ impl Explorer {
             return;
         }
         if self.modal.is_none() {
-            if let Some(entry) = self.ops.iter().find(|e| e.status.conflict.is_some() && e.finished_at.is_none()) {
+            if let Some(entry) = self.ops.iter().find(|e| e.status.conflict.is_some()) {
                 self.modal = Some(Modal::Conflict {
                     op_id: entry.op.id,
                     conflict: entry.status.conflict.clone().unwrap(),
@@ -1399,19 +1539,6 @@ impl Explorer {
                 });
                 self.focus_dialog = true;
                 self.announce("An item with the same name already exists. Choose Replace, Keep both or Skip.");
-                changed = true;
-            }
-        }
-        let before = self.ops.len();
-        self.ops.retain(|e| {
-            !(e.summary.as_ref().is_some_and(|(_, problems)| !problems)
-                && e.finished_at.is_some_and(|t| now.duration_since(t) > Duration::from_secs(6)))
-        });
-        changed |= before != self.ops.len();
-
-        if let Some(n) = &self.notice {
-            if !n.error && now.duration_since(n.at) > Duration::from_secs(6) {
-                self.notice = None;
                 changed = true;
             }
         }
@@ -1478,12 +1605,48 @@ impl Explorer {
                     let ix = self.active;
                     self.reload_tab(ix, true, cx);
                 }
-                Err(e) => self.notify_user(e, true),
+                Err(e) => self.announce(e),
             },
             Msg::Preview { key, content } => {
-                if let Some(p) = &mut self.preview {
-                    if p.key == key {
-                        p.content = content;
+                let Some(p) = &mut self.preview else { return };
+                if p.key != key {
+                    return;
+                }
+                if let Some(trace) = &self.preview_trace {
+                    trace.mark(match &content {
+                        PreviewContent::ImagePending { .. } => "header shown",
+                        PreviewContent::Image { full: true, .. } => "full image shown",
+                        _ => "content shown",
+                    });
+                }
+                match content {
+                    PreviewContent::PdfFound => {
+                        let cancel = p.cancel.clone();
+                        let path = p.entry.path.clone();
+                        self.open_pdf(key, path, cancel);
+                    }
+                    // A late header can't replace pixels already shown.
+                    PreviewContent::ImagePending { .. } if matches!(p.content, PreviewContent::Image { .. }) => {}
+                    // A cancelled / failed full-resolution decode keeps the display-sized image.
+                    PreviewContent::Loading | PreviewContent::Thumbnail | PreviewContent::Message(_)
+                        if self.full_image_requested == Some(key) && matches!(p.content, PreviewContent::Image { .. }) => {}
+                    content => p.content = content,
+                }
+            }
+            Msg::Pdf { key, reply } => {
+                let Some(p) = self.preview.as_mut().filter(|p| p.key == key) else { return };
+                match reply {
+                    pdf::Reply::Opened(info) => {
+                        if let Some(trace) = &self.preview_trace {
+                            trace.mark("pdf opened");
+                        }
+                        p.content = PreviewContent::Pdf(info);
+                    }
+                    pdf::Reply::Failed(message) => p.content = PreviewContent::Message(message),
+                    pdf::Reply::Page { page, width, image } => {
+                        if let Some(view) = self.pdf_view.as_mut().filter(|v| v.key == key) {
+                            view.page_rendered(page, width, image, window, cx);
+                        }
                     }
                 }
             }
@@ -1543,7 +1706,7 @@ impl Explorer {
                     self.pending_changes.entry(d).and_modify(|(_, last)| *last = now).or_insert((now, now));
                 }
             }
-            Msg::Notice(text, error) => self.notify_user(text, error),
+            Msg::Announce(text) => self.announce(text),
             Msg::PropsStats { key, stats } => {
                 if let Some(Modal::Properties(info)) = &mut self.modal {
                     if info.key == key {
@@ -1555,6 +1718,11 @@ impl Explorer {
                             stats.dirs
                         );
                     }
+                }
+            }
+            Msg::DragOutEnded(generation) => {
+                if self.dragging_out.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    self.dragging_out = None;
                 }
             }
             Msg::DragOutDone => {
@@ -1822,9 +1990,6 @@ impl Explorer {
                 cx.update_global::<Prefs, _>(|prefs, _| prefs.last_location = Some(p));
                 cx.global::<Prefs>().save();
             }
-        }
-        if self.notice.as_ref().is_some_and(|n| n.error) {
-            self.notice = None;
         }
         let title = self.tab().location.title();
         self.announce(format!("Opened {title}"));
@@ -2846,6 +3011,14 @@ impl Explorer {
             return;
         }
         let m = ev.keystroke.modifiers;
+        if m.control && !m.alt && !m.platform && ev.keystroke.key == "c" {
+            // Ctrl+C copies the image (or the path when there's no image); Ctrl+Shift+C the path.
+            let image = self.preview.as_ref().is_some_and(|p| matches!(p.content, PreviewContent::Image { .. }));
+            if image && !m.shift { self.copy_peek_image() } else { self.copy_peek_path(cx) }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if m.control || m.alt || m.platform || m.function {
             return;
         }
@@ -2895,7 +3068,7 @@ impl Explorer {
 
     pub fn open_entries(&mut self, entries: Vec<Arc<Entry>>, window: &mut Window, cx: &mut Context<Self>) {
         if entries.iter().any(|e| e.original.is_some()) {
-            self.notify_user("Items in the Recycle Bin can't be opened. Restore them first (right-click → Restore).", false);
+            self.announce("Items in the Recycle Bin can't be opened. Restore them first (right-click → Restore).");
             cx.notify();
             return;
         }
@@ -2936,7 +3109,7 @@ impl Explorer {
         std::thread::spawn(move || {
             if let Err(e) = win::open_default(&path) {
                 if e != "Cancelled." {
-                    let _ = tx.send(Msg::Notice(format!("Couldn't open \"{name}\": {e}"), true));
+                    let _ = tx.send(Msg::Announce(format!("Couldn't open \"{name}\": {e}")));
                 }
             }
         });
@@ -2947,7 +3120,7 @@ impl Explorer {
         std::thread::spawn(move || {
             if let Err(e) = win::open_with(&path) {
                 if e != "Cancelled." {
-                    let _ = tx.send(Msg::Notice(format!("Open with failed: {e}"), true));
+                    let _ = tx.send(Msg::Announce(format!("Open with failed: {e}")));
                 }
             }
         });
@@ -2981,7 +3154,7 @@ impl Explorer {
     /// New > Text document: creates "New Text Document.txt" (first free name) and renames it.
     pub fn new_text_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.tab().location.dir().map(Path::to_path_buf) else {
-            self.notify_user("New files can only be created inside a folder.", true);
+            self.announce("New files can only be created inside a folder.");
             return;
         };
         let name = if dir.join("New Text Document.txt").symlink_metadata().is_err() {
@@ -3003,7 +3176,7 @@ impl Explorer {
                 }
                 self.start_rename(path, window, cx);
             }
-            Err(e) => self.notify_user(format!("Couldn't create a text document: {e}"), true),
+            Err(e) => self.announce(format!("Couldn't create a text document: {e}")),
         }
         cx.notify();
     }
@@ -3012,7 +3185,7 @@ impl Explorer {
     pub fn paste_shortcut(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.tab().location.dir().map(Path::to_path_buf) else { return };
         let Some((paths, _)) = win::clipboard_files() else {
-            self.notify_user("There are no files on the clipboard.", false);
+            self.announce("There are no files on the clipboard.");
             cx.notify();
             return;
         };
@@ -3034,18 +3207,18 @@ impl Explorer {
             } else {
                 format!("Created {made} shortcut(s). Problems: {}", errors.join("; "))
             };
-            let _ = tx.send(Msg::Notice(text, !errors.is_empty()));
+            let _ = tx.send(Msg::Announce(text));
         });
     }
 
     pub fn open_terminal(&mut self, dir: PathBuf) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (text, error) = match shell::open_terminal(&dir) {
-                Ok(name) => (format!("Opened {name} in {}", dir.display()), false),
-                Err(e) => (e, true),
+            let text = match shell::open_terminal(&dir) {
+                Ok(name) => format!("Opened {name} in {}", dir.display()),
+                Err(e) => e,
             };
-            let _ = tx.send(Msg::Notice(text, error));
+            let _ = tx.send(Msg::Announce(text));
         });
     }
 
@@ -3057,13 +3230,13 @@ impl Explorer {
         let target = if use_selection && !selection.is_empty() {
             shell::MenuTarget::Items(selection.clone())
         } else if use_selection && !self.tab().selected.is_empty() {
-            self.notify_user("Windows' menu isn't available for drives, shares or Recycle Bin items here.", true);
+            self.announce("Windows' menu isn't available for drives, shares or Recycle Bin items here.");
             cx.notify();
             return;
         } else if let Some(d) = self.tab().location.dir() {
             shell::MenuTarget::Background(d.to_path_buf())
         } else {
-            self.notify_user("Windows' menu is only available inside a folder.", true);
+            self.announce("Windows' menu is only available inside a folder.");
             cx.notify();
             return;
         };
@@ -3102,18 +3275,6 @@ impl Explorer {
         });
     }
 
-    /// Restores a finished Recycle operation's items (the op row's Restore button).
-    pub fn restore_op(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(e) = self.ops.iter().find(|e| e.op.id == id) else { return };
-        let originals: Vec<PathBuf> = e.status.results.iter().filter(|r| r.outcome == Outcome::Done).map(|r| r.source.clone()).collect();
-        let since = e.started - Duration::from_secs(2);
-        // Restoring makes the matching undo step moot.
-        self.undo_stack.retain(|u| !matches!(u, UndoStep::Recycle { originals: o, .. } if *o == originals));
-        self.restore_paths(originals, since);
-        self.announce("Restoring from the Recycle Bin…");
-        cx.notify();
-    }
-
     /// Restores the selected items of a Recycle Bin tab.
     pub fn restore_selected(&mut self) {
         let items: Vec<shell::RecycledItem> = self.selected_entries().iter().filter_map(|e| self.recycled.get(&e.path).cloned()).collect();
@@ -3146,7 +3307,7 @@ impl Explorer {
                 let errors: Vec<String> =
                     items.iter().filter_map(|i| shell::purge_recycled(i).err().map(|e| format!("{}: {e}", i.original.display()))).collect();
                 let text = if errors.is_empty() { "Permanently deleted from the Recycle Bin.".to_string() } else { errors.join("; ") };
-                let _ = tx.send(Msg::Notice(text, !errors.is_empty()));
+                let _ = tx.send(Msg::Announce(text));
             });
             for ix in 0..this.tabs.len() {
                 if this.tabs[ix].location == Location::RecycleBin {
@@ -3172,7 +3333,7 @@ impl Explorer {
         if !failed.is_empty() {
             text.push_str(&format!(" Not restored: {}", failed.join("; ")));
         }
-        self.notify_user(text, !failed.is_empty());
+        self.announce(text);
         let parents: Vec<PathBuf> = ok.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
         for ix in 0..self.tabs.len() {
             let hit = match &self.tabs[ix].location {
@@ -3504,6 +3665,9 @@ impl Explorer {
         self.peek_bounds.set(None);
         self.peek_header_hovered = false;
         self.peek_transport_hovered = false;
+        // Each opening starts centered and windowed; a size the user dragged is kept.
+        self.peek_user_moved = false;
+        self.peek_fullscreen = false;
         self.peek_scroll = ScrollHandle::new();
         self.type_buffer.clear();
         let explorer = cx.entity();
@@ -3555,7 +3719,7 @@ impl Explorer {
             Err(error) => {
                 explorer.update(cx, |this, cx| {
                     if this.peek.take().is_some() {
-                        this.notify_user(format!("Couldn't open Peek: {error}"), true);
+                        this.announce(format!("Couldn't open Peek: {error}"));
                     }
                     cx.notify();
                 });
@@ -3601,7 +3765,11 @@ impl Explorer {
                     if this.peek_session() != Some(session) {
                         return None;
                     }
-                    Some(this.peek_playback.as_ref().is_some_and(|playback| playback.waiting_for_video_size()))
+                    // An image's header arrives within milliseconds; wait briefly for it so
+                    // Peek opens at the image's size.
+                    let header = started.elapsed() < PEEK_IMAGE_HEADER_WAIT
+                        && matches!(this.preview.as_ref().map(|p| &p.content), Some(PreviewContent::ImagePending { dimensions: None }));
+                    Some(header || this.peek_playback.as_ref().is_some_and(|playback| playback.waiting_for_video_size()))
                 });
                 match waiting {
                     Ok(Some(true)) if started.elapsed() < PEEK_SHOW_WAIT => {
@@ -3626,6 +3794,15 @@ impl Explorer {
                 let _ = handle.update(cx, |_, window, _| window.refresh());
             }
         }).detach();
+    }
+
+    /// Peek's content doesn't know its size yet (image header or video frame size pending).
+    pub fn peek_size_pending(&self) -> bool {
+        match self.preview.as_ref().map(|p| &p.content) {
+            None | Some(PreviewContent::ImagePending { dimensions: None }) => true,
+            Some(PreviewContent::Media(media::Kind::Video)) => self.peek_playback.as_ref().is_some_and(|p| p.waiting_for_video_size()),
+            _ => false,
+        }
     }
 
     pub fn peek_session(&self) -> Option<u64> {
@@ -3664,7 +3841,7 @@ impl Explorer {
         let Some(next) = self.peek_index().and_then(|i| self.peek_neighbor(i, forward)) else { return };
         let entry = self.tab().entries[next].clone();
         self.stop_peek_playback();
-        if self.peek_controls[4..].iter().any(|control| control.is_focused(window)) {
+        if self.peek_controls[PEEK_HEADER_CONTROLS..].iter().any(|control| control.is_focused(window)) {
             window.focus(&self.peek_focus, cx);
         }
         if let Some(peek) = &mut self.peek {
@@ -3679,6 +3856,25 @@ impl Explorer {
             self.tab_mut().pending_view = Some(view);
         }
         self.announce(format!("Peek: {}", entry.name));
+    }
+
+    /// While Peek is open, selecting another single item in the same folder shows that item
+    /// in Peek instead of closing it. False when Peek should close (other tab or folder,
+    /// several or no items selected, a dialog or menu open).
+    fn retarget_peek(&mut self) -> bool {
+        let Some(peek) = &self.peek else { return false };
+        let tab = self.tab();
+        if peek.tab != tab.id || peek.location != tab.location || self.modal.is_some() || self.menu.is_some() {
+            return false;
+        }
+        let Some(entry) = self.single_selected_entry().filter(|e| e.is_real()) else { return false };
+        self.stop_peek_playback();
+        self.peek_scroll = ScrollHandle::new();
+        if let Some(peek) = &mut self.peek {
+            peek.path = entry.path.clone();
+        }
+        self.announce(format!("Peek: {}", entry.name));
+        true
     }
 
     pub fn close_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3704,6 +3900,8 @@ impl Explorer {
         self.peek_playback = None;
         self.peek_media_status = media::Status::default();
         self.peek_transport_until = None;
+        self.peek_scrub = None;
+        self.peek_scrub_hold = None;
     }
 
     pub fn toggle_peek_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3726,6 +3924,7 @@ impl Explorer {
     fn start_peek_playback(&mut self, path: PathBuf, kind: media::Kind, window: &Window) {
         let result = media::Playback::start(path, kind, window);
         self.stop_peek_playback();
+        // The saved volume is applied once the player is ready (see `sync_peek_media_status`).
         self.peek_transport_until = Some(Instant::now() + PEEK_TRANSPORT_GRACE);
         match result {
             Ok(playback) => self.peek_playback = Some(playback),
@@ -3739,10 +3938,114 @@ impl Explorer {
         }
     }
 
-    pub fn set_peek_volume(&self, volume: u8) {
+    /// Sets playback volume; `save` also stores it for later playback (not on every drag step).
+    pub fn set_peek_volume(&mut self, volume: u8, save: bool, cx: &mut App) {
+        let volume = volume.min(100);
         if let Some(playback) = &self.peek_playback {
-            playback.send(media::Command::Volume(volume.min(100)));
+            playback.send(media::Command::Volume(volume));
         }
+        self.peek_volume = volume;
+        if save && cx.global::<Prefs>().peek_volume != volume {
+            cx.update_global::<Prefs, _>(|p, _| p.peek_volume = volume);
+            cx.global::<Prefs>().save();
+        }
+    }
+
+    /// Starts dragging a transport slider at `fraction` (0–1).
+    pub fn start_peek_scrub(&mut self, track: ScrubTrack, fraction: f32, cx: &mut App) {
+        self.peek_scrub = Some(PeekScrub { track, fraction, last_sent: Instant::now() });
+        self.peek_scrub_hold = None;
+        self.apply_peek_scrub(track, fraction, false, cx);
+    }
+
+    /// Moves (or releases) a slider drag: seeks at most every [`PEEK_SCRUB_INTERVAL`], always
+    /// on release, then holds the released position for [`PEEK_SCRUB_HOLD`].
+    pub fn scrub_peek(&mut self, track: ScrubTrack, fraction: f32, release: bool) {
+        let now = Instant::now();
+        let Some(scrub) = self.peek_scrub.as_mut().filter(|scrub| scrub.track == track) else { return };
+        scrub.fraction = fraction.clamp(0., 1.);
+        let due = scrub_due(scrub.last_sent, now, release);
+        if due {
+            scrub.last_sent = now;
+        }
+        if release {
+            self.peek_scrub = None;
+            self.peek_scrub_hold = Some((track, fraction, now + PEEK_SCRUB_HOLD));
+        }
+        if due {
+            self.send_peek_scrub(track, fraction);
+        }
+    }
+
+    fn apply_peek_scrub(&mut self, track: ScrubTrack, fraction: f32, save: bool, cx: &mut App) {
+        match track {
+            ScrubTrack::Position => self.send_peek_scrub(track, fraction),
+            ScrubTrack::Volume => self.set_peek_volume((fraction * 100.).round() as u8, save, cx),
+        }
+    }
+
+    fn send_peek_scrub(&mut self, track: ScrubTrack, fraction: f32) {
+        let fraction = fraction.clamp(0., 1.);
+        match track {
+            ScrubTrack::Position => self.seek_peek(f64::from(fraction) * self.peek_media_status.duration),
+            ScrubTrack::Volume => {
+                let volume = (fraction * 100.).round() as u8;
+                self.peek_volume = volume;
+                if let Some(playback) = &self.peek_playback {
+                    playback.send(media::Command::Volume(volume));
+                }
+            }
+        }
+    }
+
+    /// The slider value to draw: the drag or held release position, else the player's.
+    pub fn peek_track_fraction(&self, track: ScrubTrack, actual: f32) -> f32 {
+        match (&self.peek_scrub, self.peek_scrub_hold) {
+            (Some(scrub), _) if scrub.track == track => scrub.fraction,
+            (_, Some((held, fraction, _))) if held == track => fraction,
+            _ => actual,
+        }
+    }
+
+    pub fn toggle_peek_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.peek_fullscreen = !self.peek_fullscreen;
+        self.announce(if self.peek_fullscreen { "Full screen" } else { "Exited full screen" });
+        cx.notify();
+    }
+
+    pub fn copy_peek_path(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.peek_index() else { return };
+        let path = self.tab().entries[index].path.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(format!("\"{}\"", path.display())));
+        self.announce("Copied path");
+        cx.notify();
+    }
+
+    pub fn open_peek_with(&mut self) {
+        if let Some(index) = self.peek_index() {
+            let path = self.tab().entries[index].path.clone();
+            self.open_with(path);
+        }
+    }
+
+    /// Copies the previewed image as a bitmap; decoding and clipboard work run off the UI thread.
+    pub fn copy_peek_image(&mut self) {
+        let Some(Preview { entry, content: PreviewContent::Image { .. }, .. }) = &self.preview else { return };
+        let (path, tx) = (entry.path.clone(), self.tx.clone());
+        self.announce("Copying image…");
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let bytes = std::fs::metadata(&path).ok().filter(|m| m.len() <= COPY_IMAGE_MAX_BYTES).and_then(|_| std::fs::read(&path).ok());
+            let message = match bytes.and_then(|bytes| decode_preview_image(&bytes, None, &cancel).ok())
+                .or_else(|| wic::decode(&path, None, false, &cancel))
+                .ok_or_else(|| "the image couldn't be decoded".to_string())
+                .and_then(|decoded| win::set_clipboard_image(&decoded.image))
+            {
+                Ok(()) => "Copied image".to_string(),
+                Err(e) => format!("Couldn't copy the image: {e}"),
+            };
+            let _ = tx.send(Msg::Announce(message));
+        });
     }
 
     pub fn open_peek_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3801,17 +4104,29 @@ impl Explorer {
             return;
         }
         match ev.keystroke.key.as_str() {
+            "escape" if !m.shift && self.peek_fullscreen => self.toggle_peek_fullscreen(cx),
             "space" | "escape" if !m.shift => {
                 if !ev.is_held {
                     self.close_peek(window, cx);
                 }
             }
+            "f" | "f11" if !m.shift && !ev.is_held => self.toggle_peek_fullscreen(cx),
+            "f5" if !m.shift && !ev.is_held => self.reload_preview(cx),
+            "0" | "1" | "-" | "=" | "+" if self.preview.as_ref().is_some_and(|p| matches!(p.content, PreviewContent::Image { .. })) => {
+                let target = match ev.keystroke.key.as_str() {
+                    "0" => ZoomTarget::Fit,
+                    "1" => ZoomTarget::Actual,
+                    "-" => ZoomTarget::Step(-1.),
+                    _ => ZoomTarget::Step(1.),
+                };
+                self.zoom_peek_image(target, None, window.scale_factor(), cx);
+            }
             "up" | "down" if !m.shift => self.step_peek(ev.keystroke.key == "down", window, cx),
             "left" | "right" if !m.shift && self.peek_media_status.ready => {
                 let forward = ev.keystroke.key == "right";
-                if self.peek_controls[7].is_focused(window) {
+                if self.peek_controls[PEEK_VOLUME_CONTROL].is_focused(window) {
                     let offset = if forward { 5 } else { -5 };
-                    self.set_peek_volume((i16::from(self.peek_media_status.volume) + offset).clamp(0, 100) as u8);
+                    self.set_peek_volume((i16::from(self.peek_media_status.volume) + offset).clamp(0, 100) as u8, true, cx);
                 } else {
                     let offset = if forward { 5.0 } else { -5.0 };
                     self.seek_peek(self.peek_media_status.position + offset);
@@ -3823,10 +4138,13 @@ impl Explorer {
                 }
             }
             "pageup" | "pagedown" if !m.shift => {
-                let mut offset = self.peek_scroll.offset();
-                let page = self.peek_scroll.bounds().size.height * 0.9;
+                // Text and hex views are virtual lists with their own scroll state.
+                let list = self.preview.as_ref().is_some_and(|p| matches!(p.content, PreviewContent::Text(_) | PreviewContent::Hex { .. }));
+                let scroll = if list { self.peek_list_scroll.0.borrow().base_handle.clone() } else { self.peek_scroll.clone() };
+                let mut offset = scroll.offset();
+                let page = scroll.bounds().size.height * 0.9;
                 offset.y += if ev.keystroke.key == "pageup" { page } else { -page };
-                self.peek_scroll.set_offset(offset);
+                scroll.set_offset(offset);
                 cx.notify();
             }
             _ => return,
@@ -3835,17 +4153,21 @@ impl Explorer {
         cx.stop_propagation();
     }
 
-    pub fn peek_controls_enabled(&self, index: usize) -> [bool; 8] {
-        let media = self.preview.as_ref().is_some_and(|p| matches!(p.content, PreviewContent::Media(_)));
+    /// Header: previous, next, reload, copy path, copy image, open with, full screen, open,
+    /// close. Transport: play, repeat, mute, volume.
+    pub fn peek_controls_enabled(&self, index: usize) -> [bool; PEEK_CONTROL_COUNT] {
+        let content = self.preview.as_ref().map(|p| &p.content);
+        let media = matches!(content, Some(PreviewContent::Media(_)));
+        let image = matches!(content, Some(PreviewContent::Image { .. }));
         let ready = media && self.peek_media_status.ready && self.peek_media_status.error.is_none();
         let loading = self.peek_playback.is_some() && !ready && self.peek_media_status.error.is_none();
-        [self.peek_neighbor(index, false).is_some(), self.peek_neighbor(index, true).is_some(), true, true,
+        [self.peek_neighbor(index, false).is_some(), self.peek_neighbor(index, true).is_some(), true, true, image, true, true, true, true,
             media && !loading, ready, ready, ready]
     }
 
     /// Reconciles the overlay and loads one shared preview for the current selection.
     pub fn sync_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.peek.is_some() && self.peek_index().is_none() {
+        if self.peek.is_some() && self.peek_index().is_none() && !self.retarget_peek() {
             self.dismiss_peek_window(cx);
         }
         let entry = (self.peek.is_some() || self.prefs(cx).preview_pane)
@@ -3859,30 +4181,32 @@ impl Explorer {
                     self.stop_peek_playback();
                 }
                 self.preview = None;
+                self.reset_preview_view();
                 let key = self.next_preview_key;
                 self.next_preview_key += 1;
                 let cancel = Arc::new(AtomicBool::new(false));
+                let trace = preview::Trace::new(&entry.name);
                 let content = match preview_kind(&entry) {
                     PreviewKind::Read(read) => {
-                        let image_bounds = if matches!(read, PreviewRead::Image) {
-                            // The preview pane and Peek share the texture across monitors.
-                            win::preview_image_pixel_bounds()
-                        } else {
-                            None
-                        };
-                        let tx = self.tx.clone();
-                        let jobs = self.preview_jobs.get_or_insert_with(|| start_preview_worker(tx));
-                        let _ = jobs.force_send(Some(PreviewJob { key, entry: entry.clone(), read, image_bounds, cancel: cancel.clone() }));
+                        self.queue_preview_job(key, entry.clone(), read, false, cancel.clone(), trace.clone());
                         match read {
                             PreviewRead::Folder => PreviewContent::Folder { stats: None, measuring: true },
+                            // The shell thumbnail shows while the image decodes.
+                            PreviewRead::Image => PreviewContent::ImagePending { dimensions: None },
                             _ => PreviewContent::Loading,
                         }
+                    }
+                    PreviewKind::Pdf => {
+                        self.discard_pending_preview();
+                        self.open_pdf(key, entry.path.clone(), cancel.clone());
+                        PreviewContent::Loading
                     }
                     PreviewKind::Ready(content) => {
                         self.discard_pending_preview();
                         content
                     }
                 };
+                self.preview_trace = Some(trace);
                 self.preview = Some(Preview { key, entry, content, cancel });
             }
         } else if self.preview.take().is_some() {
@@ -3897,6 +4221,112 @@ impl Explorer {
             cx.drop_image(self.preview_image.take().unwrap(), Some(window));
         }
         self.preview_image = image.cloned();
+
+        // PDF page textures: released with the PDF, and far pages evicted as it scrolls.
+        let key = self.preview.as_ref().map(|p| p.key);
+        let pages = match self.preview.as_ref().map(|p| &p.content) {
+            Some(PreviewContent::Pdf(info)) => Some(info.pages.len()),
+            _ => None,
+        };
+        for mut old in self.pdf_retired.drain(..) {
+            old.release(window, cx);
+        }
+        if let Some(view) = &mut self.pdf_view {
+            if Some(view.key) != key {
+                view.release(window, cx);
+                self.pdf_view = None;
+            } else if let Some(count) = pages {
+                view.evict(count, window, cx);
+            }
+        }
+    }
+
+    fn reset_preview_view(&mut self) {
+        self.pane_list_scroll = UniformListScrollHandle::new();
+        self.peek_list_scroll = UniformListScrollHandle::new();
+        self.pane_pdf_scroll = ScrollHandle::new();
+        self.peek_scroll = ScrollHandle::new();
+        self.peek_zoom = None;
+        self.peek_pan = None;
+        self.full_image_requested = None;
+    }
+
+    fn queue_preview_job(&mut self, key: u64, entry: Arc<Entry>, read: PreviewRead, full: bool, cancel: Arc<AtomicBool>, trace: preview::Trace) {
+        // The preview pane and Peek share the texture across monitors.
+        let image_bounds = matches!(read, PreviewRead::Image | PreviewRead::Sniff).then(win::preview_image_pixel_bounds).flatten();
+        let tx = self.tx.clone();
+        let jobs = self.preview_jobs.get_or_insert_with(|| start_preview_worker(tx));
+        let _ = jobs.force_send(Some(PreviewJob { key, entry, read, image_bounds, full, cancel, trace }));
+    }
+
+    fn open_pdf(&mut self, key: u64, path: PathBuf, cancel: Arc<AtomicBool>) {
+        // The previous viewer's textures are released by `sync_preview` (it has the window);
+        // its worker stops with its preview's cancel flag.
+        if self.pdf_view.as_ref().is_some_and(|v| v.key == key) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let view = pdf::PdfView::open(key, path, cancel, move |reply| {
+            let _ = tx.send(Msg::Pdf { key, reply });
+        });
+        if let Some(old) = self.pdf_view.replace(view) {
+            // Released (with the window) on the next `sync_preview`.
+            self.pdf_retired.push(old);
+        }
+    }
+
+    /// Zoomed past the display-sized texture: decode every source pixel (once per preview).
+    pub fn request_full_image(&mut self) {
+        let Some(p) = &self.preview else { return };
+        if !matches!(p.content, PreviewContent::Image { full: false, .. }) || self.full_image_requested == Some(p.key) {
+            return;
+        }
+        let (key, entry, cancel) = (p.key, p.entry.clone(), p.cancel.clone());
+        self.full_image_requested = Some(key);
+        let trace = self.preview_trace.clone().unwrap_or_else(|| preview::Trace::new(&entry.name));
+        trace.mark("full decode requested");
+        self.queue_preview_job(key, entry, PreviewRead::Image, true, cancel, trace);
+    }
+
+    /// Zooms Peek's image: wheel steps around `cursor`, or fit / 100%. Zooming past the
+    /// display-sized texture starts a full-resolution decode.
+    pub fn zoom_peek_image(&mut self, target: ZoomTarget, cursor: Option<(f32, f32)>, scale: f32, cx: &mut Context<Self>) {
+        let Some(PreviewContent::Image { image, dimensions, full, .. }) = self.preview.as_ref().map(|p| &p.content) else { return };
+        let Some(area) = self.peek_image_area.get() else { return };
+        let area = (f32::from(area.size.width), f32::from(area.size.height));
+        let natural = (dimensions.0 as f32 / scale, dimensions.1 as f32 / scale);
+        let fit = preview::zoom::fit(natural, area);
+        let shown = |zoom: f32| (natural.0 * zoom, natural.1 * zoom);
+        let current = self.peek_zoom.unwrap_or(ImageZoom { zoom: fit, offset: (0., 0.) });
+        let offset = preview::zoom::clamp(current.offset, shown(current.zoom), area);
+        let new = match target {
+            ZoomTarget::Step(notches) => preview::zoom::step(current.zoom, fit, notches),
+            ZoomTarget::Fit => fit,
+            ZoomTarget::Actual => 1.,
+        };
+        let texture_width = image.size(0).width.0 as f32;
+        let needs_detail = !full && natural.0 * new * scale > texture_width * 1.05;
+        if (new - fit).abs() < 1e-4 {
+            self.peek_zoom = None;
+        } else {
+            let cursor = cursor.unwrap_or((area.0 / 2., area.1 / 2.));
+            let offset = preview::zoom::anchor(offset, cursor, current.zoom, new);
+            self.peek_zoom = Some(ImageZoom { zoom: new, offset: preview::zoom::clamp(offset, shown(new), area) });
+        }
+        if needs_detail {
+            self.request_full_image();
+        }
+        self.announce(format!("{}%", (new * 100.).round()));
+        cx.notify();
+    }
+
+    /// Reloads the current preview from disk (Peek's Reload).
+    pub fn reload_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview.take().is_some() {
+            self.stop_peek_playback();
+            self.discard_pending_preview();
+        }
+        cx.notify();
     }
 
     fn dismiss_peek_window(&mut self, cx: &mut Context<Self>) {
@@ -3949,6 +4379,7 @@ impl Explorer {
     pub fn edit_path(&mut self, _: &EditPath, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.tab().location.edit_text();
         self.editing_path = true;
+        self.search_open = false;
         self.completions.clear();
         self.completion_ix = None;
         self.suppress_path_change = true;
@@ -4085,7 +4516,7 @@ impl Explorer {
                 window.focus(&self.list_focus, cx);
             }
             Err(msg) => {
-                self.notify_user(msg, true);
+                self.announce(msg);
                 cx.notify();
             }
         }
@@ -4128,10 +4559,14 @@ impl Explorer {
         if self.tab().location == Location::Settings && !self.editing_path {
             return;
         }
+        self.search_open = true;
+        self.editing_path = false;
+        self.completions.clear();
         self.filter_input.update(cx, |s, cx| {
             s.select_all(window, cx);
             s.focus(window, cx);
         });
+        cx.notify();
     }
 
     pub fn focus_list(&mut self, _: &FocusList, window: &mut Window, cx: &mut Context<Self>) {
@@ -4144,6 +4579,7 @@ impl Explorer {
     pub fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.set_filter_text("", window, cx);
         self.tab_mut().set_filter(String::new());
+        self.search_open = false;
         window.focus(&self.list_focus, cx);
         cx.notify();
     }
@@ -4175,9 +4611,14 @@ impl Explorer {
                         self.navigate(Location::Search { root, query }, window, cx);
                         window.focus(&self.list_focus, cx);
                     }
-                    None => self.notify_user("Open a folder first to search inside it.", true),
+                    None => self.announce("Open a folder first to search inside it."),
                     _ => {}
                 }
+            }
+            // Leaving an empty search field puts the path back.
+            InputEvent::Blur if state.read(cx).value().is_empty() => {
+                self.search_open = false;
+                cx.notify();
             }
             _ => {}
         }
@@ -4188,7 +4629,7 @@ impl Explorer {
     pub fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.tab().entries.iter().find(|e| e.path == path).cloned() else { return };
         if !entry.is_real() || path.parent().is_none() {
-            self.notify_user("This item can't be renamed here.", true);
+            self.announce("This item can't be renamed here.");
             return;
         }
         let range = fs::stem_range(&entry.name, entry.is_dir);
@@ -4278,7 +4719,7 @@ impl Explorer {
             InputEvent::Blur => {
                 if self.renaming.is_some() && !self.commit_rename(window, cx) {
                     let err = self.renaming.take().and_then(|r| r.error).unwrap_or_default();
-                    self.notify_user(format!("Rename cancelled: {err}"), true);
+                    self.announce(format!("Rename cancelled: {err}"));
                     cx.notify();
                 }
             }
@@ -4291,7 +4732,7 @@ impl Explorer {
             return;
         }
         let Some(dir) = self.tab().location.dir().map(Path::to_path_buf) else {
-            self.notify_user("New folders can only be created inside a folder.", true);
+            self.announce("New folders can only be created inside a folder.");
             return;
         };
         match ops::create_folder(&dir, &fs::new_folder_name(&dir)) {
@@ -4308,7 +4749,7 @@ impl Explorer {
                 }
                 self.start_rename(path, window, cx);
             }
-            Err(e) => self.notify_user(format!("Couldn't create a folder: {e}"), true),
+            Err(e) => self.announce(format!("Couldn't create a folder: {e}")),
         }
         cx.notify();
     }
@@ -4335,7 +4776,7 @@ impl Explorer {
                     if n == 1 { "" } else { "s" }
                 ));
             }
-            Err(e) => self.notify_user(e, true),
+            Err(e) => self.announce(e),
         }
         cx.notify();
     }
@@ -4360,13 +4801,13 @@ impl Explorer {
         }
         match self.tab().location.dir().map(Path::to_path_buf) {
             Some(dir) => self.paste_into(dir, cx),
-            None => self.notify_user("Open a folder to paste into.", true),
+            None => self.announce("Open a folder to paste into."),
         }
     }
 
     pub fn paste_into(&mut self, dest: PathBuf, cx: &mut Context<Self>) {
         let Some((paths, cut)) = win::clipboard_files() else {
-            self.notify_user("There are no files on the clipboard.", false);
+            self.announce("There are no files on the clipboard.");
             cx.notify();
             return;
         };
@@ -4496,7 +4937,7 @@ impl Explorer {
         let op = ops::start(kind, sources, dest);
         self.announce(format!("{}…", op.label()));
         let status = op.snapshot();
-        self.ops.push(OpEntry { op, status, finished_at: None, summary: None, clip_seq, record_undo, announced: 0, started: std::time::SystemTime::now() });
+        self.ops.push(OpEntry { op, status, clip_seq, record_undo, announced: 0, started: std::time::SystemTime::now() });
         cx.notify();
     }
 
@@ -4508,11 +4949,6 @@ impl Explorer {
             self.modal = None;
         }
         self.announce("Cancelling…");
-        cx.notify();
-    }
-
-    pub fn dismiss_op(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.ops.retain(|e| e.op.id != id || e.finished_at.is_none());
         cx.notify();
     }
 
@@ -4559,8 +4995,6 @@ impl Explorer {
         if cancelled > 0 {
             text.push_str(&format!(" {cancelled} cancelled."));
         }
-        let problems = failed + skipped + cancelled > 0;
-        self.ops[i].summary = Some((text.clone(), problems));
         self.announce(text.clone());
 
         // A pasted cut: if nobody changed the clipboard meanwhile, drop the entries that
@@ -4653,16 +5087,6 @@ impl Explorer {
         cx.notify();
     }
 
-    pub fn show_results(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(e) = self.ops.iter().find(|e| e.op.id == id) {
-            let title = e.summary.as_ref().map(|s| s.0.clone()).unwrap_or_else(|| e.op.label());
-            let mut results = e.status.results.clone();
-            // Problems inside folders, listed after the top-level items.
-            results.extend(e.status.details.iter().cloned());
-            self.open_modal(Modal::Results { title, results }, window, cx);
-        }
-    }
-
     // ---- undo, retry, history ------------------------------------------------------------------
 
     pub fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -4670,7 +5094,7 @@ impl Explorer {
             return;
         }
         let Some(step) = self.undo_stack.pop() else {
-            self.notify_user("Nothing to undo.", false);
+            self.announce("Nothing to undo.");
             cx.notify();
             return;
         };
@@ -4686,21 +5110,21 @@ impl Explorer {
                         }
                         self.announce(format!("Undid {what}"));
                     }
-                    Err(e) => self.notify_user(format!("Couldn't undo the {what}: {e}"), true),
+                    Err(e) => self.announce(format!("Couldn't undo the {what}: {e}")),
                 }
             }
             UndoStep::NewFolder { path } => match std::fs::remove_dir(&path) {
                 Ok(()) => self.announce(format!("Undid {what}")),
-                Err(_) => self.notify_user(format!("Couldn't undo the {what}: it isn't empty or no longer exists."), true),
+                Err(_) => self.announce(format!("Couldn't undo the {what}: it isn't empty or no longer exists.")),
             },
             UndoStep::NewFile { path, stamp } => {
                 let unchanged = path.symlink_metadata().map(|m| m.len() == 0).unwrap_or(false) && ops::stamp(&path, true) == stamp;
                 if !unchanged {
-                    self.notify_user(format!("Couldn't undo the {what}: the file was changed or is gone, so it was left alone."), true);
+                    self.announce(format!("Couldn't undo the {what}: the file was changed or is gone, so it was left alone."));
                 } else {
                     match std::fs::remove_file(&path) {
                         Ok(()) => self.announce(format!("Undid {what}")),
-                        Err(e) => self.notify_user(format!("Couldn't undo the {what}: {e}"), true),
+                        Err(e) => self.announce(format!("Couldn't undo the {what}: {e}")),
                     }
                 }
             }
@@ -4712,13 +5136,13 @@ impl Explorer {
                 let reversible = effects.iter().filter(|e| e.reversible()).count();
                 if reversible == 0 {
                     // Still run it so every item gets an explicit reason in Details.
-                    self.notify_user(format!("The {what} can't be undone automatically — see Details for why."), true);
+                    self.announce(format!("The {what} can't be undone automatically — see Details for why."));
                 } else {
                     self.announce(format!("Undoing the {what}"));
                 }
                 let op = ops::start_undo(effects);
                 let status = op.snapshot();
-                self.ops.push(OpEntry { op, status, finished_at: None, summary: None, clip_seq: None, record_undo: false, announced: 0, started: std::time::SystemTime::now() });
+                self.ops.push(OpEntry { op, status, clip_seq: None, record_undo: false, announced: 0, started: std::time::SystemTime::now() });
             }
         }
         cx.notify();
@@ -4729,7 +5153,7 @@ impl Explorer {
         let items = rec.retryable();
         let (kind, dest) = (rec.kind, rec.dest.clone());
         if items.is_empty() {
-            self.notify_user("Nothing left to retry.", false);
+            self.announce("Nothing left to retry.");
             return;
         }
         self.close_modal(window, cx);
@@ -4782,6 +5206,7 @@ impl Explorer {
 
     /// Called by drop targets while dragging over them, to preview what a drop would do.
     pub fn hover_drop(&mut self, sources: &[PathBuf], dest: &Path, position: Point<Pixels>, external: bool) {
+        let external = external && !self.is_own_drag_out(sources);
         let (ctrl, shift) = win::modifier_keys();
         let keys = (ctrl, shift, external);
         let result = match &self.hint_cache {
@@ -4820,6 +5245,7 @@ impl Explorer {
             eprintln!("drop {sources:?} -> {dest:?} external={external}");
         }
         self.drop_hint = None;
+        let external = external && !self.is_own_drag_out(&sources);
         // Do exactly what the hint showed for this target, even if a modifier key was
         // released at the same instant as the mouse button.
         let shown = match self.hint_cache.take() {
@@ -4835,13 +5261,37 @@ impl Explorer {
         }
     }
 
+    /// Whether a shell drop carries exactly the items this window dragged out, i.e. the user
+    /// dragged out of the window and back in. Such drops behave like internal drags (move
+    /// within the volume; nothing happens over the items' own folder) instead of copying.
+    fn is_own_drag_out(&self, sources: &[PathBuf]) -> bool {
+        self.dragging_out.as_ref().is_some_and(|(_, out)| {
+            out.len() == sources.len() && sources.iter().all(|s| out.iter().any(|o| fs::same_path(o, s)))
+        })
+    }
+
     pub fn drag_out(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_active_drag(window);
+        // Several drag-move events can arrive before the internal drag stops. Start only one
+        // shell drag: a second one fails at once and its "done" message would clear
+        // `dragging_out` while the real drag is still running, so dropping back in would copy.
+        if self.dragging_out.is_some() {
+            return;
+        }
         self.drop_hint = None;
-        let tx = self.tx.clone();
-        win::start_drag_out(paths, move || {
-            let _ = tx.send(Msg::DragOutDone);
-        });
+        self.drag_out_gen += 1;
+        let generation = self.drag_out_gen;
+        self.dragging_out = Some((generation, paths.clone()));
+        let (tx, tx2) = (self.tx.clone(), self.tx.clone());
+        win::start_drag_out(
+            paths,
+            move || {
+                let _ = tx.send(Msg::DragOutEnded(generation));
+            },
+            move || {
+                let _ = tx2.send(Msg::DragOutDone);
+            },
+        );
         cx.notify();
     }
 
@@ -5516,7 +5966,7 @@ impl Explorer {
 
     pub fn windows_properties(&mut self, path: PathBuf) {
         if let Err(e) = win::show_properties(&path) {
-            self.notify_user(e, true);
+            self.announce(e);
         }
     }
 
@@ -5642,15 +6092,20 @@ pub fn list_subfolders(dir: &Path, vis: fs::Visibility) -> Result<Vec<PathBuf>, 
     Ok(v)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PreviewRead {
-    Text,
+    Text(preview::TextFlavor),
+    Table(char),
     Image,
     Folder,
+    /// Decide from the file's first bytes (unknown or ambiguous extensions).
+    Sniff,
 }
 
 enum PreviewKind {
     Read(PreviewRead),
+    /// Opened by its own worker (PDF), not the preview workers.
+    Pdf,
     Ready(PreviewContent),
 }
 
@@ -5659,7 +6114,10 @@ struct PreviewJob {
     entry: Arc<Entry>,
     read: PreviewRead,
     image_bounds: Option<(u32, u32)>,
+    /// Decode every source pixel (zoomed past the display-sized texture).
+    full: bool,
     cancel: Arc<AtomicBool>,
+    trace: preview::Trace,
 }
 
 fn start_preview_worker(tx: mpsc::Sender<Msg>) -> async_channel::Sender<Option<PreviewJob>> {
@@ -5668,6 +6126,7 @@ fn start_preview_worker(tx: mpsc::Sender<Msg>) -> async_channel::Sender<Option<P
     for _ in 0..2 {
         let (jobs, tx) = (jobs.clone(), tx.clone());
         std::thread::spawn(move || {
+            crate::win::com_init_thread();
             while let Ok(job) = jobs.recv_blocking() {
                 if jobs.is_closed() {
                     break;
@@ -5676,12 +6135,14 @@ fn start_preview_worker(tx: mpsc::Sender<Msg>) -> async_channel::Sender<Option<P
                 if job.cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                let content = read_preview(&job);
-                if !job.cancel.load(Ordering::Relaxed)
-                    && tx.send(Msg::Preview { key: job.key, content }).is_err()
-                {
-                    break;
-                }
+                let emit = |content: PreviewContent| {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(Msg::Preview { key: job.key, content });
+                    }
+                };
+                let content = read_preview(&job, &emit);
+                job.trace.mark("detail ready");
+                emit(content);
             }
         });
     }
@@ -5694,17 +6155,26 @@ fn same_preview_entry(a: &Entry, b: &Entry) -> bool {
         && a.is_real() == b.is_real()
 }
 
-const IMAGE_EXTS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff"];
-const TEXT_EXTS: [&str; 40] = [
-    "txt", "md", "log", "csv", "tsv", "json", "toml", "yaml", "yml", "xml", "ini", "cfg", "conf", "rs", "py", "js", "ts", "tsx", "jsx",
-    "c", "h", "cpp", "hpp", "cs", "go", "java", "kt", "rb", "php", "sh", "ps1", "bat", "cmd", "html", "htm", "css", "sql", "lua",
-    "gitignore", "editorconfig",
+const IMAGE_EXTS: [&str; 10] = ["png", "apng", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff"];
+/// Decoded by Windows Imaging Component codecs when installed (HEIF/AVIF extensions, camera
+/// RAW codecs, JPEG XR, DDS); otherwise the shell thumbnail is shown.
+const WIC_EXTS: [&str; 19] = [
+    "heic", "heif", "avif", "jxr", "wdp", "hdp", "dds", "jfif", "dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "rw2", "raf", "pef", "srw",
+];
+const TEXT_EXTS: [&str; 41] = [
+    "txt", "md", "markdown", "log", "json", "toml", "yaml", "yml", "xml", "ini", "cfg", "conf", "rs", "py", "js", "tsx", "jsx", "c", "h",
+    "cpp", "hpp", "cs", "go", "java", "kt", "rb", "php", "sh", "ps1", "bat", "cmd", "html", "htm", "css", "sql", "lua", "svg", "gitignore",
+    "editorconfig", "reg", "srt",
 ];
 /// Largest image decoded for the preview.
 pub const PREVIEW_IMAGE_MAX: u64 = 40 * 1024 * 1024;
-/// Bytes of text read for the preview.
-pub const PREVIEW_TEXT_MAX: usize = 64 * 1024;
+/// Bytes of delimited text parsed into a table.
+const PREVIEW_TABLE_MAX: usize = 4 * 1024 * 1024;
 const PREVIEW_OFFLINE: &str = "This file is online-only or offline. Ferrule doesn't download it just to preview it.";
+
+fn is_raw_ext(ext: &str) -> bool {
+    WIC_EXTS[8..].contains(&ext)
+}
 
 /// What preview a single entry gets (no disk access).
 fn preview_kind(e: &Entry) -> PreviewKind {
@@ -5722,24 +6192,38 @@ fn preview_kind(e: &Entry) -> PreviewKind {
         };
     }
     let ext = Path::new(&e.name).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // `.ts` is TypeScript or MPEG-TS video; the content decides.
+    if matches!(ext.as_str(), "ts" | "mts" | "m2ts") {
+        return PreviewKind::Read(PreviewRead::Sniff);
+    }
     if let Some(kind) = media::Kind::from_extension(&ext) {
         return PreviewKind::Ready(PreviewContent::Media(kind));
     }
+    if ext == "pdf" {
+        return PreviewKind::Pdf;
+    }
     let name_ext = e.name.trim_start_matches('.').to_lowercase();
-    if IMAGE_EXTS.contains(&ext.as_str()) {
-        if e.size > PREVIEW_IMAGE_MAX {
+    if IMAGE_EXTS.contains(&ext.as_str()) || WIC_EXTS.contains(&ext.as_str()) {
+        if e.size > PREVIEW_IMAGE_MAX && !is_raw_ext(&ext) {
             return PreviewKind::Ready(PreviewContent::Thumbnail);
         }
         return PreviewKind::Read(PreviewRead::Image);
     }
-    if TEXT_EXTS.contains(&ext.as_str()) || (ext.is_empty() && TEXT_EXTS.contains(&name_ext.as_str())) {
-        return PreviewKind::Read(PreviewRead::Text);
+    match ext.as_str() {
+        "csv" => return PreviewKind::Read(PreviewRead::Table(',')),
+        "tsv" | "tab" => return PreviewKind::Read(PreviewRead::Table('\t')),
+        "md" | "markdown" => return PreviewKind::Read(PreviewRead::Text(preview::TextFlavor::Markdown)),
+        _ => {}
     }
-    // Anything else uses the shell thumbnail, when one exists.
-    PreviewKind::Ready(PreviewContent::Thumbnail)
+    if TEXT_EXTS.contains(&ext.as_str()) || (ext.is_empty() && TEXT_EXTS.contains(&name_ext.as_str())) {
+        return PreviewKind::Read(PreviewRead::Text(preview::TextFlavor::Plain));
+    }
+    // Anything else: look at the content (unknown text, misnamed PDFs and images); binary
+    // types fall back to the shell thumbnail.
+    PreviewKind::Read(PreviewRead::Sniff)
 }
 
-fn read_preview(job: &PreviewJob) -> PreviewContent {
+fn read_preview(job: &PreviewJob, emit: &dyn Fn(PreviewContent)) -> PreviewContent {
     let path = &job.entry.path;
     #[cfg(windows)]
     {
@@ -5754,9 +6238,49 @@ fn read_preview(job: &PreviewJob) -> PreviewContent {
         }
     }
     match job.read {
-        PreviewRead::Text => read_text_preview(path, &job.cancel),
-        PreviewRead::Image => read_image_preview(path, job.image_bounds, &job.cancel),
-        PreviewRead::Folder => PreviewContent::Folder { stats: Some(fs::tree_stats(path, &job.cancel)), measuring: false },
+        PreviewRead::Text(flavor) => read_text_doc(path, flavor, &job.cancel, &job.trace, emit),
+        PreviewRead::Table(delimiter) => read_table(path, delimiter, &job.cancel),
+        PreviewRead::Image => read_image_preview(job, emit),
+        PreviewRead::Folder => {
+            let mut last = Instant::now();
+            let stats = fs::tree_stats_progress(path, &job.cancel, &mut |partial| {
+                // Stream running totals (~150 ms) so big folders show progress.
+                if last.elapsed() >= Duration::from_millis(150) {
+                    last = Instant::now();
+                    emit(PreviewContent::Folder { stats: Some(*partial), measuring: true });
+                }
+            });
+            PreviewContent::Folder { stats: Some(stats), measuring: false }
+        }
+        PreviewRead::Sniff => {
+            let head = match read_preview_bytes(path, preview::SNIFF_BYTES, &job.cancel) {
+                Ok(head) => head,
+                Err(e) => return PreviewContent::Message(format!("Can't read this file: {e}")),
+            };
+            job.trace.mark("sniffed");
+            match preview::sniff(&head) {
+                preview::Sniffed::MpegTs => PreviewContent::Media(media::Kind::Video),
+                preview::Sniffed::Image => read_image_preview(job, emit),
+                // Opened by the PDF worker once the UI sees this.
+                preview::Sniffed::Pdf => PreviewContent::PdfFound,
+                preview::Sniffed::Text(_) => read_text_doc(path, preview::TextFlavor::Plain, &job.cancel, &job.trace, emit),
+                preview::Sniffed::Binary => {
+                    let ext = Path::new(&job.entry.name).extension();
+                    if ext.is_none() || ext.is_some_and(|x| matches!(x.to_string_lossy().to_lowercase().as_str(), "bin" | "dat" | "dmp" | "raw")) {
+                        match read_preview_bytes(path, preview::HEX_MAX + 1, &job.cancel) {
+                            Ok(mut bytes) => {
+                                let truncated = bytes.len() > preview::HEX_MAX;
+                                bytes.truncate(preview::HEX_MAX);
+                                PreviewContent::Hex { bytes: bytes.into(), truncated }
+                            }
+                            Err(e) => PreviewContent::Message(format!("Can't read this file: {e}")),
+                        }
+                    } else {
+                        PreviewContent::Thumbnail
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5768,38 +6292,171 @@ fn check_preview_cancelled(cancel: &AtomicBool) -> std::io::Result<()> {
     }
 }
 
-fn read_preview_bytes(path: &Path, limit: usize, cancel: &AtomicBool) -> std::io::Result<Vec<u8>> {
+/// Appends up to `limit` total bytes from `file` to `bytes`, in cancellable chunks.
+fn read_more(file: &mut std::fs::File, bytes: &mut Vec<u8>, limit: usize, cancel: &AtomicBool) -> std::io::Result<bool> {
     use std::io::Read;
-
-    check_preview_cancelled(cancel)?;
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 64 * 1024];
+    let mut chunk = vec![0; 64 * 1024];
     while bytes.len() < limit {
         check_preview_cancelled(cancel)?;
         let remaining = (limit - bytes.len()).min(chunk.len());
         let read = file.read(&mut chunk[..remaining])?;
-        if read == 0 { break; }
+        if read == 0 {
+            return Ok(true);
+        }
         bytes.extend_from_slice(&chunk[..read]);
     }
     check_preview_cancelled(cancel)?;
+    Ok(false)
+}
+
+fn read_preview_bytes(path: &Path, limit: usize, cancel: &AtomicBool) -> std::io::Result<Vec<u8>> {
+    check_preview_cancelled(cancel)?;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    read_more(&mut file, &mut bytes, limit, cancel)?;
     Ok(bytes)
 }
 
-fn read_image_preview(path: &Path, bounds: Option<(u32, u32)>, cancel: &AtomicBool) -> PreviewContent {
-    match read_preview_bytes(path, PREVIEW_IMAGE_MAX as usize + 1, cancel) {
-        Ok(bytes) if bytes.len() as u64 > PREVIEW_IMAGE_MAX => PreviewContent::Thumbnail,
-        Ok(bytes) => match decode_preview_image(&bytes, bounds, cancel) {
-            Ok((image, dimensions)) => PreviewContent::Image { image: Arc::new(image), dimensions },
-            Err(image::ImageError::Limits(_)) => PreviewContent::Message("This image is too large to preview.".into()),
-            Err(_) => PreviewContent::Message("This image couldn't be decoded.".into()),
-        },
-        Err(e) => PreviewContent::Message(format!("Can't read this file: {e}")),
+/// Text in two steps: the first [`preview::TEXT_FIRST_CHUNK`] at once, then up to
+/// [`preview::TEXT_VIEW_MAX`]. Lines are indexed for virtual rendering.
+fn read_text_doc(path: &Path, flavor: preview::TextFlavor, cancel: &AtomicBool, trace: &preview::Trace, emit: &dyn Fn(PreviewContent)) -> PreviewContent {
+    let fail = |e: std::io::Error| PreviewContent::Message(format!("Can't read this file: {e}"));
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => return fail(e),
+    };
+    let mut bytes = Vec::new();
+    let ended = match read_more(&mut file, &mut bytes, preview::TEXT_FIRST_CHUNK, cancel) {
+        Ok(ended) => ended,
+        Err(e) => return fail(e),
+    };
+    let Some(encoding) = preview::detect_encoding(&bytes[..bytes.len().min(preview::SNIFF_BYTES)]) else {
+        return PreviewContent::Message("This looks like a binary file; there's no text preview.".into());
+    };
+    let doc = |bytes: &[u8], truncated: bool, loading_more: bool| {
+        let mut bytes = bytes.to_vec();
+        if truncated {
+            preview::trim_partial(&mut bytes, encoding);
+        }
+        let flavor = if flavor == preview::TextFlavor::Markdown && bytes.len() > MARKDOWN_MAX { preview::TextFlavor::Plain } else { flavor };
+        PreviewContent::Text(Arc::new(preview::TextDoc::new(preview::decode(&bytes, encoding), encoding, truncated, loading_more, flavor)))
+    };
+    if ended {
+        return doc(&bytes, false, false);
+    }
+    emit(doc(&bytes, true, true));
+    trace.mark("first text chunk");
+    let ended = match read_more(&mut file, &mut bytes, preview::TEXT_VIEW_MAX, cancel) {
+        Ok(ended) => ended,
+        Err(e) => return fail(e),
+    };
+    doc(&bytes, !ended, false)
+}
+
+/// Markdown larger than this is shown as plain text (rendering is not virtualized).
+const MARKDOWN_MAX: usize = 512 * 1024;
+
+fn read_table(path: &Path, delimiter: char, cancel: &AtomicBool) -> PreviewContent {
+    let mut bytes = match read_preview_bytes(path, PREVIEW_TABLE_MAX + 1, cancel) {
+        Ok(bytes) => bytes,
+        Err(e) => return PreviewContent::Message(format!("Can't read this file: {e}")),
+    };
+    let truncated = bytes.len() > PREVIEW_TABLE_MAX;
+    bytes.truncate(PREVIEW_TABLE_MAX);
+    let Some(encoding) = preview::detect_encoding(&bytes[..bytes.len().min(preview::SNIFF_BYTES)]) else {
+        return PreviewContent::Message("This looks like a binary file; there's no text preview.".into());
+    };
+    if truncated {
+        preview::trim_partial(&mut bytes, encoding);
+    }
+    let table = preview::parse_table(&preview::decode(&bytes, encoding), delimiter, truncated);
+    PreviewContent::Table(Arc::new(table))
+}
+
+/// Reads only the header: source size after EXIF orientation.
+fn image_header_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(decoder.orientation().ok()?, image::metadata::Orientation::Rotate90 | image::metadata::Orientation::Rotate270
+        | image::metadata::Orientation::Rotate90FlipH | image::metadata::Orientation::Rotate270FlipH);
+    Some(if turned { (h, w) } else { (w, h) })
+}
+
+fn read_image_preview(job: &PreviewJob, emit: &dyn Fn(PreviewContent)) -> PreviewContent {
+    let path = &job.entry.path;
+    let ext = Path::new(&job.entry.name).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let bounds = if job.full { None } else { job.image_bounds };
+    // Header first: Peek takes its final size before the pixels are decoded.
+    if !job.full {
+        if let Some(dimensions) = image_header_dimensions(path) {
+            job.trace.mark("header dimensions");
+            emit(PreviewContent::ImagePending { dimensions: Some(dimensions) });
+        }
+    }
+    let decoded = if WIC_EXTS.contains(&ext.as_str()) {
+        None
+    } else {
+        match read_preview_bytes(path, PREVIEW_IMAGE_MAX as usize + 1, &job.cancel) {
+            Ok(bytes) if bytes.len() as u64 > PREVIEW_IMAGE_MAX => return PreviewContent::Thumbnail,
+            Ok(bytes) => match decode_preview_image(&bytes, bounds, &job.cancel) {
+                Ok(decoded) => Some(decoded),
+                Err(image::ImageError::Limits(_)) if !job.full => return PreviewContent::Message("This image is too large to preview.".into()),
+                Err(image::ImageError::IoError(e)) if e.kind() == std::io::ErrorKind::Interrupted => return PreviewContent::Loading,
+                // Unknown to the image crate: an installed Windows codec may know it.
+                Err(_) => None,
+            },
+            Err(e) => return PreviewContent::Message(format!("Can't read this file: {e}")),
+        }
+    };
+    let decoded = match decoded {
+        Some(decoded) => decoded,
+        None => {
+            // Camera RAW: the embedded preview first, then (after a short pause, if the user is
+            // still here and the file unchanged) the full decode.
+            if is_raw_ext(&ext) && !job.full {
+                if let Some(quick) = wic::decode(path, bounds, true, &job.cancel) {
+                    let stamp = file_stamp(path);
+                    job.trace.mark("raw embedded preview");
+                    emit(quick.into_content());
+                    std::thread::sleep(Duration::from_millis(60));
+                    if job.cancel.load(Ordering::Relaxed) || file_stamp(path) != stamp {
+                        return PreviewContent::Loading;
+                    }
+                }
+            }
+            match wic::decode(path, bounds, false, &job.cancel) {
+                Some(decoded) => decoded,
+                None if job.cancel.load(Ordering::Relaxed) => return PreviewContent::Loading,
+                None => return PreviewContent::Thumbnail,
+            }
+        }
+    };
+    decoded.into_content()
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// A decoded preview image (BGRA, display-sized unless `full`).
+pub struct DecodedImage {
+    pub image: RenderImage,
+    pub dimensions: (u32, u32),
+    pub alpha: bool,
+    pub full: bool,
+    pub info: Vec<(String, String)>,
+}
+
+impl DecodedImage {
+    fn into_content(self) -> PreviewContent {
+        PreviewContent::Image { image: Arc::new(self.image), dimensions: self.dimensions, alpha: self.alpha, full: self.full, info: Arc::new(self.info) }
     }
 }
 
-fn decode_preview_image(bytes: &[u8], bounds: Option<(u32, u32)>, cancel: &AtomicBool) -> image::ImageResult<(RenderImage, (u32, u32))> {
-    use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+fn decode_preview_image(bytes: &[u8], bounds: Option<(u32, u32)>, cancel: &AtomicBool) -> image::ImageResult<DecodedImage> {
+    use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
     use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader};
     use std::io::Cursor;
 
@@ -5808,13 +6465,14 @@ fn decode_preview_image(bytes: &[u8], bounds: Option<(u32, u32)>, cancel: &Atomi
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_alloc = Some(if bounds.is_none() { 256 } else { 64 } * 1024 * 1024);
 
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder()?;
     limits.reserve(decoder.total_bytes())?;
     let mut dimensions = decoder.dimensions();
+    let exif = decoder.exif_metadata().ok().flatten();
 
     let mut frames = match format {
         ImageFormat::Gif => {
@@ -5832,8 +6490,14 @@ fn decode_preview_image(bytes: &[u8], bounds: Option<(u32, u32)>, cancel: &Atomi
                 Vec::new()
             }
         }
+        ImageFormat::Png => {
+            let mut png = PngDecoder::new(Cursor::new(bytes))?;
+            png.set_limits(limits)?;
+            if png.is_apng()? { preview_frames(png.apng()?.into_frames(), bounds, cancel)? } else { Vec::new() }
+        }
         _ => Vec::new(),
     };
+    let animated = frames.len() > 1;
     if frames.is_empty() {
         check_preview_cancelled(cancel)?;
         let orientation = decoder.orientation()?;
@@ -5843,29 +6507,43 @@ fn decode_preview_image(bytes: &[u8], bounds: Option<(u32, u32)>, cancel: &Atomi
         let buffer = resize_preview_frame(image.into_rgba8(), bounds, cancel)?;
         frames.push(image::Frame::new(buffer));
     }
+    let full = frames.first().is_some_and(|f| f.buffer().dimensions() == dimensions);
+    let mut alpha = false;
     for frame in &mut frames {
         // GPUI uploads render frames in BGRA order.
         for chunk in frame.buffer_mut().chunks_mut(64 * 1024) {
             check_preview_cancelled(cancel)?;
             for pixel in chunk.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
+                alpha |= pixel[3] != 255;
             }
         }
     }
-    Ok((RenderImage::new(frames), dimensions))
+    let mut info = vec![("Format".to_string(), format!("{format:?}").to_uppercase()), ("Dimensions".into(), format!("{} × {} px", dimensions.0, dimensions.1))];
+    if animated {
+        info.push(("Frames".into(), frames.len().to_string()));
+    }
+    if let Some(exif) = exif {
+        info.extend(preview::exif_summary(&exif));
+    }
+    Ok(DecodedImage { image: RenderImage::new(frames), dimensions, alpha, full, info })
 }
 
 fn resize_preview_frame(buffer: image::RgbaImage, bounds: Option<(u32, u32)>, cancel: &AtomicBool) -> image::ImageResult<image::RgbaImage> {
     check_preview_cancelled(cancel)?;
     let Some((max_width, max_height)) = bounds else { return Ok(buffer) };
     let (width, height) = buffer.dimensions();
-    if width <= max_width && height <= max_height {
+    // Up to twice the screen the GPU scales it (like DirectLook): no CPU pass, and zooming in
+    // already has every pixel.
+    if width <= max_width.saturating_mul(2) && height <= max_height.saturating_mul(2) {
         return Ok(buffer);
     }
+    // Larger: a fast area average down to the screen size (a filtered resize of a big photo
+    // took as long as decoding it).
     let scale = (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
     let width = (f64::from(width) * scale).round().max(1.) as u32;
     let height = (f64::from(height) * scale).round().max(1.) as u32;
-    Ok(image::imageops::resize(&buffer, width, height, image::imageops::FilterType::Triangle))
+    Ok(image::imageops::thumbnail(&buffer, width, height))
 }
 
 fn preview_frames(frames: image::Frames<'_>, bounds: Option<(u32, u32)>, cancel: &AtomicBool) -> image::ImageResult<Vec<image::Frame>> {
@@ -5891,33 +6569,6 @@ fn preview_frames(frames: image::Frames<'_>, bounds: Option<(u32, u32)>, cancel:
         result.push(image::Frame::from_parts(buffer, 0, 0, delay));
     }
     Ok(result)
-}
-
-/// Reads at most [`PREVIEW_TEXT_MAX`] bytes; binary content is reported, not shown.
-fn read_text_preview(p: &Path, cancel: &AtomicBool) -> PreviewContent {
-    let mut buf = match read_preview_bytes(p, PREVIEW_TEXT_MAX + 1, cancel) {
-        Ok(buf) => buf,
-        Err(e) => return PreviewContent::Message(format!("Can't read this file: {e}")),
-    };
-    let truncated = buf.len() > PREVIEW_TEXT_MAX;
-    buf.truncate(PREVIEW_TEXT_MAX);
-    let utf16 = buf.starts_with(&[0xFF, 0xFE]);
-    if !utf16 && buf.iter().take(4096).any(|&b| b == 0) {
-        return PreviewContent::Message("This looks like a binary file; there's no text preview.".into());
-    }
-    // UTF-16 LE with BOM (common for Windows text files).
-    let text = if utf16 {
-        let units: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        let start = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
-        String::from_utf8_lossy(&buf[start..]).into_owned()
-    };
-    // Keep the pane light: at most 400 lines.
-    let mut lines: Vec<&str> = text.lines().collect();
-    let more_lines = lines.len() > 400;
-    lines.truncate(400);
-    PreviewContent::Text { text: lines.join("\n").into(), truncated: truncated || more_lines }
 }
 
 /// A list entry for an item in the Recycle Bin: its original name and folder, date deleted.
@@ -5971,6 +6622,14 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
+    fn scrubbing_throttles_seeks_but_always_sends_the_release() {
+        let start = Instant::now();
+        assert!(!scrub_due(start, start + Duration::from_millis(40), false), "too soon");
+        assert!(scrub_due(start, start + PEEK_SCRUB_INTERVAL, false));
+        assert!(scrub_due(start, start, true), "release is never dropped");
+    }
+
+    #[test]
     fn grid_hit_testing_and_boxes_agree() {
         let g = Grid::new(ViewMode::MediumIcons, 600.);
         assert!(g.cols >= 4);
@@ -6009,21 +6668,73 @@ mod tests {
     }
 
     #[test]
-    fn text_preview_is_bounded_and_rejects_binary() {
+    fn text_preview_streams_large_files_and_rejects_binary() {
         let t = fs::tests::TempDir::new("preview");
         let cancel = AtomicBool::new(false);
-        std::fs::write(t.0.join("a.txt"), "x\n".repeat(100_000)).unwrap();
-        match read_text_preview(&t.0.join("a.txt"), &cancel) {
-            PreviewContent::Text { text, truncated } => assert!(truncated && text.lines().count() == 400),
+        let trace = preview::Trace::new("test");
+        let read = |name: &str| {
+            let first = std::cell::RefCell::new(None);
+            let last = read_text_doc(&t.0.join(name), preview::TextFlavor::Plain, &cancel, &trace, &|c| {
+                first.borrow_mut().get_or_insert(c);
+            });
+            (first.into_inner(), last)
+        };
+        // Beyond the first chunk: a partial document first, then the whole file.
+        std::fs::write(t.0.join("a.txt"), "x\n".repeat(200_000)).unwrap();
+        match read("a.txt") {
+            (Some(PreviewContent::Text(first)), PreviewContent::Text(full)) => {
+                assert!(first.loading_more && first.line_count() < full.line_count());
+                assert_eq!(full.line_count(), 200_000);
+                assert!(!full.truncated && !full.loading_more);
+            }
             other => panic!("{other:?}"),
         }
         std::fs::write(t.0.join("b.bin"), [0u8, 1, 2, 0, 5]).unwrap();
-        assert!(matches!(read_text_preview(&t.0.join("b.bin"), &cancel), PreviewContent::Message(_)));
+        assert!(matches!(read("b.bin").1, PreviewContent::Message(_)));
         std::fs::write(t.0.join("utf16.txt"), [0xff, 0xfe, b'A', 0, b'B', 0]).unwrap();
-        assert!(matches!(read_text_preview(&t.0.join("utf16.txt"), &cancel),
-            PreviewContent::Text { text, truncated: false } if text.as_ref() == "AB"));
+        assert!(matches!(read("utf16.txt").1, PreviewContent::Text(doc) if doc.line(0) == "AB"));
         let subs = list_subfolders(&t.0, fs::Visibility::default()).unwrap();
         assert!(subs.is_empty());
+    }
+
+    #[test]
+    fn preview_kind_sniffs_ambiguous_and_unknown_files() {
+        let entry = |name: &str| Entry {
+            name: name.into(),
+            path: PathBuf::from(r"C:\x").join(name),
+            is_dir: false,
+            size: 10,
+            modified: None,
+            kind: String::new(),
+            hidden: false,
+            system: false,
+            attrs: 0,
+            original: None,
+            folder: None,
+            drive: None,
+        };
+        assert!(matches!(preview_kind(&entry("app.ts")), PreviewKind::Read(PreviewRead::Sniff)), ".ts may be video");
+        assert!(matches!(preview_kind(&entry("data.csv")), PreviewKind::Read(PreviewRead::Table(','))));
+        assert!(matches!(preview_kind(&entry("README.md")), PreviewKind::Read(PreviewRead::Text(preview::TextFlavor::Markdown))));
+        assert!(matches!(preview_kind(&entry("doc.pdf")), PreviewKind::Pdf));
+        assert!(matches!(preview_kind(&entry("photo.heic")), PreviewKind::Read(PreviewRead::Image)));
+        assert!(matches!(preview_kind(&entry("noext")), PreviewKind::Read(PreviewRead::Sniff)));
+    }
+
+    #[test]
+    fn folder_stats_stream_progress() {
+        let t = fs::tests::TempDir::new("stats");
+        for i in 0..3 {
+            let d = t.0.join(format!("d{i}"));
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("f"), "12345").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut updates = Vec::new();
+        let stats = fs::tree_stats_progress(&t.0, &cancel, &mut |s| updates.push(*s));
+        assert_eq!((stats.files, stats.dirs, stats.bytes), (3, 3, 15));
+        assert_eq!(updates.len(), 4, "one update per folder read");
+        assert!(updates.windows(2).all(|w| w[0].files <= w[1].files));
     }
 
     #[test]
@@ -6039,11 +6750,18 @@ mod tests {
             bytes
         };
         let cancel = AtomicBool::new(false);
-        let (image, original) = decode_preview_image(&encode(4), Some((2, 2)), &cancel).unwrap();
-        assert_eq!(original, (4, 1));
-        assert_eq!(i32::from(image.size(0).width), 2);
-        let (image, _) = decode_preview_image(&encode(1), None, &cancel).unwrap();
-        assert_eq!(image.as_bytes(0), Some(&[128, 0, 255, 255][..]));
+        // Up to twice the bounds the GPU scales it; beyond that it's shrunk to the bounds.
+        let decoded = decode_preview_image(&encode(4), Some((2, 2)), &cancel).unwrap();
+        assert_eq!(decoded.dimensions, (4, 1));
+        assert_eq!(i32::from(decoded.image.size(0).width), 4);
+        assert!(decoded.full && !decoded.alpha);
+        let decoded = decode_preview_image(&encode(5), Some((2, 2)), &cancel).unwrap();
+        assert_eq!(decoded.dimensions, (5, 1));
+        assert_eq!(i32::from(decoded.image.size(0).width), 2);
+        assert!(!decoded.full && !decoded.alpha);
+        let decoded = decode_preview_image(&encode(1), None, &cancel).unwrap();
+        assert_eq!(decoded.image.as_bytes(0), Some(&[128, 0, 255, 255][..]));
+        assert!(decoded.full);
         assert!(matches!(decode_preview_image(&encode(8193), None, &cancel), Err(image::ImageError::Limits(_))));
         cancel.store(true, Ordering::Relaxed);
         assert!(matches!(

@@ -15,7 +15,8 @@ use crate::explorer::*;
 use crate::fs::{self, Entry, Location, SortKey};
 use crate::icons::{self, Source};
 use crate::media;
-use crate::ops::{Kind, Outcome, Resolution};
+use crate::preview;
+use crate::ops::{Outcome, Resolution};
 use crate::prefs::{Prefs, ViewMode};
 use crate::shell::{Special, Stock};
 use crate::win;
@@ -29,6 +30,177 @@ fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyVi
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
+/// "UTF-8 · 1,234 lines · beginning of the file" under a text preview.
+fn text_note(doc: &preview::TextDoc) -> String {
+    let mut note = format!("{} · {} line{}", doc.encoding.label(), doc.line_count(), if doc.line_count() == 1 { "" } else { "s" });
+    if doc.loading_more {
+        note.push_str(" · loading more…");
+    } else if doc.truncated {
+        note.push_str(" · beginning of the file");
+    }
+    note
+}
+
+/// A light/grey checkerboard under the part of `shown` (at `offset` in the element) that is
+/// visible, so transparent pixels read as transparent. Squares are drawn only where needed.
+fn checkerboard(offset: (f32, f32), shown: (f32, f32)) -> impl IntoElement {
+    canvas(|_, _, _| {}, move |bounds, _, window, _| {
+        let image = Bounds::new(bounds.origin + point(px(offset.0), px(offset.1)), size(px(shown.0), px(shown.1)));
+        let visible = bounds.intersect(&image);
+        paint_checker(window, visible, Corners::default());
+    })
+    .absolute()
+    .inset_0()
+}
+
+/// Paints the checkerboard over `visible`, rounding the corners given in `radii`. The
+/// squares start at `visible`'s corner, and none is drawn inside a rounded corner, so
+/// nothing pokes past the curve.
+fn paint_checker(window: &mut Window, visible: Bounds<Pixels>, radii: Corners<Pixels>) {
+    const CELL: f32 = 12.;
+    if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+        return;
+    }
+    window.paint_quad(fill(visible, rgb(0xffffff)).corner_radii(radii));
+    let (left, top) = (visible.left(), visible.top());
+    let (right, bottom) = (visible.right(), visible.bottom());
+    // The square each rounded corner keeps clear.
+    let corners = [
+        (radii.top_left, left, top, true, true),
+        (radii.top_right, right, top, false, true),
+        (radii.bottom_left, left, bottom, true, false),
+        (radii.bottom_right, right, bottom, false, false),
+    ]
+    .into_iter()
+    .filter(|(r, ..)| *r > px(0.))
+    .map(|(r, x, y, from_left, from_top)| {
+        let x0 = if from_left { x } else { x - r };
+        let y0 = if from_top { y } else { y - r };
+        Bounds::new(point(x0, y0), size(r, r))
+    })
+    .collect::<Vec<_>>();
+    let mut row = 0usize;
+    loop {
+        let y0 = top + px(row as f32 * CELL);
+        if y0 >= bottom {
+            break;
+        }
+        let y1 = (y0 + px(CELL)).min(bottom);
+        let mut col = row % 2;
+        loop {
+            let x0 = left + px(col as f32 * CELL);
+            if x0 >= right {
+                break;
+            }
+            let cell = Bounds::from_corners(point(x0, y0), point((x0 + px(CELL)).min(right), y1));
+            // A cell overlapping a corner square loses that part: what's left is at most an
+            // L, drawn as two rectangles.
+            match corners.iter().find(|c| c.intersects(&cell)) {
+                None => window.paint_quad(fill(cell, rgb(0xd9d9d9))),
+                Some(corner) => {
+                    let outside_x = if corner.left() <= cell.left() {
+                        Bounds::from_corners(point(corner.right().max(cell.left()), cell.top()), cell.bottom_right())
+                    } else {
+                        Bounds::from_corners(cell.origin, point(corner.left().min(cell.right()), cell.bottom()))
+                    };
+                    let (x_lo, x_hi) = (cell.left().max(corner.left()), cell.right().min(corner.right()));
+                    let outside_y = if corner.top() <= cell.top() {
+                        Bounds::from_corners(point(x_lo, corner.bottom().max(cell.top())), point(x_hi, cell.bottom()))
+                    } else {
+                        Bounds::from_corners(point(x_lo, cell.top()), point(x_hi, corner.top().min(cell.bottom())))
+                    };
+                    for part in [outside_x, outside_y] {
+                        if part.size.width > px(0.) && part.size.height > px(0.) {
+                            window.paint_quad(fill(part, rgb(0xd9d9d9)));
+                        }
+                    }
+                }
+            }
+            col += 2;
+        }
+        row += 1;
+    }
+}
+
+/// Where Peek's image goes: fitted to the element, or at a zoomed size and pan offset.
+#[derive(Clone, Copy)]
+enum PeekPlacement {
+    Fit { natural: (f32, f32) },
+    At { offset: (f32, f32), shown: (f32, f32) },
+}
+
+/// Peek's image at its placement in the element, painted directly so its visible part can
+/// take Peek's rounded corners: GPUI clips children to a rectangle, so an image reaching a
+/// window corner would otherwise square it off. Animated images advance from `epoch`.
+fn peek_image_canvas(
+    image: std::sync::Arc<RenderImage>, placement: PeekPlacement, alpha: bool, radius: f32,
+    epoch: std::rc::Rc<std::cell::Cell<Option<(ImageId, std::time::Instant)>>>,
+) -> impl IntoElement {
+    canvas(|_, _, _| {}, move |area, _, window, _| {
+        // Fit is resolved against this frame's bounds, not last frame's measurement, so a
+        // freshly opened or resized Peek never paints the image smaller than the window.
+        let (offset, shown) = match placement {
+            PeekPlacement::At { offset, shown } => (offset, shown),
+            PeekPlacement::Fit { natural } => {
+                let size = (f32::from(area.size.width), f32::from(area.size.height));
+                let zoom = preview::zoom::fit(natural, size);
+                let shown = (natural.0 * zoom, natural.1 * zoom);
+                // Centred, including when a sliver-gap fill crops a pixel or two.
+                let centre = ((size.0 - shown.0) / 2., (size.1 - shown.1) / 2.);
+                (preview::zoom::clamp(centre, shown, size), shown)
+            }
+        };
+        let image_bounds = Bounds::new(area.origin + point(px(offset.0), px(offset.1)), size(px(shown.0), px(shown.1)));
+        let visible = area.intersect(&image_bounds);
+        if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+            return;
+        }
+        // Only corners within Peek's own rounded corners are rounded (not a letterboxed
+        // image's corners well inside the window).
+        let near = |a: Pixels, b: Pixels| (a - b).abs() < px(radius);
+        let round = |x: bool, y: bool| if x && y { px(radius) } else { px(0.) };
+        let (l, t) = (near(visible.left(), area.left()), near(visible.top(), area.top()));
+        let (r, b) = (near(visible.right(), area.right()), near(visible.bottom(), area.bottom()));
+        let radii = Corners { top_left: round(l, t), top_right: round(r, t), bottom_right: round(r, b), bottom_left: round(l, b) };
+        if alpha {
+            paint_checker(window, visible, radii);
+        }
+        let frame = peek_image_frame(&image, &epoch);
+        if image.frame_count() > 1 {
+            window.request_animation_frame();
+        }
+        let _ = window.paint_image(area, image_bounds, radii, image, frame, false);
+    })
+    .absolute()
+    .inset_0()
+}
+
+/// The frame of an animated image to show now, looping from when this image first painted.
+fn peek_image_frame(image: &RenderImage, epoch: &std::cell::Cell<Option<(ImageId, std::time::Instant)>>) -> usize {
+    let count = image.frame_count();
+    if count <= 1 {
+        return 0;
+    }
+    let start = match epoch.get() {
+        Some((id, start)) if id == image.id => start,
+        _ => {
+            let now = std::time::Instant::now();
+            epoch.set(Some((image.id, now)));
+            now
+        }
+    };
+    let delays: Vec<std::time::Duration> = (0..count).map(|i| std::time::Duration::from(image.delay(i)).max(std::time::Duration::from_millis(20))).collect();
+    let total: std::time::Duration = delays.iter().sum();
+    let mut at = std::time::Duration::from_nanos((start.elapsed().as_nanos() % total.as_nanos().max(1)) as u64);
+    for (i, delay) in delays.iter().enumerate() {
+        if at < *delay {
+            return i;
+        }
+        at -= *delay;
+    }
+    0
+}
+
 fn fit_peek_visual(viewport: Size<Pixels>, width: f32, height: f32, video: bool) -> Size<Pixels> {
     let max_width = (f32::from(viewport.width) * 0.92).max(1.);
     let max_height = (f32::from(viewport.height) * 0.88).max(1.);
@@ -37,6 +209,13 @@ fn fit_peek_visual(viewport: Size<Pixels>, width: f32, height: f32, video: bool)
     let scale = 1_f32.max(min_width / width).max(min_height / height)
         .min(max_width / width).min(max_height / height);
     size(px((width * scale).max(min_width).min(max_width)), px((height * scale).max(min_height).min(max_height)))
+}
+
+/// Peek's outer size for content of `inner` size, so the content area inside the border keeps
+/// the media's shape (no hairline gap beside it).
+fn with_peek_border(inner: Size<Pixels>, viewport: Size<Pixels>) -> Size<Pixels> {
+    let border = px(2. * PEEK_BORDER);
+    size(inner.width + border, inner.height + border).min(&viewport)
 }
 
 /// A tab being dragged to a new position.
@@ -336,7 +515,8 @@ impl Explorer {
         let address: AnyElement = if self.editing_path {
             div().key_context("PathBar").flex_1().child(Input::new(&self.path_input).appearance(false)).into_any_element()
         } else {
-            let mut crumbs: Vec<(String, Location)> = vec![("This PC".into(), Location::ThisPc)];
+            // No "This PC" root: the path starts at the drive (or share), like the location icon shows.
+            let mut crumbs: Vec<(String, Location)> = Vec::new();
             match &tab.location {
                 Location::Dir(path) | Location::Search { root: path, .. } => {
                     if let Some(server) = fs::unc_server(path) {
@@ -358,7 +538,7 @@ impl Explorer {
                 Location::Server(s) => crumbs.push((s.clone(), Location::Server(s.clone()))),
                 Location::RecycleBin => crumbs = vec![("Recycle Bin".into(), Location::RecycleBin)],
                 Location::Settings => crumbs = vec![("Settings".into(), Location::Settings)],
-                Location::ThisPc => {}
+                Location::ThisPc => crumbs.push(("This PC".into(), Location::ThisPc)),
             }
             let last = crumbs.len() - 1;
             let crumb_scroll = ScrollHandle::new();
@@ -523,6 +703,8 @@ impl Explorer {
             .px_2()
             .gap_1()
             .flex_shrink_0()
+            // Same shade as the active tab, so the tab flows into the address row (like Explorer).
+            .bg(cx.theme().tab_active)
             .child(history_btn(self, "back", true, can_back, cx))
             .child(history_btn(self, "forward", false, can_fwd, cx))
             .child(
@@ -534,59 +716,84 @@ impl Explorer {
             )
             .child(self.button("up", Some("icons/arrow-up.svg"), None, "Up (Alt+Up)", can_up, cx, |this, _, w, cx| this.go_up(&Up, w, cx)))
             .child(self.button("refresh", Some("icons/refresh-cw.svg"), None, "Refresh (F5)", true, cx, |this, _, w, cx| this.refresh(&Refresh, w, cx)))
-            .child(
+            .child({
+                // One box for both the path and search: the search button (or Ctrl+F) swaps the
+                // breadcrumbs for the search field; the path button (or a click) types a path.
+                let searching = !self.editing_path && (self.search_open || filtering);
+                let accent = cx.theme().primary;
+                let lead: AnyElement = if searching {
+                    icon(if in_search { "icons/list-filter.svg" } else { "icons/search.svg" }).small().text_color(muted).flex_shrink_0().into_any_element()
+                } else {
+                    div()
+                        .id("location-icon")
+                        .role(Role::Button)
+                        .aria_label("Parent folders")
+                        .flex_shrink_0()
+                        .p(px(2.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(hover))
+                        .tooltip(tip("Parent folders"))
+                        .on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            let items = this.crumbs_menu();
+                            this.open_menu("Parent folders", ev.position(), items, w, cx);
+                        }))
+                        .child(self.native(location_source(&tab.location), 16., location_fallback(&tab.location), muted))
+                        .into_any_element()
+                };
+                let body: AnyElement = if searching {
+                    h_flex()
+                        .key_context("FilterBox")
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).appearance(false)))
+                        .when(!scope_hint.is_empty(), |d| d.child(div().flex_shrink_0().text_xs().text_color(muted).whitespace_nowrap().child(scope_hint)))
+                        .when(filtering, |d| {
+                            d.child(
+                                self.button("clear-filter", Some("icons/x.svg"), None, "Clear search (Esc)", true, cx, |this, _, w, cx| {
+                                    this.clear_filter(&ClearFilter, w, cx)
+                                })
+                                .h(px(24.)),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    address
+                };
                 h_flex()
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .h(px(32.))
                     .ml_2()
-                    .px_2()
+                    .pl_2()
+                    .pr_1()
                     .gap_1()
                     .text_sm()
                     .rounded_md()
                     .border_1()
-                    .border_color(border)
+                    .border_color(if searching { accent } else { border })
                     .bg(input_bg)
-                    .child(address)
+                    .child(lead)
+                    .child(body)
                     .child(
-                        self.button("ancestors", Some("icons/chevron-down.svg"), None, "Parent folders", true, cx, |this, ev, w, cx| {
-                            let items = this.crumbs_menu();
-                            this.open_menu("Parent folders", ev.position(), items, w, cx);
+                        self.button("type-path", Some("icons/square-chevron-right.svg"), None, "Type a path (Ctrl+L)", true, cx, |this, _, w, cx| {
+                            this.edit_path(&EditPath, w, cx)
                         })
-                        .h(px(26.)),
+                        .h(px(26.))
+                        .text_color(muted),
                     )
-                    .children(completions),
-            )
-            .child(
-                v_flex()
-                    .w(px(280.))
-                    .flex_shrink_0()
                     .child(
-                        h_flex()
-                            .key_context("FilterBox")
-                            .h(px(32.))
-                            .px_2()
-                            .gap_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .bg(input_bg)
-                            .child(icon(if in_search { "icons/list-filter.svg" } else { "icons/search.svg" }).small().text_color(muted))
-                            .child(div().flex_1().child(Input::new(&self.filter_input).appearance(false)))
-                            .when(filtering, |d| {
-                                d.child(
-                                    self.button("clear-filter", Some("icons/x.svg"), None, "Clear filter (Esc)", true, cx, |this, _, w, cx| {
-                                        this.clear_filter(&ClearFilter, w, cx)
-                                    })
-                                    .h(px(24.)),
-                                )
-                            }),
+                        self.button("search", Some("icons/search.svg"), None, "Search (Ctrl+F)", true, cx, |this, _, w, cx| {
+                            this.focus_filter(&FocusFilter, w, cx)
+                        })
+                        .h(px(26.))
+                        .text_color(if searching { accent } else { muted }),
                     )
-                    .when(!scope_hint.is_empty(), |d| {
-                        d.child(div().absolute().top(px(37.)).text_xs().text_color(muted).whitespace_nowrap().child(scope_hint))
-                    }),
-            )
+                    .children(completions)
+            })
     }
 
     fn render_command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -689,30 +896,9 @@ impl Explorer {
 
     fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (danger, info, muted, warning, border, fg) = (theme.danger, theme.info, theme.muted_foreground, theme.warning, theme.border, theme.foreground);
+        let (muted, warning, border, fg) = (theme.muted_foreground, theme.warning, theme.border, theme.foreground);
         let tab = self.tab();
         let mut col = v_flex().flex_shrink_0();
-        if let Some(n) = &self.notice {
-            let color = if n.error { danger } else { info };
-            col = col.child(
-                h_flex()
-                    .id("notice")
-                    .role(if n.error { Role::Alert } else { Role::Status })
-                    .px_3()
-                    .py_1p5()
-                    .gap_2()
-                    .text_sm()
-                    .bg(color.opacity(0.15))
-                    .border_b_1()
-                    .border_color(color.opacity(0.4))
-                    .child(icon(if n.error { "icons/triangle-alert.svg" } else { "icons/info.svg" }).small().text_color(color))
-                    .child(div().flex_1().whitespace_normal().child(n.text.clone()))
-                    .child(self.button("dismiss-notice", Some("icons/x.svg"), None, "Dismiss", true, cx, |this, _, _, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    })),
-            );
-        }
         if let Location::Search { root, query } = &tab.location {
             let info_state = tab.search.as_ref().map(|i| i.state);
             let skipped = tab.search.as_ref().map(|i| i.skipped_count).unwrap_or(0);
@@ -1003,7 +1189,6 @@ impl Explorer {
                 .cursor(CursorStyle::ResizeLeftRight)
                 .border_r_1()
                 .border_color(border)
-                .hover(|d| d.bg(gpui_kit::blue().opacity(0.3)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1298,6 +1483,8 @@ impl Explorer {
         let theme = cx.theme();
         let (hover, muted, ring) = (theme.list_hover, theme.muted_foreground, theme.ring);
         let drop_bg = theme.drop_target;
+        // Alternating row shade: a faint tint of the text colour works in light and dark themes.
+        let stripe = theme.foreground.opacity(0.025);
         let show_ext = cx.global::<Prefs>().show_extensions;
         let cols = self.columns(cx);
         let total = self.tab().entries.len();
@@ -1325,6 +1512,7 @@ impl Explorer {
             .rounded_md()
             .border_1()
             .border_color(if is_cursor { ring } else { transparent_black() })
+            .when(!selected && ix % 2 == 0, |d| d.bg(stripe))
             .when(selected, |d| d.bg(hover))
             .when(!selected, |d| d.group_hover(ROW_GROUP, move |d| d.bg(hover)))
             .when(accepts_drop, |d| {
@@ -1632,14 +1820,13 @@ impl Explorer {
         }
     }
 
+    /// Progress rows for running operations (finished ones are removed at once).
     fn render_ops(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, bar_bg, bar_fg, danger, success) =
-            (theme.border, theme.muted_foreground, theme.secondary, theme.primary, theme.danger, theme.success);
+        let (border, muted, bar_bg, bar_fg) = (theme.border, theme.muted_foreground, theme.secondary, theme.primary);
         v_flex().flex_shrink_0().children(self.ops.iter().map(|e| {
             let id = e.op.id;
             let s = &e.status;
-            let running = e.finished_at.is_none();
             let fraction = s.fraction();
             let detail = if s.conflict.is_some() {
                 "Waiting for your choice…".to_string()
@@ -1650,13 +1837,11 @@ impl Explorer {
             } else {
                 format!("{} of {} · {}", s.done_items, s.total_items, s.current)
             };
-            let (summary, problems) = e.summary.clone().unwrap_or_default();
-            let restorable = !running && e.op.kind == Kind::Recycle && s.results.iter().any(|r| r.outcome == Outcome::Done);
             v_flex()
                 .id(("op", id as usize))
-                .role(if running { Role::ProgressIndicator } else { Role::Status })
-                .aria_label(SharedString::from(if running { format!("{}: {detail}", e.op.label()) } else { summary.clone() }))
-                .when(running, |d| d.aria_numeric_value((fraction * 100.0) as f64))
+                .role(Role::ProgressIndicator)
+                .aria_label(SharedString::from(format!("{}: {detail}", e.op.label())))
+                .aria_numeric_value((fraction * 100.0) as f64)
                 .px_3()
                 .py_2()
                 .gap_1()
@@ -1666,40 +1851,12 @@ impl Explorer {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(
-                            icon(if running {
-                                "icons/loader-circle.svg"
-                            } else if problems {
-                                "icons/triangle-alert.svg"
-                            } else {
-                                "icons/circle-check.svg"
-                            })
-                            .small()
-                            .text_color(if running { muted } else if problems { danger } else { success }),
-                        )
-                        .child(div().flex_1().truncate().child(if running { e.op.label() } else { summary.clone() }))
-                        .when(running, |d| {
-                            d.child(self.button(("op-cancel", id as usize), Some("icons/circle-stop.svg"), Some("Cancel"), "Cancel this operation", true, cx, move |this, _, _, cx| this.cancel_op(id, cx)))
-                        })
-                        .when(!running && problems, |d| {
-                            d.child(self.button(("op-details", id as usize), Some("icons/list.svg"), Some("Details"), "Show what happened to each item", true, cx, move |this, _, w, cx| this.show_results(id, w, cx)))
-                        })
-                        .when(restorable, |d| {
-                            d.child(self.button(("op-restore", id as usize), Some("icons/rotate-ccw.svg"), Some("Restore"), "Put these items back where they were", true, cx, move |this, _, _, cx| this.restore_op(id, cx)))
-                        })
-                        .when(!running && e.op.kind == Kind::Recycle, |d| {
-                            d.child(self.button(("op-bin", id as usize), Some("icons/trash.svg"), Some("Recycle Bin"), "Open the Recycle Bin", true, cx, |this, _, w, cx| {
-                                this.open_tab_at(Location::RecycleBin, w, cx)
-                            }))
-                        })
-                        .when(!running, |d| {
-                            d.child(self.button(("op-dismiss", id as usize), Some("icons/x.svg"), None, "Dismiss", true, cx, move |this, _, _, cx| this.dismiss_op(id, cx)))
-                        }),
+                        .child(icon("icons/loader-circle.svg").small().text_color(muted))
+                        .child(div().flex_1().truncate().child(e.op.label()))
+                        .child(self.button(("op-cancel", id as usize), Some("icons/circle-stop.svg"), Some("Cancel"), "Cancel this operation", true, cx, move |this, _, _, cx| this.cancel_op(id, cx))),
                 )
-                .when(running, |d| {
-                    d.child(div().h(px(4.)).w_full().rounded_full().bg(bar_bg).child(div().h_full().rounded_full().bg(bar_fg).w(relative(if s.preparing { 0.02 } else { fraction.max(0.02) }))))
-                        .child(div().text_xs().text_color(muted).truncate().child(detail))
-                })
+                .child(div().h(px(4.)).w_full().rounded_full().bg(bar_bg).child(div().h_full().rounded_full().bg(bar_fg).w(relative(if s.preparing { 0.02 } else { fraction.max(0.02) }))))
+                .child(div().text_xs().text_color(muted).truncate().child(detail))
         }))
     }
 
@@ -1744,7 +1901,7 @@ impl Explorer {
         let border = theme.border;
         let width = prefs.pane_width.clamp(220., 640.);
         let body = if prefs.preview_pane {
-            self.render_preview_body(None, cx)
+            self.render_preview_body(false, self.scale.get(), cx)
         } else {
             self.details_body(&self.selected_entries(), cx)
         };
@@ -1779,7 +1936,8 @@ impl Explorer {
         )
     }
 
-    fn render_preview_body(&self, scroll: Option<&ScrollHandle>, cx: &mut Context<Self>) -> AnyElement {
+    /// The preview for the pane (`peek` false) or Peek. `scale` is the window's device scale.
+    fn render_preview_body(&self, peek: bool, scale: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, fg) = (theme.muted_foreground, theme.foreground);
         let Some(preview) = &self.preview else {
@@ -1792,21 +1950,51 @@ impl Explorer {
             return div().text_sm().text_color(muted).whitespace_normal().child(message).into_any_element();
         };
         let entry = &preview.entry;
+        let loading = || div().id("preview-loading").role(Role::Status).aria_label("Loading preview").text_sm().text_color(muted).child("Loading preview…").into_any_element();
+        let list_scroll = if peek { &self.peek_list_scroll } else { &self.pane_list_scroll };
         match &preview.content {
-            PreviewContent::Loading => div().id("preview-loading").role(Role::Status).aria_label("Loading preview").text_sm().text_color(muted).child("Loading preview…").into_any_element(),
+            PreviewContent::Loading | PreviewContent::PdfFound => loading(),
             PreviewContent::Message(message) => div().id("preview-message").role(Role::Status).aria_label(SharedString::from(message.clone())).text_sm().text_color(muted).whitespace_normal().child(message.clone()).into_any_element(),
-            PreviewContent::Image { image, .. } => div()
+            PreviewContent::ImagePending { dimensions } => {
+                // The shell's (usually cached) thumbnail while the full image decodes: the large
+                // one, with the small one (fetched first) until it arrives.
+                let thumb = icons::thumb_source(entry).and_then(|t| {
+                    let mut icons = self.icons.borrow_mut();
+                    let large = icons.get_urgent(t.clone(), icons::PREVIEW_THUMB_PX);
+                    let small = icons.get_urgent(t, 256);
+                    large.or(small)
+                });
+                match thumb {
+                    // Peek draws it exactly where the decoded image will go, so the swap only sharpens.
+                    Some(image) if peek => {
+                        let dimensions = dimensions.unwrap_or_else(|| {
+                            let size = image.size(0);
+                            (size.width.0.max(1) as u32, size.height.0.max(1) as u32)
+                        });
+                        self.render_peek_image(image, dimensions, false, false, scale, cx)
+                    }
+                    Some(image) => div().id("preview-image").role(Role::Image).aria_label("Image preview (loading full image)").size_full()
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
+                    None if peek => div().size_full().p_3().child(loading()).into_any_element(),
+                    None => loading(),
+                }
+            }
+            PreviewContent::Image { image, dimensions, alpha, full, .. } if peek => self.render_peek_image(image.clone(), *dimensions, *alpha, *full, scale, cx),
+            PreviewContent::Image { image, alpha, .. } => div()
                 .id("preview-image")
                 .role(Role::Image)
                 .aria_label("Image preview")
                 .size_full()
+                .relative()
+                .when(*alpha, |d| d.child(checkerboard((0., 0.), (f32::MAX, f32::MAX))))
                 .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element(),
             PreviewContent::Thumbnail | PreviewContent::Media(_) => {
                 let playable = matches!(preview.content, PreviewContent::Media(_));
                 let thumb = icons::thumb_source(entry);
-                let dev = icons::bucket(256. * self.scale.get());
-                let image = thumb.clone().and_then(|t| self.icons.borrow_mut().get(t, dev));
+                let dev = icons::bucket(256. * scale);
+                // Audio files show their album art.
+                let image = thumb.clone().and_then(|t| self.icons.borrow_mut().get_urgent(t, dev));
                 let failed = thumb.as_ref().is_some_and(|t| self.icons.borrow().failed(t, dev));
                 if let Some(image) = image {
                     img(image).size_full().object_fit(ObjectFit::ScaleDown).into_any_element()
@@ -1820,7 +2008,7 @@ impl Explorer {
                             .child(div().text_sm().text_color(muted).child(entry.modified_text())))
                         .into_any_element()
                 } else {
-                    div().id("preview-loading").role(Role::Status).aria_label("Loading preview").text_sm().text_color(muted).child("Loading preview…").into_any_element()
+                    loading()
                 }
             }
             PreviewContent::Folder { stats, measuring } => {
@@ -1830,8 +2018,11 @@ impl Explorer {
                     None if *measuring => "Calculating folder size…".into(),
                     None => "Folder size unavailable".into(),
                 };
+                if *measuring && stats.is_some() {
+                    summary.push_str(" so far…");
+                }
                 if stats.is_some_and(|stats| stats.skipped > 0) {
-                    summary.push_str(" (partial, some items were skipped)");
+                    summary.push_str(if *measuring { " (some items skipped)" } else { " (partial, some items were skipped)" });
                 }
                 h_flex()
                     .items_center()
@@ -1843,23 +2034,252 @@ impl Explorer {
                         .when(!modified.is_empty(), |d| d.child(div().text_sm().text_color(muted).child(format!("Modified {modified}")))))
                     .into_any_element()
             }
-            PreviewContent::Text { text, truncated } => v_flex()
-                .id("preview-text")
+            PreviewContent::Text(doc) if doc.flavor == preview::TextFlavor::Markdown => v_flex()
+                .id("preview-markdown")
                 .size_full()
                 .overflow_y_scroll()
-                .when_some(scroll, |d, handle| d.track_scroll(handle))
-                .gap_2()
-                .child(div().id("preview-text-content").role(Role::Label).aria_value(text.clone()).font_family("Consolas").text_sm().text_color(fg).whitespace_normal().child(text.clone()))
-                .when(*truncated, |d| d.child(div().text_xs().text_color(muted).child("Preview shows the beginning of the file only.")))
+                .when(peek, |d| d.track_scroll(&self.peek_scroll))
+                .text_sm()
+                .child(gpui_kit::component::text::TextView::markdown("preview-markdown-text", SharedString::from(doc.text.clone())).selectable(true))
                 .into_any_element(),
+            PreviewContent::Text(doc) => {
+                let doc = doc.clone();
+                let lines = doc.line_count();
+                let note = text_note(&doc);
+                let body = doc.clone();
+                v_flex()
+                    .id("preview-text")
+                    .role(Role::Document)
+                    .aria_label(SharedString::from(format!("Text, {lines} lines, {}", doc.encoding.label())))
+                    .size_full()
+                    .child(
+                        uniform_list("preview-text-lines", lines, move |range, _, _| {
+                            range.map(|i| div().h(px(18.)).whitespace_nowrap().overflow_hidden().child(body.line(i).to_string())).collect()
+                        })
+                        .flex_1()
+                        .font_family("Consolas")
+                        .text_sm()
+                        .text_color(fg)
+                        .track_scroll(list_scroll),
+                    )
+                    .child(div().pt_1().text_xs().text_color(muted).child(note))
+                    .into_any_element()
+            }
+            PreviewContent::Table(table) => self.render_table(table.clone(), list_scroll, cx),
+            PreviewContent::Hex { bytes, truncated } => {
+                let bytes = bytes.clone();
+                let lines = bytes.len().div_ceil(16);
+                let note = if *truncated { format!("First {} shown (hex)", fs::format_size(bytes.len() as u64)) } else { format!("{} (hex)", fs::format_size(bytes.len() as u64)) };
+                v_flex()
+                    .id("preview-hex")
+                    .role(Role::Document)
+                    .aria_label("Hex view")
+                    .size_full()
+                    .child(
+                        uniform_list("preview-hex-lines", lines, move |range, _, _| {
+                            range.map(|i| div().h(px(18.)).whitespace_nowrap().child(preview::hex_line(&bytes, i))).collect()
+                        })
+                        .flex_1()
+                        .font_family("Consolas")
+                        .text_sm()
+                        .text_color(fg)
+                        .track_scroll(list_scroll),
+                    )
+                    .child(div().pt_1().text_xs().text_color(muted).child(note))
+                    .into_any_element()
+            }
+            PreviewContent::Pdf(_) if !peek && self.peek_is_shown() => div().text_sm().text_color(muted).child("Shown in Peek.").into_any_element(),
+            PreviewContent::Pdf(info) => self.render_pdf(info, peek, scale, cx),
         }
     }
 
-    fn render_peek_media(&self, index: usize, kind: media::Kind, show_controls: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_table(&self, table: std::sync::Arc<preview::Table>, scroll: &UniformListScrollHandle, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, fg) = (theme.muted_foreground, theme.border, theme.foreground);
+        const CELL: f32 = 150.;
+        let columns = table.columns;
+        let rows = table.rows.len();
+        let note = format!("{rows} rows · {columns} columns{}", if table.truncated { " (beginning of the file)" } else { "" });
+        let row = move |cells: &[String], header: bool| {
+            h_flex()
+                .h(px(22.))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(border)
+                .when(header, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .children((0..columns).map(|c| div().w(px(CELL)).flex_shrink_0().px_1p5().truncate().child(cells.get(c).cloned().unwrap_or_default())))
+        };
+        let body = table.clone();
+        v_flex()
+            .id("preview-table")
+            .role(Role::Table)
+            .aria_label(SharedString::from(note.clone()))
+            .size_full()
+            .text_sm()
+            .text_color(fg)
+            .child(
+                uniform_list("preview-table-rows", rows, move |range, _, _| range.map(|i| row(&body.rows[i], i == 0)).collect())
+                    .flex_1()
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .track_scroll(scroll),
+            )
+            .child(div().pt_1().text_xs().text_color(muted).child(note))
+            .into_any_element()
+    }
+
+    /// Visible PDF pages (with neighbours) rendered at the current width; the rest are spacers.
+    fn render_pdf(&self, info: &std::sync::Arc<crate::pdf::PdfInfo>, peek: bool, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+        const GAP: f32 = 12.;
+        const PAD: f32 = 12.;
+        let muted = cx.theme().muted_foreground;
+        let key = self.preview.as_ref().map(|p| p.key);
+        let Some(view) = self.pdf_view.as_ref().filter(|v| Some(v.key) == key) else {
+            return div().text_sm().text_color(muted).child("Loading PDF…").into_any_element();
+        };
+        let scroll = if peek { &self.peek_scroll } else { &self.pane_pdf_scroll };
+        let viewport = scroll.bounds().size;
+        let width = (f32::from(viewport.width) - PAD * 2.).max(120.);
+        let view_h = f32::from(viewport.height).max(1.);
+        let top = -f32::from(scroll.offset().y);
+        let heights: Vec<f32> = info.pages.iter().map(|(w, h)| (width * h / w).max(1.)).collect();
+        let count = heights.len();
+        let mut y = PAD;
+        let (mut first, mut last) = (None, 0);
+        for (i, h) in heights.iter().enumerate() {
+            if y < top + view_h && y + h > top {
+                first.get_or_insert(i);
+                last = i;
+            }
+            y += h + GAP;
+        }
+        let first = first.unwrap_or(0);
+        let last = last.max(first).min(count.saturating_sub(1));
+        view.visible.set(Some((first, last)));
+        // The visible pages first, then one neighbour each side.
+        let want = (first..=last).chain([first.checked_sub(1), Some(last + 1).filter(|&n| n < count)].into_iter().flatten());
+        view.want(want, crate::pdf::quantize(width * scale));
+        let lo = first.saturating_sub(2);
+        let hi = (last + 2).min(count.saturating_sub(1));
+        let before: f32 = heights[..lo].iter().map(|h| h + GAP).sum();
+        let after: f32 = heights.get(hi + 1..).map_or(0., |rest| rest.iter().map(|h| h + GAP).sum());
+        let pages = (lo..=hi).filter(|&i| i < count).map(|i| {
+            let page = div().id(("pdf-page", i)).role(Role::Image).aria_label(SharedString::from(format!("Page {} of {count}", i + 1)))
+                .w(px(width)).h(px(heights[i])).flex_shrink_0().bg(rgb(0xffffff)).shadow_sm();
+            match view.image(i) {
+                Some(image) => page.child(img(image).size_full().object_fit(ObjectFit::Fill)),
+                None => page,
+            }
+        });
+        let label = if first == last { format!("Page {} of {count}", first + 1) } else { format!("Pages {}–{} of {count}", first + 1, last + 1) };
+        div()
+            .size_full()
+            .relative()
+            .child(
+                v_flex()
+                    .id(if peek { "peek-pdf" } else { "pane-pdf" })
+                    .role(Role::Document)
+                    .aria_label(SharedString::from(label.clone()))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .items_center()
+                    .p(px(PAD))
+                    .gap(px(GAP))
+                    .child(div().h(px((before - GAP).max(0.))).flex_shrink_0())
+                    .children(pages)
+                    .child(div().h(px((after - GAP).max(0.))).flex_shrink_0()),
+            )
+            .child(div().absolute().bottom(px(8.)).right(px(14.)).px_2().py_0p5().rounded_md().bg(black().opacity(0.6)).text_xs().text_color(rgb(0xffffff)).child(label))
+            .into_any_element()
+    }
+
+    /// Peek's image: fit by default; wheel zooms around the cursor, drag pans, double-click
+    /// toggles fit / 100%. Zooming past the display-sized texture decodes full resolution.
+    fn render_peek_image(&self, image: std::sync::Arc<RenderImage>, dimensions: (u32, u32), alpha: bool, full: bool, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+        let area_cell = self.peek_image_area.clone();
+        let area = area_cell.get().map(|b| (f32::from(b.size.width), f32::from(b.size.height))).unwrap_or((800., 600.));
+        // At 100% one image pixel is one device pixel.
+        let natural = (dimensions.0 as f32 / scale, dimensions.1 as f32 / scale);
+        let fit = preview::zoom::fit(natural, area);
+        let state = self.peek_zoom.unwrap_or(ImageZoom { zoom: fit, offset: (0., 0.) });
+        let shown = (natural.0 * state.zoom, natural.1 * state.zoom);
+        let offset = preview::zoom::clamp(state.offset, shown, area);
+        let _ = full;
+        let percent = (state.zoom * 100.).round();
+        let zoomed = self.peek_zoom.is_some();
+        let pannable = shown.0 > area.0 + 0.5 || shown.1 > area.1 + 0.5;
+        div()
+            .id("peek-image")
+            .role(Role::Image)
+            .aria_label(SharedString::from(format!("Image, {} × {} pixels, {percent}%", dimensions.0, dimensions.1)))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .when(pannable, |d| d.cursor(if self.peek_pan.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
+            // The fit is computed from the area measured last frame, so when it changes (first
+            // open, Peek resized to the image) render once more with the real size right away,
+            // rather than waiting for some unrelated event like a mouse move.
+            .child(canvas(move |bounds, window, _| {
+                if area_cell.replace(Some(bounds)) != Some(bounds) {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            }, |_, _, _, _| {}).absolute().inset_0())
+            // Inside Peek's border, so its width less than the outer radius.
+            .child(peek_image_canvas(image, if zoomed { PeekPlacement::At { offset, shown } } else { PeekPlacement::Fit { natural } }, alpha, PEEK_CORNER_RADIUS - PEEK_BORDER, self.peek_image_epoch.clone()))
+            .when(zoomed, |d| d.child(div().absolute().bottom(px(8.)).right(px(10.)).px_2().py_0p5().rounded_md()
+                .bg(black().opacity(0.6)).text_xs().text_color(rgb(0xffffff)).child(format!("{percent}%"))))
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                let notches = match ev.delta {
+                    ScrollDelta::Lines(lines) => lines.y,
+                    ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 50.,
+                };
+                if notches == 0. {
+                    return;
+                }
+                let Some(bounds) = this.peek_image_area.get() else { return };
+                let cursor = (f32::from(ev.position.x - bounds.left()), f32::from(ev.position.y - bounds.top()));
+                this.zoom_peek_image(ZoomTarget::Step(notches), Some(cursor), window.scale_factor(), cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if ev.click_count == 2 {
+                    // Double-click: 100% around the cursor, or back to fit.
+                    let Some(bounds) = this.peek_image_area.get() else { return };
+                    let cursor = (f32::from(ev.position.x - bounds.left()), f32::from(ev.position.y - bounds.top()));
+                    let target = if this.peek_zoom.is_some() { ZoomTarget::Fit } else { ZoomTarget::Actual };
+                    this.zoom_peek_image(target, Some(cursor), window.scale_factor(), cx);
+                } else if pannable {
+                    this.peek_pan = Some(ev.position);
+                }
+            }))
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let Some(last) = this.peek_pan else { return };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.peek_pan = None;
+                    cx.notify();
+                    return;
+                }
+                let delta = ev.position - last;
+                this.peek_pan = Some(ev.position);
+                let current = this.peek_zoom.unwrap_or(ImageZoom { zoom: fit, offset });
+                let moved = (offset.0 + f32::from(delta.x), offset.1 + f32::from(delta.y));
+                this.peek_zoom = Some(ImageZoom { zoom: current.zoom, offset: preview::zoom::clamp(moved, shown, area) });
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.peek_pan.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_peek_media(&self, index: usize, kind: media::Kind, show_controls: bool, scale: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (accent, muted, bg) = (theme.primary, theme.muted_foreground, theme.background);
-        let [_, _, _, _, play, repeat, mute, volume] = &self.peek_controls;
-        let [_, _, _, _, can_play, ready, _, _] = self.peek_controls_enabled(index);
+        let [play, repeat, mute, volume] = &self.peek_controls[PEEK_HEADER_CONTROLS..] else { unreachable!() };
+        let enabled = self.peek_controls_enabled(index);
+        let (can_play, ready) = (enabled[PEEK_HEADER_CONTROLS], enabled[PEEK_HEADER_CONTROLS + 1]);
         let state = &self.peek_media_status;
         let play_label = if state.playing { "Pause" } else if !can_play { "Loading…" } else { "Play" };
         let play_icon = if state.playing { "icons/pause.svg" } else { "icons/play.svg" };
@@ -1867,11 +2287,14 @@ impl Explorer {
         let mute_icon = if state.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" };
         let repeat_label = if state.repeating { "Turn repeat off" } else { "Turn repeat on" };
         let progress = if state.duration > 0.0 { (state.position / state.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        // While dragging (and briefly after) show where the user put the thumb.
+        let progress = self.peek_track_fraction(ScrubTrack::Position, progress);
+        let position = if state.duration > 0.0 { f64::from(progress) * state.duration } else { state.position };
         let stamp = |seconds: f64| {
             let seconds = seconds.max(0.0) as u64;
             format!("{}:{:02}", seconds / 60, seconds % 60)
         };
-        let time = format!("{} / {}", stamp(state.position), stamp(state.duration));
+        let time = format!("{} / {}", stamp(position), stamp(state.duration));
         let video = self.peek_playback.as_ref().filter(|_| self.peek_uses_video_surface(kind));
         let picture = if let Some(video) = video {
             let surface = video.surface.clone();
@@ -1880,22 +2303,18 @@ impl Explorer {
                 .when(shown, |d| d.child(canvas(move |bounds, window, _| surface.layout(bounds, window), |_, _, _, _| {}).size_full()))
                 .into_any_element()
         } else if kind == media::Kind::Audio || state.has_video == Some(false) {
-            div().size_full().bg(bg).flex().items_center().justify_center().text_color(accent)
+            div().size_full().bg(bg).rounded(px(PEEK_CORNER_RADIUS - PEEK_BORDER)).flex().items_center().justify_center().text_color(accent)
                 .child(icon("icons/music.svg").large()).into_any_element()
         } else {
-            div().size_full().bg(bg).p_3().child(self.render_preview_body(None, cx)).into_any_element()
+            div().size_full().bg(bg).p_3().child(self.render_preview_body(true, scale, cx)).into_any_element()
         };
         if !show_controls && state.error.is_none() {
             return picture;
         }
-        let duration = state.duration;
-        let timeline = self.peek_media_track(progress, ready && duration > 0., cx, move |this, fraction| {
-            this.seek_peek(f64::from(fraction) * duration);
-        });
-        let volume_label = format!("{}%", state.volume);
-        let volume_track = self.peek_media_track(f32::from(state.volume) / 100., ready, cx, |this, fraction| {
-            this.set_peek_volume((fraction * 100.).round() as u8);
-        });
+        let timeline = self.peek_media_track(ScrubTrack::Position, progress, ready && state.duration > 0., cx);
+        let volume_fraction = self.peek_track_fraction(ScrubTrack::Volume, f32::from(state.volume) / 100.);
+        let volume_label = format!("{}%", (volume_fraction * 100.).round());
+        let volume_track = self.peek_media_track(ScrubTrack::Volume, volume_fraction, ready, cx);
         let rail = h_flex()
             .id("peek-transport")
             .role(Role::Group)
@@ -1946,22 +2365,53 @@ impl Explorer {
             .into_any_element()
     }
 
-    fn peek_media_track(
-        &self, progress: f32, enabled: bool, cx: &mut Context<Self>,
-        on_seek: impl Fn(&Self, f32) + 'static,
-    ) -> Div {
+    /// A transport slider. Press to jump, drag to scrub (throttled seeks; see
+    /// `Explorer::scrub_peek`); the drag keeps working outside the track until release.
+    fn peek_media_track(&self, track: ScrubTrack, progress: f32, enabled: bool, cx: &mut Context<Self>) -> Div {
+        fn fraction_at(rect: Bounds<Pixels>, x: Pixels) -> Option<f32> {
+            let width = f32::from(rect.size.width);
+            (width > 0.).then(|| (f32::from(x - rect.left()) / width).clamp(0., 1.))
+        }
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let track_bounds = bounds.clone();
+        let drag_bounds = bounds.clone();
+        let dragging = self.peek_scrub.as_ref().is_some_and(|scrub| scrub.track == track);
+        let entity = cx.entity().downgrade();
         div().relative().flex_1().min_w_0().h(px(18.)).flex().items_center()
             .child(div().w_full().h(px(3.)).rounded_full().bg(rgb(0x59616b))
                 .child(div().h_full().w(relative(progress)).rounded_full().bg(rgb(0xe7eef7))))
-            .child(canvas(move |rect, _, _| track_bounds.set(rect), |_, _, _, _| {}).absolute().inset_0())
-            .when(enabled, |d| d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                let rect = bounds.get();
-                let width = f32::from(rect.size.width);
-                if width > 0. {
-                    let fraction = (f32::from(event.position.x - rect.left()) / width).clamp(0., 1.);
-                    on_seek(this, fraction);
+            .child(canvas(move |rect, _, _| track_bounds.set(rect), move |_, _, window, _| {
+                if !dragging {
+                    return;
+                }
+                let (moved_bounds, moved_entity) = (drag_bounds.clone(), entity.clone());
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble { return; }
+                    if let Some(fraction) = fraction_at(moved_bounds.get(), event.position.x) {
+                        let _ = moved_entity.update(cx, |this, cx| {
+                            this.scrub_peek(track, fraction, false);
+                            cx.notify();
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left { return; }
+                    let fraction = fraction_at(drag_bounds.get(), event.position.x);
+                    let _ = entity.update(cx, |this, cx| {
+                        let Some(fraction) = fraction.or_else(|| this.peek_scrub.as_ref().map(|scrub| scrub.fraction)) else { return };
+                        this.scrub_peek(track, fraction, true);
+                        if track == ScrubTrack::Volume {
+                            let volume = this.peek_volume;
+                            this.set_peek_volume(volume, true, cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            }).absolute().inset_0())
+            .when(enabled, |d| d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if let Some(fraction) = fraction_at(bounds.get(), event.position.x) {
+                    this.start_peek_scrub(track, fraction, cx);
+                    cx.notify();
                 }
             })))
     }
@@ -1971,15 +2421,22 @@ impl Explorer {
             && self.peek_media_status.has_video != Some(false) && self.peek_media_status.error.is_none()
     }
 
-    fn peek_size(&self, viewport: Size<Pixels>, dpi: f32) -> Size<Pixels> {
+    pub fn peek_size(&self, viewport: Size<Pixels>, dpi: f32) -> Size<Pixels> {
+        if self.peek_fullscreen {
+            return viewport;
+        }
+        if let Some(user) = self.peek_user_size {
+            return user.min(&viewport);
+        }
         let content = self.preview.as_ref().map(|preview| &preview.content);
         match content {
-            Some(PreviewContent::Image { dimensions: (width, height), .. }) => {
-                fit_peek_visual(viewport, *width as f32 / dpi, *height as f32 / dpi, false)
+            Some(PreviewContent::Image { dimensions: (width, height), .. })
+            | Some(PreviewContent::ImagePending { dimensions: Some((width, height)) }) => {
+                with_peek_border(fit_peek_visual(viewport, *width as f32 / dpi, *height as f32 / dpi, false), viewport)
             }
             Some(PreviewContent::Media(media::Kind::Video)) if self.peek_media_status.has_video != Some(false) => {
                 let (width, height) = self.peek_media_status.video_size.map_or((800., 450.), |(w, h)| (w as f32 / dpi, h as f32 / dpi));
-                fit_peek_visual(viewport, width, height, true)
+                with_peek_border(fit_peek_visual(viewport, width, height, true), viewport)
             }
             Some(PreviewContent::Media(_) | PreviewContent::Folder { .. }) => size(px(560.), px(290.)).min(&viewport),
             _ => size(px(920.), px(680.)).min(&viewport),
@@ -1992,26 +2449,45 @@ impl Explorer {
         let name = self.tab().entries[index].name.clone();
         let has_previous = self.peek_neighbor(index, false).is_some();
         let has_next = self.peek_neighbor(index, true).is_some();
-        let [previous, next, open, close, ..] = &self.peek_controls;
+        let [previous, next, reload, copy_path, copy_image, open_with, fullscreen, open, close, ..] = &self.peek_controls;
         let keyboard = window.last_input_was_keyboard();
         let show_header = self.peek_header_hovered || (keyboard
-            && self.peek_controls[..4].iter().any(|control| control.is_focused(window)));
-        let show_transport = self.peek_transport_hovered || self.peek_transport_until.is_some() || (keyboard
-            && self.peek_controls[4..].iter().any(|control| control.is_focused(window)));
+            && self.peek_controls[..PEEK_HEADER_CONTROLS].iter().any(|control| control.is_focused(window)));
+        let show_transport = self.peek_transport_hovered || self.peek_transport_until.is_some() || self.peek_scrub.is_some()
+            || (keyboard && self.peek_controls[PEEK_HEADER_CONTROLS..].iter().any(|control| control.is_focused(window)));
+        // Format, size and camera details for images, under the name.
+        let details = match self.preview.as_ref().map(|preview| &preview.content) {
+            Some(PreviewContent::Image { info, .. }) if !info.is_empty() => {
+                Some(info.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(" · "))
+            }
+            _ => None,
+        };
+        let details_tip = match self.preview.as_ref().map(|preview| &preview.content) {
+            Some(PreviewContent::Image { info, .. }) => info.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        let fullscreen_on = self.peek_fullscreen;
         let bounds = self.peek_bounds.clone();
         let content = self.preview.as_ref().map(|preview| &preview.content);
         let body = match content {
-            Some(PreviewContent::Media(kind)) => self.render_peek_media(index, *kind, show_transport, cx),
-            _ => self.render_preview_body(Some(&self.peek_scroll), cx),
+            Some(PreviewContent::Media(kind)) => self.render_peek_media(index, *kind, show_transport, window.scale_factor(), cx),
+            _ => self.render_preview_body(true, window.scale_factor(), cx),
         };
         let image = matches!(content, Some(PreviewContent::Image { .. }));
+        // The thumbnail shown while an image decodes is laid out exactly like the image, so
+        // the swap doesn't flash Peek's padding around it.
+        let image_layout = image || matches!(content, Some(PreviewContent::ImagePending { .. }));
         let media = matches!(content, Some(PreviewContent::Media(_)));
         let video = matches!(content, Some(PreviewContent::Media(kind)) if self.peek_uses_video_surface(*kind));
+        // GPUI clips to rectangles, so the body's own background takes Peek's rounded corners
+        // (the bottom ones only while the header sits above it in the flow).
+        let inner_radius = px(PEEK_CORNER_RADIUS - PEEK_BORDER);
         let mut body = Some(div().flex_1().min_h_0().overflow_hidden().when(!media, |d| d.bg(bg))
-            .when(image || video, |d| d.absolute().inset_0())
-            .when(!image && !media, |d| d.p_3())
+            .map(|d| if show_header && !image_layout && !video { d.rounded_b(inner_radius) } else { d.rounded(inner_radius) })
+            .when(image_layout || video, |d| d.absolute().inset_0())
+            .when(!image_layout && !media, |d| d.p_3())
             .child(body));
-        let visual_body = if image || video { body.take() } else { None };
+        let visual_body = if image_layout || video { body.take() } else { None };
         v_flex()
             .id("peek")
             .relative()
@@ -2042,8 +2518,13 @@ impl Explorer {
             .size_full()
             .font_family(cx.theme().font_family.clone())
             .text_color(cx.theme().foreground)
-            // Video sits in its own window beneath Peek; a border here would draw a dark line over it.
-            .when(!video, |d| d.border_1().border_color(border.opacity(0.45)))
+            // Pre-blended over the background so it's solid: around video the window behind
+            // it is transparent (the video plays in its own window, inset within this border).
+            .border(px(PEEK_BORDER))
+            .border_color(bg.blend(cx.theme().foreground.opacity(0.16)))
+            // Opaque base (except over video, which shows through from its own window) so the
+            // translucent header and transport bar never reveal what's behind Peek.
+            .when(!video, |d| d.bg(bg))
             .rounded(px(PEEK_CORNER_RADIUS))
             .overflow_hidden()
             .child(canvas(move |rect, _, _| bounds.set(Some(rect)), |_, _, _, _| {}).absolute().inset_0())
@@ -2059,18 +2540,69 @@ impl Explorer {
                     .border_b_1()
                     .border_color(border.opacity(0.45))
                     .child(
+                        // Dragging the title area moves Peek; double-click toggles full screen.
                         v_flex()
+                            .id("peek-title-area")
                             .min_w_0()
                             .flex_1()
-                            .child(div().id("peek-title").text_sm().font_weight(FontWeight::SEMIBOLD).role(Role::Heading).aria_label(SharedString::from(name.clone())).truncate().tooltip(tip(name.clone())).child(name)),
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                if event.click_count >= 2 {
+                                    this.toggle_peek_fullscreen(cx);
+                                } else if !this.peek_fullscreen {
+                                    this.peek_user_moved = true;
+                                    win::begin_peek_move(win::native_window_id(window));
+                                }
+                            }))
+                            .child(div().id("peek-title").text_sm().font_weight(FontWeight::SEMIBOLD).role(Role::Heading).aria_label(SharedString::from(name.clone())).truncate().tooltip(tip(name.clone())).child(name))
+                            .when_some(details, |d, details| d.child(div().id("peek-details").text_xs().text_color(cx.theme().muted_foreground)
+                                .truncate().tooltip(tip(details_tip.clone())).child(details))),
                     )
                     .child(self.button("peek-previous", Some("icons/chevron-up.svg"), None, "Previous item (Up)", has_previous, cx, |this, _, w, cx| this.step_peek(false, w, cx)).track_focus(previous))
                     .child(self.button("peek-next", Some("icons/chevron-down.svg"), None, "Next item (Down)", has_next, cx, |this, _, w, cx| this.step_peek(true, w, cx)).track_focus(next))
+                    .child(self.button("peek-reload", Some("icons/refresh-cw.svg"), None, "Reload (F5)", true, cx, |this, _, _, cx| this.reload_preview(cx)).track_focus(reload))
+                    .child(self.button("peek-copy-path", Some("icons/clipboard-copy.svg"), None, "Copy path (Ctrl+Shift+C)", true, cx, |this, _, _, cx| this.copy_peek_path(cx)).track_focus(copy_path))
+                    .when(image, |d| d.child(self.button("peek-copy-image", Some("icons/copy.svg"), None, "Copy image (Ctrl+C)", true, cx, |this, _, _, _| this.copy_peek_image()).track_focus(copy_image)))
+                    .child(self.button("peek-open-with", Some("icons/app-window.svg"), None, "Open with…", true, cx, |this, _, _, _| this.open_peek_with()).track_focus(open_with))
+                    .child(self.button("peek-fullscreen", Some(if fullscreen_on { "icons/minimize-2.svg" } else { "icons/maximize-2.svg" }), None,
+                        if fullscreen_on { "Exit full screen (F11)" } else { "Full screen (F11)" }, true, cx, |this, _, _, cx| this.toggle_peek_fullscreen(cx)).track_focus(fullscreen))
                     .child(self.button("peek-open", None, Some("Open"), "Open item", true, cx, |this, _, w, cx| this.open_peek_item(w, cx)).track_focus(open))
                     .child(self.button("peek-close", Some("icons/x.svg"), None, "Close Peek (Esc)", true, cx, |this, _, w, cx| this.close_peek(w, cx)).track_focus(close)),
             ))
             .children(body)
+            .when(!fullscreen_on, |d| d.children(self.peek_resize_handles(cx)))
             .into_any_element()
+    }
+
+    /// Thin edge and corner strips that start the system sizing loop; the size the user
+    /// drags to is kept for later items (see `PeekWindow::render`).
+    fn peek_resize_handles(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        const EDGE: f32 = 5.;
+        const CORNER: f32 = 12.;
+        // (WMSZ_* edge, cursor, left, top, right, bottom, width, height): None = stretch.
+        type Spec = (u32, CursorStyle, Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<f32>);
+        let specs: [Spec; 8] = [
+            (1, CursorStyle::ResizeLeftRight, Some(0.), Some(CORNER), None, Some(CORNER), Some(EDGE), None),
+            (2, CursorStyle::ResizeLeftRight, None, Some(CORNER), Some(0.), Some(CORNER), Some(EDGE), None),
+            (3, CursorStyle::ResizeUpDown, Some(CORNER), Some(0.), Some(CORNER), None, None, Some(EDGE)),
+            (6, CursorStyle::ResizeUpDown, Some(CORNER), None, Some(CORNER), Some(0.), None, Some(EDGE)),
+            (4, CursorStyle::ResizeUpLeftDownRight, Some(0.), Some(0.), None, None, Some(CORNER), Some(CORNER)),
+            (5, CursorStyle::ResizeUpRightDownLeft, None, Some(0.), Some(0.), None, Some(CORNER), Some(CORNER)),
+            (7, CursorStyle::ResizeUpRightDownLeft, Some(0.), None, None, Some(0.), Some(CORNER), Some(CORNER)),
+            (8, CursorStyle::ResizeUpLeftDownRight, None, None, Some(0.), Some(0.), Some(CORNER), Some(CORNER)),
+        ];
+        specs.into_iter().map(|(edge, cursor, left, top, right, bottom, width, height)| {
+            div().id(("peek-resize", edge as usize)).absolute().cursor(cursor)
+                .when_some(left, |d, v| d.left(px(v))).when_some(top, |d, v| d.top(px(v)))
+                .when_some(right, |d, v| d.right(px(v))).when_some(bottom, |d, v| d.bottom(px(v)))
+                .when_some(width, |d, v| d.w(px(v))).when_some(height, |d, v| d.h(px(v)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.peek_resizing = true;
+                    this.peek_user_moved = true;
+                    win::begin_peek_resize(win::native_window_id(window), edge);
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+        }).collect()
     }
 
     fn details_body(&self, sel: &[std::sync::Arc<Entry>], cx: &mut Context<Self>) -> AnyElement {
@@ -2494,6 +3026,7 @@ pub struct PeekWindow {
     explorer: WeakEntity<Explorer>,
     owner: isize,
     device_size: Option<(i32, i32)>,
+    fullscreen: bool,
     _observer: Subscription,
     _release: Subscription,
 }
@@ -2506,11 +3039,13 @@ impl PeekWindow {
         });
         // The window is reused while its Explorer lives and goes with it.
         let release = cx.observe_release_in(explorer, window, |_, _, window, _| window.remove_window());
-        Self { explorer: explorer.downgrade(), owner, device_size: None, _observer: observer, _release: release }
+        Self { explorer: explorer.downgrade(), owner, device_size: None, fullscreen: false, _observer: observer, _release: release }
     }
 
     fn geometry(&self, window: &Window, cx: &App) -> (Size<Pixels>, f32) {
-        win::peek_display_geometry(self.owner).unwrap_or_else(|| {
+        let fullscreen = self.explorer.upgrade().is_some_and(|explorer| explorer.read(cx).peek_fullscreen);
+        let geometry = if fullscreen { win::peek_monitor_geometry(self.owner) } else { win::peek_display_geometry(self.owner) };
+        geometry.unwrap_or_else(|| {
             let viewport = window.display(cx).or_else(|| cx.primary_display())
                 .map(|display| display.visible_bounds().size).unwrap_or_else(|| window.viewport_size());
             (viewport, window.scale_factor())
@@ -2529,10 +3064,10 @@ impl PeekWindow {
         let (viewport, scale) = self.geometry(window, cx);
         let size = explorer.update(cx, |this, cx| {
             if this.peek_session() != Some(session) { return None; }
-            this.peek_index()?;
             this.sync_preview(window, cx);
+            this.peek_index()?;
             this.start_peek_media(window);
-            this.sync_peek_media_status();
+            this.sync_peek_media_status(true);
             Some(this.peek_size(viewport, scale))
         })?;
         let device_size = Self::device_size(size, scale);
@@ -2551,22 +3086,38 @@ impl Render for PeekWindow {
         };
         let (viewport, scale) = self.geometry(window, cx);
         let preview = explorer.update(cx, |this, cx| {
-            let index = this.peek_index()?;
+            // Sync first: a new selection in the main window retargets Peek here, whichever
+            // window renders first; checking before it would blank Peek for a frame.
             this.sync_preview(window, cx);
+            let index = this.peek_index()?;
             this.start_peek_media(window);
+            if this.peek_resizing && !this.peek_fullscreen {
+                // The system sizing loop is running: what the user drags to is the new size.
+                this.peek_user_size = Some(window.viewport_size());
+            }
             let size = Self::device_size(this.peek_size(viewport, scale), scale);
             let name = this.tab().entries[index].name.clone();
             let shown_session = this.shown_peek_session();
-            Some((size, name, shown_session, this.render_peek(index, window, cx)))
+            let placement = (this.peek_fullscreen, this.peek_user_moved, this.peek_resizing);
+            let size_pending = this.peek_size_pending();
+            Some((size, name, shown_session, placement, size_pending, this.render_peek(index, window, cx)))
         });
-        let Some((size, name, shown_session, contents)) = preview else {
+        let Some((size, name, shown_session, (fullscreen, moved, resizing), size_pending, contents)) = preview else {
             // Hidden between uses; kept for the next Peek.
             return div().into_any_element();
         };
         window.set_rem_size(cx.theme().font_size);
         window.set_window_title(&format!("{name} — Peek"));
-        if let Some(session) = shown_session.filter(|_| self.device_size != Some(size)) {
+        if resizing {
+            // Already this size; placing it again would fight the sizing loop.
             self.device_size = Some(size);
+            self.fullscreen = fullscreen;
+        }
+        // While the next item's size is still unknown, keep the current size rather than
+        // jumping to a default and then again to the real size.
+        if let Some(session) = shown_session.filter(|_| (self.device_size != Some(size) && !size_pending) || self.fullscreen != fullscreen) {
+            self.device_size = Some(size);
+            self.fullscreen = fullscreen;
             let hwnd = win::native_window_id(window);
             let owner = self.owner;
             let (width, height) = size;
@@ -2577,7 +3128,13 @@ impl Render for PeekWindow {
                 {
                     return;
                 }
-                win::center_peek_hwnd(hwnd, owner, width, height);
+                if fullscreen {
+                    win::fullscreen_peek_hwnd(hwnd, owner);
+                } else if moved {
+                    win::resize_peek_in_place(hwnd, width, height);
+                } else {
+                    win::center_peek_hwnd(hwnd, owner, width, height);
+                }
             }).detach();
         }
         contents
@@ -2697,9 +3254,28 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::view_small))
             .on_action(cx.listener(Self::view_medium))
             .on_action(cx.listener(Self::view_large))
-            // Mouse side buttons.
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| this.go_back(&Back, window, cx)))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| this.go_forward(&Forward, window, cx)))
+            // Mouse side buttons (XButton1/2), like Explorer. Registered on the window in the capture
+            // phase: a root `on_mouse_down` needs the root hitbox to be hovered, which it isn't over
+            // occluding children (tabs, panes, lists), so the buttons only worked in a few spots.
+            .child({
+                let weak = cx.entity().downgrade();
+                canvas(|_, _, _| {}, move |_, _, window, _| {
+                    let weak = weak.clone();
+                    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let MouseButton::Navigate(dir) = ev.button else { return };
+                        cx.stop_propagation();
+                        let _ = weak.update(cx, |this, cx| match dir {
+                            NavigationDirection::Back => this.go_back(&Back, window, cx),
+                            NavigationDirection::Forward => this.go_forward(&Forward, window, cx),
+                        });
+                    });
+                })
+                .absolute()
+                .size_0()
+            })
             // Column / sidebar resizing.
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing.is_some() {
