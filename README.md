@@ -65,6 +65,10 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 - Every operation ends with a per-item outcome (done / partly done / skipped / failed / cancelled); Details
   lists problems inside folders too. **History** (Ctrl+Shift+H, saved across restarts) keeps finished operations with Details and
   **Retry** for items that didn't finish.
+- Items that fail because they're open (or access is denied) name the app holding them, found through the
+  Windows Restart Manager ("It's open in Microsoft Word"). Details offers **Close <app>** for windowed apps,
+  which asks the app to close exactly like its close button would (it can ask to save; it's never forced, and
+  Explorer, services, console programs and Folio itself are never offered), then **Retry**.
 - **Undo** (Ctrl+Z) reverses exactly what an operation did, item by item: copies it created go to the Recycle
   Bin, moved items go back to their original names (also after "Keep both" renamed them), and a folder merged
   into an existing one only has its moved/copied children reversed — the existing folder and its other items are
@@ -125,7 +129,9 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 - Folio keeps running in the notification area (tray icon: Open, Search, Settings, Quit) so a global
   shortcut opens Quickdraw, a search palette, from anywhere. Launching `folio.exe` again hands its folder to the running
   instance; `--background` starts without a window, `--search` opens the palette, `--standalone` runs a
-  separate process without tray or shortcut. Settings: keep running in the background, start with Windows,
+  separate process without tray or shortcut. While Folio sits in the tray with no window open, it gives
+  unused memory back to Windows (a few seconds after the last window closes, and Quickdraw drops its cached
+  icons after 30 s hidden). Settings: keep running in the background, start with Windows,
   the shortcut (Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space, Alt+`, or any `hotkey` in settings.json).
 - Finds files and folders on every fixed drive plus Start-menu apps (desktop and Store). Ranking: exact name,
   name without extension, prefix, start of a word, anywhere, then fuzzy letters (`vsc` → Visual Studio Code);

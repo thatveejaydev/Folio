@@ -861,9 +861,6 @@ impl Explorer {
             .child(self.button("cmd-copypath", Some("icons/clipboard-copy.svg"), None, "Copy as path (Ctrl+Shift+C)", true, cx, |this, _, w, cx| this.copy_path(&CopyPath, w, cx)))
         };
         bar.child(self.button("cmd-undo", Some("icons/undo-2.svg"), None, &undo_label, can_undo, cx, |this, _, w, cx| this.undo(&Undo, w, cx)))
-            .child(self.button("cmd-history", Some("icons/list-ordered.svg"), None, "Operation history (Ctrl+Shift+H)", true, cx, |this, _, w, cx| {
-                this.show_history(&ShowHistory, w, cx)
-            }))
             .child(sep())
             .child(self.button("cmd-sort", Some("icons/arrow-down-up.svg"), Some("Sort"), "Sort", true, cx, |this, ev, w, cx| {
                 let items = this.sort_menu(cx);
@@ -893,6 +890,9 @@ impl Explorer {
                 this.toggle_preview(&TogglePreview, w, cx)
             }))
             .child(div().flex_1())
+            .child(self.button("cmd-history", Some("icons/list-ordered.svg"), None, "Operation history (Ctrl+Shift+H)", true, cx, |this, _, w, cx| {
+                this.show_history(&ShowHistory, w, cx)
+            }))
             .child(self.button("cmd-more", Some("icons/ellipsis.svg"), None, "More", true, cx, |this, ev, w, cx| {
                 let items = if this.tab().selected.is_empty() { this.background_menu(cx) } else { this.item_menu(cx) };
                 this.open_menu("More", ev.position(), items, w, cx);
@@ -3142,7 +3142,7 @@ Not available") } else { tooltip };
                     .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
                     .into_any_element(),
             ),
-            Modal::Results { title, results } => (
+            Modal::Results { title, results, record } => (
                 "What happened".into(),
                 v_flex()
                     .gap_2()
@@ -3174,12 +3174,31 @@ Not available") } else { tooltip };
                                     .border_color(border)
                                     .child(h_flex().gap_2().child(div().w(px(70.)).flex_shrink_0().text_color(color).child(label)).child(div().flex_1().min_w_0().truncate().child(name)))
                                     .when(!msg.is_empty(), |d| d.child(div().pl(px(78.)).text_xs().text_color(muted).whitespace_normal().child(msg)))
+                                    .when(r.holders.iter().any(|h| h.closable), |d| {
+                                        d.child(h_flex().pl(px(78.)).pt_1().gap_1().flex_wrap().children(
+                                            r.holders.iter().enumerate().filter(|(_, h)| h.closable).map(|(j, h)| {
+                                                let holder = h.clone();
+                                                self.button(
+                                                    ("close-app", i * 64 + j),
+                                                    Some("icons/x.svg"),
+                                                    Some(&format!("Close {}", h.name)),
+                                                    &format!("Ask {} to close, as if you clicked its close button (it can ask to save first)", h.name),
+                                                    true,
+                                                    cx,
+                                                    move |this, _, _, cx| this.close_lock_holder(holder.clone(), cx),
+                                                )
+                                            }),
+                                        ))
+                                    })
                             })),
                     )
                     .into_any_element(),
                 h_flex()
                     .gap_2()
                     .justify_end()
+                    .when_some(record.clone().filter(|rec| self.history.iter().any(|h| h.title == rec.0 && h.when == rec.1 && !h.retryable().is_empty())), |d, rec| {
+                        d.child(self.dialog_button("dlg-retry", "Retry", false, false, false, cx, move |this, _, w, cx| this.retry_record(&rec, w, cx)))
+                    })
                     .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
                     .into_any_element(),
             ),

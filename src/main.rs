@@ -143,6 +143,14 @@ fn register_explorer(handle: AnyWindowHandle, entity: &Entity<explorer::Explorer
     }
 }
 
+/// With no Explorer window open and Quickdraw hidden, gives unused memory back to Windows
+/// (on a worker thread, since compacting the heap can take a moment).
+pub fn trim_idle_memory(cx: &App) {
+    if explorer_windows(cx).is_empty() && !launcher::is_visible(cx) {
+        std::thread::spawn(win::trim_memory);
+    }
+}
+
 /// Opens a new Explorer window at `location`, optionally selecting an item.
 pub fn open_window(location: Location, select: Option<PathBuf>, cx: &mut App) {
     let options = window_options(cx);
@@ -457,6 +465,14 @@ fn main() {
             if last && (!r.enabled || r.quitting) {
                 tray::remove_icon();
                 cx.quit();
+            } else if last {
+                // Staying in the tray: once the closed window's view (icons, previews) has
+                // been released, return the memory it used.
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                    let _ = cx.update(|cx| trim_idle_memory(cx));
+                })
+                .detach();
             }
         })
         .detach();

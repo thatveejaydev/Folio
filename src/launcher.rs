@@ -79,7 +79,12 @@ struct Launcher {
     window: Option<(AnyWindowHandle, Entity<Palette>, isize)>,
     visible: bool,
     engine: Option<Engine>,
+    /// Bumped on every hide, so an idle trim only runs if the palette stayed hidden.
+    hidden_seq: u64,
 }
+
+/// How long Quickdraw stays hidden before its cached icons are released.
+const IDLE_TRIM: Duration = Duration::from_secs(30);
 
 impl Global for Launcher {}
 
@@ -261,10 +266,24 @@ pub fn hide(cx: &mut App) {
         return;
     }
     l.visible = false;
+    l.hidden_seq += 1;
+    let seq = l.hidden_seq;
     debug(|| "hidden".into());
     if let Some((_, _, hwnd)) = l.window {
         win::hide_peek_hwnd(hwnd);
     }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(IDLE_TRIM).await;
+        let _ = cx.update(|cx| {
+            let l = launcher(cx);
+            if l.visible || l.hidden_seq != seq {
+                return;
+            }
+            with_palette(cx, |p, window, cx| p.icons.clear(window, cx));
+            crate::trim_idle_memory(cx);
+        });
+    })
+    .detach();
 }
 
 /// Builds the hidden palette window (also done ahead of time so the first hotkey is fast).

@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::{DriveInfo, DriveKind};
 
+/// A process that has a file open, as reported by the Restart Manager.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockHolder {
+    pub pid: u32,
+    /// Process start time (FILETIME); with `pid` it identifies the process even if the ID is reused.
+    pub started: u64,
+    /// The app's display name ("Microsoft Word"), or "Folio" for this process.
+    pub name: String,
+    /// A windowed app Folio may ask to close: not Explorer, a service, a console or Folio itself.
+    pub closable: bool,
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
@@ -214,9 +226,161 @@ mod imp {
         match code {
             0x02 | 0x7C => "The item no longer exists.".into(),
             0x05 | 0x78 => "Access denied.".into(),
-            0x20 => "The item is open in another program.".into(),
+            0x20 => crate::ops::IN_USE.into(),
             0x4C7 | 0x75 => "Cancelled.".into(),
             c => format!("{} (code {c:#x})", std::io::Error::from_raw_os_error(c)),
+        }
+    }
+
+    // ---- files in use (Restart Manager) ---------------------------------------------
+
+    struct RmSession(u32);
+
+    impl Drop for RmSession {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::System::RestartManager::RmEndSession(self.0);
+            }
+        }
+    }
+
+    fn rm_session() -> Option<RmSession> {
+        use windows::Win32::System::RestartManager::{CCH_RM_SESSION_KEY, RmStartSession};
+        let mut handle = 0u32;
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        let r = unsafe { RmStartSession(&mut handle, None, PWSTR(key.as_mut_ptr())) };
+        (r == ERROR_SUCCESS).then_some(RmSession(handle))
+    }
+
+    fn filetime_u64(f: FILETIME) -> u64 {
+        (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)
+    }
+
+    /// Processes that have any of `files` open, one entry per process. Empty when none do
+    /// or Windows can't tell. The Restart Manager takes files, not folders.
+    pub fn lock_holders(files: &[PathBuf]) -> Vec<LockHolder> {
+        use windows::Win32::System::RestartManager::*;
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let Some(s) = rm_session() else { return Vec::new() };
+        let wides: Vec<Vec<u16>> = files.iter().map(wide).collect();
+        let ptrs: Vec<PCWSTR> = wides.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+        for chunk in ptrs.chunks(256) {
+            if unsafe { RmRegisterResources(s.0, Some(chunk), None, None) } != ERROR_SUCCESS {
+                return Vec::new();
+            }
+        }
+        let mut infos: Vec<RM_PROCESS_INFO> = Vec::new();
+        let mut ok = false;
+        // The list can grow between the size query and the read; try a few times.
+        for _ in 0..4 {
+            let (mut needed, mut count, mut reasons) = (0u32, infos.len() as u32, 0u32);
+            let buf = if infos.is_empty() { None } else { Some(infos.as_mut_ptr()) };
+            let r = unsafe { RmGetList(s.0, &mut needed, &mut count, buf, &mut reasons) };
+            if r == ERROR_SUCCESS {
+                infos.truncate(count as usize);
+                ok = true;
+                break;
+            }
+            if r != ERROR_MORE_DATA {
+                break;
+            }
+            infos = vec![RM_PROCESS_INFO::default(); needed as usize + 2];
+        }
+        if !ok {
+            return Vec::new();
+        }
+        let me = std::process::id();
+        let mut out: Vec<LockHolder> = Vec::new();
+        for i in &infos {
+            let pid = i.Process.dwProcessId;
+            if out.iter().any(|h| h.pid == pid) {
+                continue;
+            }
+            let mut name = from_wide(&i.strAppName);
+            if pid == me {
+                name = "Folio".into();
+            } else if name.is_empty() {
+                name = format!("process {pid}");
+            }
+            let windowed = i.ApplicationType == RmMainWindow || i.ApplicationType == RmOtherWindow;
+            out.push(LockHolder { pid, started: filetime_u64(i.Process.ProcessStartTime), name, closable: windowed && pid != me });
+        }
+        out
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Asks an app to close exactly as clicking its windows' close buttons would (it may ask
+    /// to save, or refuse); never forces it. Only the process found earlier is affected (a
+    /// reused process ID is recognised by its start time). `Ok(true)`: it exited within a
+    /// few seconds; `Ok(false)`: it's still running (probably asking about unsaved work).
+    pub fn close_app(h: &LockHolder) -> Result<bool, String> {
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
+        if !h.closable {
+            return Err(format!("Folio doesn't close {}.", h.name));
+        }
+        let proc = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, h.pid) } {
+            Ok(p) => OwnedHandle(p),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(true), // already gone
+            Err(_) => return Err(format!("{} can't be closed from Folio (it may be running as administrator).", h.name)),
+        };
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
+        if unsafe { GetProcessTimes(proc.0, &mut created, &mut exited, &mut kernel, &mut user) }.is_err() || filetime_u64(created) != h.started {
+            return Ok(true); // the process we found has exited; this ID now belongs to another
+        }
+        struct Find {
+            pid: u32,
+            windows: Vec<HWND>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let find = unsafe { &mut *(lparam.0 as *mut Find) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
+            if pid == find.pid && !owned && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                find.windows.push(hwnd);
+            }
+            true.into()
+        }
+        let mut find = Find { pid: h.pid, windows: Vec::new() };
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut find as *mut Find as isize));
+        }
+        if find.windows.is_empty() {
+            return Err(format!("{} has no open window to close. Close it yourself, then try again.", h.name));
+        }
+        for hwnd in find.windows {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(unsafe { WaitForSingleObject(proc.0, 5000) } == WAIT_OBJECT_0)
+    }
+
+    /// Gives memory the process isn't using back to Windows: compacts the heap (returning
+    /// whole free blocks) and trims the working set. Pages still in use come back on demand,
+    /// so this only costs a few soft page faults later. For idle, window-less moments.
+    pub fn trim_memory() {
+        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_NONE, HeapCompact};
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                HeapCompact(heap, HEAP_NONE);
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 
@@ -1106,6 +1270,13 @@ mod imp_fallback {
             connected: true,
         }]
     }
+    pub fn lock_holders(_: &[PathBuf]) -> Vec<LockHolder> {
+        Vec::new()
+    }
+    pub fn close_app(_: &LockHolder) -> Result<bool, String> {
+        Err("Not supported on this platform.".into())
+    }
+    pub fn trim_memory() {}
     pub fn recycle_supported(_: &Path) -> bool {
         false
     }

@@ -86,6 +86,9 @@ pub struct ItemResult {
     pub source: PathBuf,
     pub target: Option<PathBuf>,
     pub outcome: Outcome,
+    /// Apps that had the item (or files inside it) open when it failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<win::LockHolder>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +160,8 @@ pub struct Status {
     /// Precise changes made (copies and moves), in order, for undo.
     pub effects: Vec<Effect>,
     pub finished: bool,
+    /// "Which app has it open" lookups done so far (capped per operation).
+    pub lock_lookups: usize,
 }
 
 impl Status {
@@ -336,9 +341,36 @@ impl Ctx {
     }
 
     fn push(&self, source: &Path, target: Option<PathBuf>, outcome: Outcome) {
+        let (outcome, holders) = self.find_holders(source, target.as_deref(), outcome);
         let mut s = self.status.lock().unwrap();
         s.done_items += 1;
-        s.results.push(ItemResult { source: source.to_path_buf(), target, outcome });
+        s.results.push(ItemResult { source: source.to_path_buf(), target, outcome, holders });
+    }
+
+    /// For a failure that looks like a file in use (or access denied, which deleting a
+    /// running program gives), asks Windows which apps have it open and names them.
+    fn find_holders(&self, source: &Path, target: Option<&Path>, outcome: Outcome) -> (Outcome, Vec<win::LockHolder>) {
+        let in_use = |m: &str| m.contains(IN_USE) || m.contains(ACCESS_DENIED);
+        let suspect = match &outcome {
+            Outcome::Failed(m) | Outcome::Partial(m) => in_use(m),
+            _ => false,
+        };
+        if !suspect {
+            return (outcome, Vec::new());
+        }
+        {
+            let mut s = self.status.lock().unwrap();
+            if s.lock_lookups >= MAX_LOCK_LOOKUPS {
+                return (outcome, Vec::new());
+            }
+            s.lock_lookups += 1;
+        }
+        let mut files = files_under(source, MAX_LOCK_FILES);
+        if let Some(t) = target {
+            files.extend(files_under(t, MAX_LOCK_FILES / 4));
+        }
+        let holders = win::lock_holders(&files);
+        (with_holders(outcome, &holders), holders)
     }
 
     fn effect(&self, e: Effect) {
@@ -379,10 +411,12 @@ impl Ctx {
     }
 
     fn detail(&self, source: &Path, target: Option<&Path>, outcome: Outcome) {
+        let (outcome, holders) = self.find_holders(source, target, outcome);
         self.status.lock().unwrap().details.push(ItemResult {
             source: source.to_path_buf(),
             target: target.map(Path::to_path_buf),
             outcome,
+            holders,
         });
     }
 }
@@ -453,10 +487,64 @@ fn run(kind: Kind, sources: &[PathBuf], dest: Option<&Path>, ctx: &mut Ctx) {
     }
 }
 
+pub const IN_USE: &str = "The item is open in another program.";
+const ACCESS_DENIED: &str = "Access denied.";
+/// Most "which app has it open" lookups per operation (each may list a folder's files).
+const MAX_LOCK_LOOKUPS: usize = 20;
+/// Most files registered per lookup.
+const MAX_LOCK_FILES: usize = 2000;
+
+/// Files at `p`: the file itself, or up to `max` files inside a folder. Links and
+/// junctions are never followed.
+fn files_under(p: &Path, max: usize) -> Vec<PathBuf> {
+    let Ok(md) = p.symlink_metadata() else { return Vec::new() };
+    if !md.is_dir() || is_link(&md) {
+        return vec![p.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if out.len() >= max {
+                return out;
+            }
+            let Ok(md) = e.path().symlink_metadata() else { continue };
+            if md.is_dir() && !is_link(&md) {
+                stack.push(e.path());
+            } else if !md.is_dir() {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+/// Names the apps in the outcome's message: "open in another program" becomes
+/// "open in Microsoft Word", and an access-denied failure says which app holds it.
+fn with_holders(outcome: Outcome, holders: &[win::LockHolder]) -> Outcome {
+    if holders.is_empty() {
+        return outcome;
+    }
+    let names = holders.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ");
+    let fix = |m: String| {
+        if m.contains(IN_USE) {
+            m.replace(IN_USE, &format!("It's open in {names}."))
+        } else {
+            format!("{m} It's open in {names}.")
+        }
+    };
+    match outcome {
+        Outcome::Failed(m) => Outcome::Failed(fix(m)),
+        Outcome::Partial(m) => Outcome::Partial(fix(m)),
+        o => o,
+    }
+}
+
 fn io_msg(e: &std::io::Error) -> String {
     match e.raw_os_error() {
-        Some(5) => "Access denied.".into(),
-        Some(32) => "The item is open in another program.".into(),
+        Some(5) => ACCESS_DENIED.into(),
+        Some(32) | Some(33) => IN_USE.into(),
         Some(80) | Some(183) => "An item with this name appeared at the destination.".into(),
         Some(112) => "There isn't enough space on the destination drive.".into(),
         Some(1235) => "Cancelled.".into(),
@@ -1095,6 +1183,54 @@ mod tests {
     fn write(p: &Path, s: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, s).unwrap();
+    }
+
+    fn holder(name: &str) -> win::LockHolder {
+        win::LockHolder { pid: 1, started: 0, name: name.into(), closable: true }
+    }
+
+    #[test]
+    fn holder_names_replace_the_generic_in_use_message() {
+        let h = [holder("Word"), holder("Excel")];
+        assert_eq!(with_holders(Outcome::Failed(IN_USE.into()), &h), Outcome::Failed("It's open in Word, Excel.".into()));
+        assert_eq!(
+            with_holders(Outcome::Partial(format!("Copied, but the original couldn't be removed: {IN_USE}")), &h[..1]),
+            Outcome::Partial("Copied, but the original couldn't be removed: It's open in Word.".into())
+        );
+        assert_eq!(with_holders(Outcome::Failed(ACCESS_DENIED.into()), &h[..1]), Outcome::Failed("Access denied. It's open in Word.".into()));
+        assert_eq!(with_holders(Outcome::Failed(IN_USE.into()), &[]), Outcome::Failed(IN_USE.into()), "unknown holder: message unchanged");
+    }
+
+    #[test]
+    fn files_under_lists_nested_files_up_to_the_cap() {
+        let t = TempDir::new("ops-files-under");
+        write(&t.0.join("a.txt"), "a");
+        write(&t.0.join("sub").join("b.txt"), "b");
+        write(&t.0.join("sub").join("deeper").join("c.txt"), "c");
+        let mut all = files_under(&t.0, 100);
+        all.sort();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(files_under(&t.0, 2).len(), 2);
+        assert_eq!(files_under(&t.0.join("a.txt"), 100), vec![t.0.join("a.txt")]);
+        assert!(files_under(&t.0.join("missing"), 100).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_names_the_app_holding_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = TempDir::new("ops-locked");
+        let dir = t.0.join("folder");
+        write(&dir.join("locked.txt"), "x");
+        // Opened without sharing: deleting it fails with a sharing violation.
+        let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("locked.txt")).unwrap();
+        let s = run_sync(Kind::DeletePermanently, &[dir.clone()], None, Resolution::Skip);
+        drop(file);
+        let r = &s.results[0];
+        assert!(matches!(&r.outcome, Outcome::Failed(m) if m.contains("open in Folio")), "{:?}", r.outcome);
+        assert_eq!(r.holders.len(), 1);
+        assert_eq!(r.holders[0].pid, std::process::id());
+        assert!(!r.holders[0].closable, "Folio never offers to close itself");
     }
 
     fn no_staging_files(dir: &Path) -> bool {

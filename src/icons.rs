@@ -315,6 +315,21 @@ impl Icons {
         changed
     }
 
+    /// Drops every cached image and its GPU texture, and abandons queued requests (for idle
+    /// trimming; anything drawn later is fetched again).
+    pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        for q in [&self.icons, &self.thumbs, &self.urgent] {
+            q.items.lock().unwrap().clear();
+        }
+        self.urgent_keys.clear();
+        for (_, slot) in self.map.drain() {
+            if let Slot::Ready(img, _) = slot {
+                cx.drop_image(img, Some(window));
+            }
+        }
+        self.map.shrink_to_fit();
+    }
+
     /// Forgets thumbnails / item icons under `dir` (after changes there).
     pub fn invalidate_dir(&mut self, dir: &Path) {
         self.map.retain(|k, s| match (&k.source, s) {

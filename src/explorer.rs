@@ -761,6 +761,8 @@ pub enum Modal {
     Results {
         title: String,
         results: Vec<ops::ItemResult>,
+        /// The History record shown (title, when), so Retry finds it even if newer ones arrived.
+        record: Option<(String, String)>,
     },
     /// Name a new workspace (`target: None`, then add `add` to it) or rename one.
     WorkspaceName {
@@ -2780,14 +2782,14 @@ impl Explorer {
         let mut results: Vec<ops::ItemResult> = info
             .skipped
             .iter()
-            .map(|(p, why)| ops::ItemResult { source: p.clone(), target: None, outcome: Outcome::Skipped(why.clone()) })
+            .map(|(p, why)| ops::ItemResult { source: p.clone(), target: None, outcome: Outcome::Skipped(why.clone()), holders: Vec::new() })
             .collect();
         if info.skipped_count > results.len() {
             let more = info.skipped_count - results.len();
-            results.push(ops::ItemResult { source: PathBuf::from(format!("… and {more} more")), target: None, outcome: Outcome::Skipped(String::new()) });
+            results.push(ops::ItemResult { source: PathBuf::from(format!("… and {more} more")), target: None, outcome: Outcome::Skipped(String::new()), holders: Vec::new() });
         }
         let title = format!("{} folder(s) couldn't be searched, so results may be incomplete.", info.skipped_count);
-        self.open_modal(Modal::Results { title, results }, window, cx);
+        self.open_modal(Modal::Results { title, results, record: None }, window, cx);
     }
 
     /// Right-click on a sidebar item.
@@ -5360,9 +5362,35 @@ impl Explorer {
             let mut results = rec.results.clone();
             results.extend(rec.details.iter().cloned());
             let title = rec.title.clone();
+            let record = Some((rec.title.clone(), rec.when.clone()));
             self.modal = None;
-            self.open_modal(Modal::Results { title, results }, window, cx);
+            self.open_modal(Modal::Results { title, results, record }, window, cx);
         }
+    }
+
+    /// Retries the History record shown in a Results dialog.
+    pub fn retry_record(&mut self, record: &(String, String), window: &mut Window, cx: &mut Context<Self>) {
+        match self.history.iter().position(|r| r.title == record.0 && r.when == record.1) {
+            Some(i) => self.retry(i, window, cx),
+            None => self.announce("That operation is no longer in History."),
+        }
+        cx.notify();
+    }
+
+    /// Asks an app that had a failed item open to close, on a worker thread (it may take a
+    /// few seconds, or the app may ask to save first). Never forces it.
+    pub fn close_lock_holder(&mut self, holder: win::LockHolder, cx: &mut Context<Self>) {
+        self.announce(format!("Asking {} to close…", holder.name));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let text = match win::close_app(&holder) {
+                Ok(true) => format!("{} closed. Choose Retry to try again.", holder.name),
+                Ok(false) => format!("{} is still open; it may be asking you to save your work.", holder.name),
+                Err(e) => e,
+            };
+            let _ = tx.send(Msg::Announce(text));
+        });
+        cx.notify();
     }
 
     // ---- drag & drop --------------------------------------------------------------------------
