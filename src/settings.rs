@@ -931,6 +931,9 @@ impl Explorer {
             };
             cards.push(card(c, first, nested));
         }
+        if hit(&["Developed by", "about author credits Vee Jay M. Omisol"]) {
+            cards.push(card(c, row("icons/user.svg", "Developed by", "Vee Jay M. Omisol"), Vec::new()));
+        }
         sections.push(Section { id: "about", title: "About", cards });
 
         let searching = !query.is_empty();
