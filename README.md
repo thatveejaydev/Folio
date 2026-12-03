@@ -109,7 +109,8 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   system folders sink. The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and
   `proj\readme` constrains parent folders. Filters and ranking apply to every match before the best are
   kept, so a filter never hides a result. An empty query lists recent launches.
-- Enter opens (folders open in Folio), Ctrl+Enter shows the item in Folio, Ctrl+Shift+Enter runs as
+- Enter opens (folders open in Folio: a new tab in the most recent window, or a new window if none is
+  open), Ctrl+Enter shows the item in Folio (the same way), Ctrl+Shift+Enter runs as
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
   right-click shows the Windows menu; drag a result into other apps. A key pressed before the results for
   the latest typing arrive waits for them (it never opens a result of the previous query).
@@ -136,7 +137,7 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   turns them off). Online-only files are never downloaded just for an icon or thumbnail.
 - View menu: file name extensions (display only), item check boxes, Windows type names. Right-click the column
   headers to choose columns; double-click a divider to fit. Columns shrink, then hide, in narrow windows.
-- Peek (Space on one selected item, or **Peek** in its context menu) shows images, scrollable text,
+- Peek (Space on one selected item) shows images, scrollable text,
   Windows thumbnails, and folder sizes and item counts. Supported audio and video play automatically.
   Peek opens in a rounded window centered on the Explorer window's monitor and fits images and video
   to that screen. The translucent playback bar hides after three seconds. Settings > Peek sets autoplay,
@@ -147,6 +148,8 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   folder while Peek is open shows it in Peek; selecting several items, none, or another folder closes it.
   Page Up/Page Down scrolls text.
 - Preview pane (Alt+P: images, text, shell thumbnails) and Details pane (Alt+Shift+P).
+- Ctrl+Shift+B shows or hides the command bar (New, Cut, Copy, … Sort, View); also in the View menu and
+  Settings → Appearance. Its commands stay available from the right-click menu and shortcuts.
 - Theme: System / Light / Dark (View menu).
 
 **Selection**
@@ -162,21 +165,25 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   attributes, plus "Windows Properties…". Open with…, Show in Windows Explorer, Copy as path.
 
 **Drives and network**
-- Sidebar and This PC show volume labels, drive type, free space bars, and disconnected network drives.
+- Sidebar and This PC show volume labels, drive type and disconnected network drives (free space appears in
+  the sidebar drive's tooltip). This PC always shows drives as tiles (icon, name, usage bar, "free of total"; red above 90% full).
   Drive arrival / removal is detected within about 1.5 s.
-- `\\server` lists its shared folders; pin shares or folders to the sidebar.
+- `\\server` lists its shared folders; pin shares or folders to the sidebar. The sidebar's Network section
+  ("Open a server…") can be hidden in Settings → Files and folders (typing `\\server` still works).
 
 **Preferences**
 - Clipboard: a pasted cut removes only the entries that actually moved,
   and leaves the clipboard alone if another app changed it meanwhile.
 - Pin / unpin folders; reorder pins by dragging, Alt+Shift+Up/Down in the navigation pane, or the pin's menu.
-  Pins and drives expand into a lazily loaded folder tree (optional "Expand tree to current folder").
+  Drives expand into a lazily loaded folder tree (optional "Expand tree to current folder"); pins don't
+  expand.
 - Startup location: Home, This PC, last location or a fixed folder (View menu). Hidden / protected-file
   visibility, sidebar width and column widths apply to every tab and window.
 - "Show hidden items" (Ctrl+H) and "Show protected operating system files" (Hidden + System) are separate.
 
 **Layout**
-- Resizable sidebar and Date / Type / Size / Folder columns; full names and paths in tooltips; always-visible
+- Resizable sidebar and Name / Date / Type / Size / Folder columns (as in Explorer, a column's divider is on
+  its right edge and dragging it moves the columns after it; space after the last column stays empty); full names and paths in tooltips; always-visible
   list scrollbar; tabs scroll and have an overflow list.
 
 ## Known limitations

@@ -423,7 +423,10 @@ impl Explorer {
                     .gap_2()
                     .rounded_t(px(6.))
                     .text_sm()
-                    .border_1()
+                    // No bottom border, so the active tab runs straight into the address row.
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
                     .border_color(transparent_black())
                     .focus_visible(move |s| s.border_color(ring))
                     .text_color(if is_active { fg } else { muted })
@@ -779,8 +782,10 @@ impl Explorer {
                     .child(lead)
                     .child(body)
                     .child(
-                        self.button("type-path", Some("icons/square-chevron-right.svg"), None, "Type a path (Ctrl+L)", true, cx, |this, _, w, cx| {
-                            this.edit_path(&EditPath, w, cx)
+                        self.button("open-terminal", Some("icons/square-terminal.svg"), None, "Open in Terminal", tab.location.dir().is_some(), cx, |this, _, _, _| {
+                            if let Some(dir) = this.tab().location.dir().map(Path::to_path_buf) {
+                                this.open_terminal(dir);
+                            }
                         })
                         .h(px(26.))
                         .text_color(muted),
@@ -879,15 +884,6 @@ impl Explorer {
                 this.toggle_preview(&TogglePreview, w, cx)
             }))
             .child(div().flex_1())
-            .when(has_dir, |d| {
-                d.child(self.button("cmd-terminal", Some("icons/square-terminal.svg"), None, "Open in Terminal", true, cx, |this, _, _, _| {
-                    if let Some(dir) = this.tab().location.dir().map(Path::to_path_buf) {
-                        this.open_terminal(dir);
-                    }
-                }))
-            })
-            .child(self.button("cmd-props", Some("icons/info.svg"), Some("Properties"), "Properties (Alt+Enter)", true, cx, |this, _, w, cx| this.properties(&Properties, w, cx)))
-            .child(self.button("cmd-window", Some("icons/app-window.svg"), None, "New window (Ctrl+N)", true, cx, |this, _, w, cx| this.new_window(&NewWindow, w, cx)))
             .child(self.button("cmd-more", Some("icons/ellipsis.svg"), None, "More", true, cx, |this, ev, w, cx| {
                 let items = if this.tab().selected.is_empty() { this.background_menu(cx) } else { this.item_menu(cx) };
                 this.open_menu("More", ev.position(), items, w, cx);
@@ -969,16 +965,12 @@ impl Explorer {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, border, muted, bar_bg, bar_fg, warn, hover, ring, accent, drop_bg) = (
+        let (bg, border, muted, hover, ring, drop_bg) = (
             theme.sidebar,
             theme.sidebar_border,
             theme.muted_foreground,
-            theme.secondary,
-            theme.primary,
-            theme.danger,
             theme.list_hover,
             theme.ring,
-            theme.primary,
             theme.drop_target,
         );
         let width = cx.global::<Prefs>().sidebar_width;
@@ -1119,8 +1111,6 @@ impl Explorer {
                         }
                     }),
                 )
-                // A bar marks the current location (not only color).
-                .child(div().w(px(3.)).h(px(16.)).rounded_full().flex_shrink_0().when(is_current, |d| d.bg(accent)))
                 .child(chevron)
                 .child(self.native(source, 16., fallback, muted))
                 .child(div().flex_1().min_w_0().truncate().child(t.label.clone()));
@@ -1137,33 +1127,23 @@ impl Explorer {
             };
             let mut item = v_flex().child(row);
             if let Some(d) = &drive {
-                if let Some(u) = d.usage() {
-                    item = item.child(
-                        div()
-                            .ml(px(40.))
-                            .mr_3()
-                            .mb_1()
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(bar_bg)
-                            .child(div().h_full().rounded_full().w(relative(u.clamp(0.0, 1.0))).bg(if u > 0.9 { warn } else { bar_fg })),
-                    );
-                }
                 if !d.connected {
                     item = item.child(div().pl(px(40.)).text_xs().text_color(muted).child(d.status_text()));
                 }
             }
             col = col.child(item);
         }
-        col = col.child(heading("Network"));
-        col = col.child(
-            self.button("browse-server", Some("icons/network.svg"), Some("Open a server…"), "Type \\\\server to list its shared folders", true, cx, |this, _, w, cx| {
-                this.edit_path(&EditPath, w, cx);
-                this.path_input.update(cx, |s, cx| s.set_value("\\\\", w, cx));
-            })
-            .px_3()
-            .text_color(muted),
-        );
+        if self.prefs(cx).show_network {
+            col = col.child(heading("Network"));
+            col = col.child(
+                self.button("browse-server", Some("icons/network.svg"), Some("Open a server…"), "Type \\\\server to list its shared folders", true, cx, |this, _, w, cx| {
+                    this.edit_path(&EditPath, w, cx);
+                    this.path_input.update(cx, |s, cx| s.set_value("\\\\", w, cx));
+                })
+                .px_3()
+                .text_color(muted),
+            );
+        }
 
         let settings = self
             .button("open-settings", Some("icons/settings.svg"), Some("Settings"), "Open Settings", true, cx, |this, _, w, cx| {
@@ -1202,10 +1182,11 @@ impl Explorer {
     // ---- file list ---------------------------------------------------------------------------------
 
     /// The Details columns actually shown at the current width.
-    fn columns(&self, cx: &App) -> Columns {
+    pub(crate) fn columns(&self, cx: &App) -> Columns {
         let p = cx.global::<Prefs>();
         let loc = &self.tab().location;
         let wanted = Columns {
+            name: p.col_name,
             folder: matches!(loc, Location::Search { .. } | Location::RecycleBin).then_some(p.col_folder),
             date: p.show_col_date.then_some(p.col_date),
             kind: p.show_col_type.then_some(p.col_type),
@@ -1269,7 +1250,7 @@ impl Explorer {
                         div()
                             .id(SharedString::from(format!("{id}-resize")))
                             .absolute()
-                            .left(px(-3.))
+                            .right(px(-3.))
                             .top_0()
                             .h_full()
                             .w(px(6.))
@@ -1320,7 +1301,7 @@ impl Explorer {
                 }),
             )
             .when(cols.checkbox, |d| d.child(self.checkbox("check-all", all_selected, "Select all".into(), cx, |this, _, cx| this.toggle_all(cx))))
-            .child(column("col-name", "Name", SortKey::Name, None, cx).flex_1().min_w(px(NAME_MIN - 40.)).pl(px(26.)))
+            .child(column("col-name", "Name", SortKey::Name, Some(ResizeTarget::Name), cx).w(px(cols.name)).flex_shrink_0().pl(px(26.)))
             .when_some(cols.folder, |d, w| {
                 d.child(column("col-folder", if in_bin { "Original location" } else { "Folder" }, SortKey::Folder, Some(ResizeTarget::Folder), cx).w(px(w)).flex_shrink_0())
             })
@@ -1329,6 +1310,8 @@ impl Explorer {
             })
             .when_some(cols.kind, |d, w| d.child(column("col-type", "Type", SortKey::Kind, Some(ResizeTarget::Type), cx).w(px(w)).flex_shrink_0()))
             .when_some(cols.size, |d, w| d.child(column("col-size", "Size", SortKey::Size, Some(ResizeTarget::Size), cx).w(px(w)).flex_shrink_0().justify_end()))
+            // Space after the last column stays empty (like Explorer).
+            .child(div().flex_1())
     }
 
     /// Accessible description of an entry.
@@ -1414,6 +1397,11 @@ impl Explorer {
             if start >= end {
                 continue;
             }
+            if grid.tiles {
+                let cells: Vec<AnyElement> = (start..end).map(|ix| self.tile_cell(ix, grid, cx).into_any_element()).collect();
+                out.push(h_flex().id(("grid-row", row)).w_full().h(px(grid.cell_h)).children(cells).into_any_element());
+                continue;
+            }
             match grid.mode {
                 ViewMode::Details => out.push(self.detail_row(start, cx).into_any_element()),
                 ViewMode::List => out.push(self.list_line(start, cx).into_any_element()),
@@ -1483,14 +1471,15 @@ impl Explorer {
             .when(cols.checkbox, |d| {
                 d.child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx)))
             })
-            .child(h_flex().flex_1().min_w_0().px_2().when(dimmed, |d| d.opacity(0.55)).child(name_cell).child(div().flex_1()))
+            .child(h_flex().w(px(cols.name)).flex_shrink_0().min_w_0().px_2().when(dimmed, |d| d.opacity(0.55)).child(name_cell).child(div().flex_1()))
             .when_some(cols.folder, |d, w| {
                 let f = entry.folder.clone().unwrap_or_default();
                 d.child(div().id(("folder", ix)).w(px(w)).flex_shrink_0().px_2().truncate().text_color(muted).child(f))
             })
             .when_some(cols.date, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_color(muted).child(entry.modified_text())))
             .when_some(cols.kind, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_color(muted).child(entry.kind.clone())))
-            .when_some(cols.size, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_right().text_color(muted).child(entry.size_text())));
+            .when_some(cols.size, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_right().text_color(muted).child(entry.size_text())))
+            .child(div().flex_1());
         let row = h_flex()
             .id(("row", ix))
             .group(ROW_GROUP)
@@ -1611,6 +1600,68 @@ impl Explorer {
         cell
     }
 
+    /// A drive tile in This PC: icon, name, usage bar and "free of total".
+    fn tile_cell(&mut self, ix: usize, grid: Grid, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (hover, muted, ring, bar_bg, bar_fg, warn) = (theme.list_hover, theme.muted_foreground, theme.ring, theme.secondary, theme.primary, theme.danger);
+        let checkbox = cx.global::<Prefs>().show_checkboxes;
+        let total = self.tab().entries.len();
+        let (entry, selected, is_cursor, _, dimmed) = self.row_state(ix, cx);
+        let image = self.entry_image(&entry, grid.icon, false, muted);
+        let mut text = v_flex().flex_1().min_w_0().gap_1().child(div().min_w_0().truncate().child(entry.name.clone()));
+        if let Some(d) = &entry.drive {
+            if let Some(u) = d.usage() {
+                text = text.child(
+                    div()
+                        .w_full()
+                        .h(px(14.))
+                        .bg(bar_bg)
+                        .child(div().h_full().w(relative(u.clamp(0.0, 1.0))).bg(if u > 0.9 { warn } else { bar_fg })),
+                );
+            }
+            text = text.child(div().text_xs().text_color(muted).truncate().child(d.status_text()));
+        } else {
+            text = text.child(div().text_xs().text_color(muted).truncate().child(entry.kind.clone()));
+        }
+        let inner = h_flex()
+            .id(("name", ix))
+            .w_full()
+            .h_full()
+            .px_2()
+            .gap_3()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(if is_cursor { ring } else { transparent_black() })
+            .when(selected, |d| d.bg(hover))
+            .when(!selected, |d| d.hover(move |d| d.bg(hover)))
+            .when(dimmed, |d| d.opacity(0.55))
+            .child(image)
+            .child(text);
+        let mut cell = div()
+            .id(("row", ix))
+            .relative()
+            .role(Role::ListBoxOption)
+            .aria_label(SharedString::from(Self::a11y(&entry)))
+            .aria_selected(selected)
+            .aria_position_in_set(ix + 1)
+            .aria_size_of_set(total)
+            .w(px(grid.cell_w))
+            .h(px(grid.cell_h))
+            .flex_shrink_0()
+            .p(px(3.))
+            .text_sm()
+            .child(inner)
+            .when(checkbox, |d| {
+                d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))
+            });
+        cell = self.item_events(cell, ix, &entry, cx);
+        if entry.is_dir && !selected && entry.drive.as_ref().is_none_or(|d| d.connected) {
+            cell = self.drop_target(cell, entry.path.clone(), cx);
+        }
+        cell
+    }
+
     fn empty_text(&self) -> String {
         let tab = self.tab();
         if tab.loading && matches!(tab.location, Location::Search { .. }) {
@@ -1648,9 +1699,7 @@ impl Explorer {
         self.tabs[ai].cols = grid.cols;
         // Where the name column ends in Details (box selection starts past the name text).
         let cols = self.columns(cx);
-        let width = f32::from(self.list_bounds.get().size.width);
-        let fixed: f32 = [cols.folder, cols.date, cols.kind, cols.size].iter().flatten().sum();
-        self.name_end.set((width - PAD_X - 8. - fixed).max(NAME_MIN));
+        self.name_end.set(PAD_X + 8. + if cols.checkbox { 20. } else { 0. } + cols.name);
         self.name_start.set(PAD_X + 8. + if cols.checkbox && grid.mode == ViewMode::Details { 20. } else { 0. } + if grid.mode == ViewMode::List && cols.checkbox { 20. } else { 0. });
         let tab = self.tab();
         let count = tab.entries.len();
@@ -1990,6 +2039,8 @@ impl Explorer {
                 h_flex()
                     .items_center()
                     .gap_4()
+                    // In Peek, centre it vertically in the window.
+                    .when(peek, |d| d.size_full())
                     .child(self.native(Some(icons::icon_source(entry)), 64., fs::icon_for(entry), muted))
                     .child(v_flex().min_w_0().gap_1()
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(entry.name.clone()))
@@ -2401,7 +2452,9 @@ impl Explorer {
                 let (width, height) = self.peek_media_status.video_size.map_or((800., 450.), |(w, h)| (w as f32 / dpi, h as f32 / dpi));
                 with_peek_border(fit_peek_visual(viewport, width, height, true), viewport)
             }
-            Some(PreviewContent::Media(_) | PreviewContent::Folder { .. }) => size(px(560.), px(290.)).min(&viewport),
+            Some(PreviewContent::Media(_)) => size(px(560.), px(290.)).min(&viewport),
+            // Just the icon and three lines of facts: no more room than that.
+            Some(PreviewContent::Folder { .. }) => size(px(460.), px(140.)).min(&viewport),
             _ => size(px(920.), px(680.)).min(&viewport),
         }
     }
@@ -2638,22 +2691,41 @@ impl Explorer {
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.menu.as_ref()?;
         let theme = cx.theme();
-        let (popover, border, hover, muted, danger) = (theme.popover, theme.border, theme.list_active, theme.muted_foreground, theme.danger);
+        let (popover, hover, muted, danger) = (theme.popover, theme.list_active, theme.muted_foreground, theme.danger);
+        let outline = theme.foreground.opacity(0.14);
         let items = menu.items.iter().enumerate().map(|(i, it)| match it {
-            MenuItem::Separator => div().h(px(1.)).my_1().mx_2().bg(border).into_any_element(),
-            MenuItem::Action { label, shortcut, enabled, checked, danger: is_danger, .. } => {
+            MenuItem::Separator => div().h(px(1.)).my(px(4.)).bg(outline).into_any_element(),
+            MenuItem::Heading(text) => div()
+                .px(px(12.))
+                .pt(px(4.))
+                .pb(px(2.))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child(*text)
+                .into_any_element(),
+            MenuItem::Action { label, shortcut, enabled, checked, danger: is_danger, icon: item_icon, bold, .. } => {
                 let enabled = *enabled;
+                let lead: AnyElement = if checked == &Some(true) {
+                    icon("icons/check.svg").small().into_any_element()
+                } else if let Some(path) = item_icon {
+                    icon(*path).small().text_color(if *is_danger { danger } else { muted }).into_any_element()
+                } else {
+                    div().into_any_element()
+                };
                 h_flex()
                     .id(("menu-item", i))
                     .role(Role::MenuItem)
                     .aria_label(SharedString::from(label.clone()))
                     .when_some(*checked, |d, c| d.aria_selected(c))
-                    .h(px(28.))
+                    .h(px(26.))
                     .mx_1()
-                    .px_2()
-                    .gap_2()
+                    .pl_2()
+                    .pr_3()
+                    .gap_3()
                     .rounded_sm()
                     .text_sm()
+                    .when(*bold, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(menu.highlighted == Some(i), |d| d.bg(hover))
                     .when(!enabled, |d| d.opacity(0.4))
                     .when(*is_danger, |d| d.text_color(danger))
@@ -2666,9 +2738,9 @@ impl Explorer {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| this.menu_activate(i, window, cx)))
-                    .child(div().w(px(16.)).flex_shrink_0().when(checked == &Some(true), |d| d.child(icon("icons/check.svg").xsmall())))
+                    .child(h_flex().w(px(16.)).flex_shrink_0().justify_center().child(lead))
                     .child(div().flex_1().whitespace_nowrap().child(label.clone()))
-                    .when_some(*shortcut, |d, k| d.child(div().pl_4().text_xs().text_color(muted).child(k)))
+                    .when_some(*shortcut, |d, k| d.child(div().pl_6().text_xs().text_color(muted).child(k)))
                     .into_any_element()
             }
         });
@@ -2681,12 +2753,13 @@ impl Explorer {
                         .track_focus(&self.menu_focus)
                         .role(Role::Menu)
                         .aria_label(SharedString::from(menu.label.clone()))
-                        .min_w(px(230.))
+                        .min_w(px(260.))
                         .py_1()
                         .bg(popover)
                         .border_1()
-                        .border_color(border)
-                        .rounded_md()
+                        // A faint tint of the text colour: visible against the menu in both themes.
+                        .border_color(outline)
+                        .rounded_lg()
                         .shadow_lg()
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
                         .children(items),
@@ -3140,7 +3213,6 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::edit_path))
             .on_action(cx.listener(Self::toggle_hidden))
             .on_action(cx.listener(Self::toggle_protected))
-            .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::new_folder))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::focus_filter))
@@ -3210,6 +3282,7 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::focus_prev_pane))
             .on_action(cx.listener(Self::toggle_preview))
             .on_action(cx.listener(Self::toggle_details_pane))
+            .on_action(cx.listener(Self::toggle_command_bar))
             .on_action(cx.listener(Self::view_larger))
             .on_action(cx.listener(Self::view_smaller))
             .on_action(cx.listener(Self::view_details))
@@ -3266,16 +3339,18 @@ impl Render for Explorer {
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.commit_drop_hint(cx)));
 
         let is_settings = self.tab().location == Location::Settings;
-        let header = (!is_settings && self.tab().mode == ViewMode::Details).then(|| self.render_header(cx).into_any_element());
+        let header = (!is_settings && !self.grid().tiles && self.tab().mode == ViewMode::Details).then(|| self.render_header(cx).into_any_element());
         let side = if is_settings { None } else { self.render_side_pane(cx) };
         let main = if is_settings {
             self.render_settings(cx).into_any_element()
         } else {
             self.render_list(window, cx).into_any_element()
         };
-        root.child(TitleBar::new().pl(px(8.)).child(self.render_tabs(cx)))
+        // No title bar bottom border: it would draw a line between the active tab and the toolbar.
+        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tabs(cx)))
             .child(self.render_toolbar(cx))
-            .when(!is_settings, |d| d.child(self.render_command_bar(cx)).child(self.render_banners(cx)))
+            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
+            .when(!is_settings, |d| d.child(self.render_banners(cx)))
             .child(
                 h_flex()
                     .flex_1()

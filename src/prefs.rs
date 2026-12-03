@@ -186,6 +186,8 @@ pub struct Prefs {
     pub show_hidden: bool,
     pub show_protected: bool,
     pub sidebar_width: f32,
+    /// Width of the Details view's Name column.
+    pub col_name: f32,
     pub col_date: f32,
     pub col_type: f32,
     pub col_size: f32,
@@ -215,6 +217,10 @@ pub struct Prefs {
     pub pane_width: f32,
     /// Expand the sidebar tree to the current folder.
     pub tree_follow: bool,
+    /// Show the Network section ("Open a server…") in the sidebar.
+    pub show_network: bool,
+    /// Show the command bar (New, Cut, Copy, … Sort, View) above the file list.
+    pub show_command_bar: bool,
     pub new_tab: NewTabTarget,
     #[serde(default = "dark")]
     pub theme: ThemePref,
@@ -276,6 +282,7 @@ impl Default for Prefs {
             peek_remember_size: false,
             peek_size: None,
             peek_fullscreen: false,
+            col_name: 420.,
             col_date: 170.,
             col_type: 140.,
             col_size: 110.,
@@ -297,6 +304,8 @@ impl Default for Prefs {
             details_pane: false,
             pane_width: 320.,
             tree_follow: false,
+            show_network: true,
+            show_command_bar: true,
             new_tab: NewTabTarget::CurrentFolder,
             theme: ThemePref::System,
             window: None,

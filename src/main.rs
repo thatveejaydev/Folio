@@ -153,6 +153,19 @@ pub fn open_window(location: Location, select: Option<PathBuf>, cx: &mut App) {
     }
 }
 
+/// Opens `location` in a new tab of the most recent Explorer window (brought forward), or in
+/// a new window if none is open.
+pub fn open_in_tab(location: Location, select: Option<PathBuf>, cx: &mut App) {
+    let Some((handle, entity)) = explorer_windows(cx).last().cloned() else {
+        open_window(location, select, cx);
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        entity.update(cx, |e, cx| e.open_tab_selecting(location, select, window, cx));
+    });
+}
+
 /// Opens a window with several tabs (restored session).
 pub fn open_window_tabs(locations: Vec<Location>, active: usize, cx: &mut App) {
     let options = window_options(cx);

@@ -23,7 +23,7 @@ actions!(
     folio,
     [
         NewTab, CloseTab, NextTab, PrevTab, Back, Forward, Up, Refresh, EditPath, ToggleHidden, ToggleProtected,
-        NewWindow, NewFolder, Paste, FocusFilter, FocusList, OpenSelected, SelectNext, SelectPrev, ExtendNext,
+        NewFolder, Paste, FocusFilter, FocusList, OpenSelected, SelectNext, SelectPrev, ExtendNext,
         ExtendPrev, SelectFirst, SelectLast, ExtendFirst, ExtendLast, PageDown, PageUp, ExtendPageDown,
         ExtendPageUp, SelectAll, ClearSelection, Rename, Delete, DeletePermanently, Copy, Cut, CopyPath,
         Properties, ContextMenu, CompletionNext, CompletionPrev, AcceptCompletion, CancelEdit, ClearFilter,
@@ -32,7 +32,7 @@ actions!(
         CursorLast, CursorPageDown, CursorPageUp, ToggleCursorSelection, ViewLarger, ViewSmaller, ViewDetails, ViewList,
         ViewSmallIcons, ViewMediumIcons, ViewLargeIcons, ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4,
         ActivateTab5, ActivateTab6, ActivateTab7, ActivateTab8, ActivateLastTab, DuplicateTab, FocusNextPane,
-        FocusPrevPane, TogglePreview, ToggleDetailsPane, SidebarNext, SidebarPrev, SidebarOpen, SidebarExpand,
+        FocusPrevPane, TogglePreview, ToggleDetailsPane, ToggleCommandBar, SidebarNext, SidebarPrev, SidebarOpen, SidebarExpand,
         SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl
     ]
 );
@@ -88,9 +88,19 @@ pub struct Grid {
     pub cell_w: f32,
     pub cell_h: f32,
     pub icon: f32,
+    /// Wide tiles with a usage bar (drives in This PC).
+    pub tiles: bool,
 }
 
 impl Grid {
+    /// This PC's drive tiles: icon, name, usage bar and free space, several per row.
+    pub fn tiles(width: f32) -> Self {
+        let inner = (width - 2. * PAD_X - 12.).max(80.);
+        let cell_w = 300.;
+        let cols = ((inner / cell_w).floor() as usize).max(1);
+        Grid { mode: ViewMode::MediumIcons, cols, cell_w, cell_h: 68., icon: 48., tiles: true }
+    }
+
     pub fn new(mode: ViewMode, width: f32) -> Self {
         let inner = (width - 2. * PAD_X - 12.).max(80.); // 12: scrollbar
         let (cell_w, cell_h, icon) = match mode {
@@ -101,7 +111,7 @@ impl Grid {
             ViewMode::LargeIcons => (164., 176., 96.),
         };
         let cols = if matches!(mode, ViewMode::Details | ViewMode::List) { 1 } else { ((inner / cell_w).floor() as usize).max(1) };
-        Grid { mode, cols, cell_w, cell_h, icon }
+        Grid { mode, cols, cell_w, cell_h, icon, tiles: false }
     }
 
     pub fn is_grid(&self) -> bool {
@@ -161,6 +171,9 @@ impl Grid {
 /// ones (Type, Date, Folder) are hidden so Name keeps [`NAME_MIN`].
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Columns {
+    /// Name's width: the chosen width, narrowed (never below [`NAME_MIN`]) when the window
+    /// is too small for every column. Space left after the last column stays empty.
+    pub name: f32,
     pub folder: Option<f32>,
     pub date: Option<f32>,
     pub kind: Option<f32>,
@@ -192,6 +205,9 @@ impl Columns {
             let shrink = |w: Option<f32>| w.map(|w| (w * k).max(MIN));
             c = Columns { folder: shrink(c.folder), date: shrink(c.date), kind: shrink(c.kind), size: shrink(c.size), ..c };
         }
+        let others: f32 = [c.folder, c.date, c.kind, c.size].iter().flatten().sum();
+        let room = width - 2. * PAD_X - 16. - if c.checkbox { 24. } else { 0. } - others;
+        c.name = wanted.name.min(room.max(NAME_MIN));
         c
     }
 }
@@ -319,7 +335,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-l", EditPath, e),
         KeyBinding::new("alt-d", EditPath, e),
         KeyBinding::new("ctrl-h", ToggleHidden, e),
-        KeyBinding::new("ctrl-n", NewWindow, e),
         KeyBinding::new("ctrl-shift-n", NewFolder, e),
         KeyBinding::new("ctrl-v", Paste, e),
         KeyBinding::new("ctrl-f", FocusFilter, e),
@@ -341,6 +356,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f6", FocusPrevPane, e),
         KeyBinding::new("alt-p", TogglePreview, e),
         KeyBinding::new("alt-shift-p", ToggleDetailsPane, e),
+        KeyBinding::new("ctrl-shift-b", ToggleCommandBar, e),
         KeyBinding::new("ctrl-shift-2", ViewLargeIcons, e),
         KeyBinding::new("ctrl-shift-3", ViewMediumIcons, e),
         KeyBinding::new("ctrl-shift-4", ViewSmallIcons, e),
@@ -622,9 +638,15 @@ pub enum MenuItem {
         enabled: bool,
         checked: Option<bool>,
         danger: bool,
+        /// Icon in the left column (a check mark takes its place when `checked`).
+        icon: Option<&'static str>,
+        /// The default action (bold, like Windows' menus).
+        bold: bool,
         handler: Handler,
     },
     Separator,
+    /// A small label above a group (not selectable).
+    Heading(&'static str),
 }
 
 pub fn item(label: impl Into<String>, handler: impl Fn(&mut Explorer, &mut Window, &mut Context<Explorer>) + 'static) -> MenuItem {
@@ -634,11 +656,25 @@ pub fn item(label: impl Into<String>, handler: impl Fn(&mut Explorer, &mut Windo
         enabled: true,
         checked: None,
         danger: false,
+        icon: None,
+        bold: false,
         handler: Rc::new(handler),
     }
 }
 
 impl MenuItem {
+    fn icon(mut self, path: &'static str) -> Self {
+        if let MenuItem::Action { icon, .. } = &mut self {
+            *icon = Some(path);
+        }
+        self
+    }
+    fn bold(mut self) -> Self {
+        if let MenuItem::Action { bold, .. } = &mut self {
+            *bold = true;
+        }
+        self
+    }
     fn key(mut self, k: &'static str) -> Self {
         if let MenuItem::Action { shortcut, .. } = &mut self {
             *shortcut = Some(k);
@@ -784,6 +820,7 @@ pub struct Renaming {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResizeTarget {
     Sidebar,
+    Name,
     Date,
     Type,
     Size,
@@ -2194,7 +2231,11 @@ impl Explorer {
 
     /// The pane geometry for the active tab.
     pub fn grid(&self) -> Grid {
-        Grid::new(self.tab().mode, f32::from(self.list_bounds.get().size.width).max(300.))
+        let width = f32::from(self.list_bounds.get().size.width).max(300.);
+        if self.tab().location == Location::ThisPc {
+            return Grid::tiles(width);
+        }
+        Grid::new(self.tab().mode, width)
     }
 
     pub fn view_step(&mut self, up: bool, cx: &mut Context<Self>) {
@@ -2225,10 +2266,6 @@ impl Explorer {
         }
     }
 
-    pub fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
-        let loc = self.tab().location.clone();
-        crate::open_window(loc, None, cx);
-    }
 
     // ---- tabs -----------------------------------------------------------------------------
 
@@ -2407,10 +2444,15 @@ impl Explorer {
     }
 
     pub fn open_tab_at(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_selecting(location, None, window, cx);
+    }
+
+    /// Opens `location` in a new, active tab, optionally selecting an item in it.
+    pub fn open_tab_selecting(&mut self, location: Location, select: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming = None;
         self.editing_path = false;
         self.marquee = None;
-        self.open_tab(location, None, cx);
+        self.open_tab(location, select, cx);
         self.save_session(cx);
         self.set_filter_text("", window, cx);
         self.tab_scroll.scroll_to_item(self.active);
@@ -3467,13 +3509,10 @@ impl Explorer {
     pub fn sidebar_targets(&self, cx: &App) -> Vec<SidebarTarget> {
         let prefs = cx.global::<Prefs>();
         let mut out = Vec::new();
-        if let Some(home) = dirs::home_dir() {
-            out.push(SidebarTarget { location: Location::Dir(home), label: "Home".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::Home });
-        }
         for (i, pin) in prefs.pins.iter().enumerate() {
             let label = pin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pin.display().to_string());
-            out.push(SidebarTarget { location: Location::Dir(pin.clone()), label, depth: 0, pin: Some(i), tree: true, kind: SidebarKind::Pin });
-            self.tree_children(pin, 1, &mut out);
+            // Pins are shortcuts: they open the folder but don't expand into a tree.
+            out.push(SidebarTarget { location: Location::Dir(pin.clone()), label, depth: 0, pin: Some(i), tree: false, kind: SidebarKind::Pin });
         }
         out.push(SidebarTarget { location: Location::RecycleBin, label: "Recycle Bin".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::RecycleBin });
         out.push(SidebarTarget { location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::ThisPc });
@@ -3649,6 +3688,13 @@ impl Explorer {
         });
         let on = self.prefs(cx).preview_pane;
         self.announce(if on { "Preview pane shown" } else { "Preview pane hidden" });
+    }
+
+    /// Ctrl+Shift+B: shows or hides the command bar above the file list.
+    pub fn toggle_command_bar(&mut self, _: &ToggleCommandBar, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.show_command_bar = !p.show_command_bar);
+        let on = self.prefs(cx).show_command_bar;
+        self.announce(if on { "Command bar shown" } else { "Command bar hidden" });
     }
 
     pub fn toggle_details_pane(&mut self, _: &ToggleDetailsPane, _: &mut Window, cx: &mut Context<Self>) {
@@ -5410,51 +5456,53 @@ impl Explorer {
         let single_file = single.clone().filter(|e| !e.is_dir);
         let in_search = matches!(self.tab().location, Location::Search { .. });
         let clip = win::clipboard_has_files();
-        let mut items = vec![item("Open", |this: &mut Explorer, w, cx| this.open_selected(&OpenSelected, w, cx)).key("Enter")];
-        if single.as_ref().is_some_and(|e| e.is_real()) {
-            items.push(item("Peek", |this: &mut Explorer, w, cx| this.open_peek(w, cx)).key("Space"));
-        }
+        // Grouped like Windows' own menu: open · path and pin · clipboard · manage · Windows · properties.
+        let mut items = vec![item("Open", |this: &mut Explorer, w, cx| this.open_selected(&OpenSelected, w, cx)).key("Enter").bold()];
         if let Some(d) = single_dir.clone() {
             let p = d.path.clone();
-            items.push(item("Open in new tab", move |this: &mut Explorer, w, cx| this.open_tab_at(Location::Dir(p.clone()), w, cx)));
+            items.push(item("Open in new tab", move |this: &mut Explorer, w, cx| this.open_tab_at(Location::Dir(p.clone()), w, cx)).icon("icons/panel-top.svg"));
             let p = d.path.clone();
-            items.push(item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(p.clone()), None, cx)));
+            items.push(
+                item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(p.clone()), None, cx)).icon("icons/app-window.svg"),
+            );
         }
         if let Some(f) = single_file {
             let p = f.path.clone();
-            items.push(item("Open with…", move |this: &mut Explorer, _, _| this.open_with(p.clone())));
+            items.push(item("Open with…", move |this: &mut Explorer, _, _| this.open_with(p.clone())).icon("icons/external-link.svg"));
         }
         if let Some(d) = single.clone().filter(|e| e.is_dir && e.is_real()) {
             let p = d.path.clone();
-            items.push(item("Open in Terminal", move |this: &mut Explorer, _, _| this.open_terminal(p.clone())));
+            items.push(item("Open in Terminal", move |this: &mut Explorer, _, _| this.open_terminal(p.clone())).icon("icons/square-terminal.svg"));
         }
         if let Some(e) = single.clone().filter(|_| in_search) {
             let p = e.path.clone();
-            items.push(item("Open file location", move |this: &mut Explorer, w, cx| this.open_containing_folder(p.clone(), w, cx)));
+            items.push(item("Open file location", move |this: &mut Explorer, w, cx| this.open_containing_folder(p.clone(), w, cx)).icon("icons/folder-open.svg"));
         }
         items.push(MenuItem::Separator);
-        items.push(item("Cut", |this: &mut Explorer, w, cx| this.cut(&Cut, w, cx)).key("Ctrl+X").enabled(any_real));
-        items.push(item("Copy", |this: &mut Explorer, w, cx| this.copy(&Copy, w, cx)).key("Ctrl+C").enabled(any_real));
+        items.push(item("Copy as path", |this: &mut Explorer, w, cx| this.copy_path(&CopyPath, w, cx)).key("Ctrl+Shift+C").icon("icons/link.svg"));
         if let Some(d) = single_dir.clone() {
             let p = d.path.clone();
-            items.push(item("Paste into folder", move |this: &mut Explorer, _, cx| this.paste_into(p.clone(), cx)).enabled(clip));
+            let pinned = cx.global::<Prefs>().is_pinned(&p);
+            items.push(
+                item(if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, move |this: &mut Explorer, _, cx| this.toggle_pin(p.clone(), cx))
+                    .icon(if pinned { "icons/pin-off.svg" } else { "icons/pin.svg" }),
+            );
         }
-        items.push(item("Copy as path", |this: &mut Explorer, w, cx| this.copy_path(&CopyPath, w, cx)).key("Ctrl+Shift+C"));
+        items.push(MenuItem::Separator);
+        items.push(item("Cut", |this: &mut Explorer, w, cx| this.cut(&Cut, w, cx)).key("Ctrl+X").enabled(any_real).icon("icons/scissors.svg"));
+        items.push(item("Copy", |this: &mut Explorer, w, cx| this.copy(&Copy, w, cx)).key("Ctrl+C").enabled(any_real).icon("icons/copy.svg"));
         if let Some(d) = single_dir {
             let p = d.path.clone();
-            let pinned = cx.global::<Prefs>().is_pinned(&p);
-            items.push(MenuItem::Separator);
-            items.push(item(if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, move |this: &mut Explorer, _, cx| {
-                this.toggle_pin(p.clone(), cx)
-            }));
+            items.push(item("Paste into folder", move |this: &mut Explorer, _, cx| this.paste_into(p.clone(), cx)).enabled(clip).icon("icons/clipboard-paste.svg"));
         }
         items.push(MenuItem::Separator);
         items.push(
             item("Rename", |this: &mut Explorer, w, cx| this.rename_selected(&Rename, w, cx))
                 .key("F2")
-                .enabled(single.is_some() && any_real),
+                .enabled(single.is_some() && any_real)
+                .icon("icons/pencil.svg"),
         );
-        items.push(item("Delete", |this: &mut Explorer, w, cx| this.delete(&Delete, w, cx)).key("Del").enabled(any_real));
+        items.push(item("Delete", |this: &mut Explorer, w, cx| this.delete(&Delete, w, cx)).key("Del").enabled(any_real).icon("icons/trash.svg"));
         items.push(
             item("Delete permanently…", |this: &mut Explorer, w, cx| this.delete_permanently(&DeletePermanently, w, cx))
                 .key("Shift+Del")
@@ -5464,15 +5512,17 @@ impl Explorer {
         items.push(MenuItem::Separator);
         if let Some(e) = single {
             let p = e.path.clone();
-            items.push(item("Show in Windows Explorer", move |_: &mut Explorer, _, _| win::reveal_in_explorer(&p)));
+            items.push(item("Show in Windows Explorer", move |_: &mut Explorer, _, _| win::reveal_in_explorer(&p)).icon("icons/folder-search.svg"));
         }
         let pos = self.cursor_menu_position();
         items.push(
-            item("Show more options (Windows menu)", move |this: &mut Explorer, w, cx| this.shell_menu_at(pos, true, w, cx))
+            item("Show more options", move |this: &mut Explorer, w, cx| this.shell_menu_at(pos, true, w, cx))
                 .key("Shift+Right-click")
-                .enabled(any_real),
+                .enabled(any_real)
+                .icon("icons/ellipsis.svg"),
         );
-        items.push(item("Properties", |this: &mut Explorer, w, cx| this.properties(&Properties, w, cx)).key("Alt+Enter"));
+        items.push(MenuItem::Separator);
+        items.push(item("Properties", |this: &mut Explorer, w, cx| this.properties(&Properties, w, cx)).key("Alt+Enter").icon("icons/info.svg"));
         items
     }
 
@@ -5564,6 +5614,7 @@ impl Explorer {
                 item(m.label(), move |this: &mut Explorer, _, cx| this.set_view(m, cx)).key(m.shortcut()).checked(current == m)
             })
             .collect();
+        items.push(MenuItem::Separator);
         items.push(item("Larger (Ctrl+wheel up)", |this: &mut Explorer, _, cx| this.view_step(true, cx)).key("Ctrl+="));
         items.push(item("Smaller (Ctrl+wheel down)", |this: &mut Explorer, _, cx| this.view_step(false, cx)).key("Ctrl+-"));
         items
@@ -5590,7 +5641,7 @@ impl Explorer {
             item("Size", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.show_col_size = !p.show_col_size)).checked(p.show_col_size),
             MenuItem::Separator,
             item("Size all columns to fit", |this: &mut Explorer, _, cx| {
-                for t in [ResizeTarget::Date, ResizeTarget::Type, ResizeTarget::Size, ResizeTarget::Folder] {
+                for t in [ResizeTarget::Name, ResizeTarget::Date, ResizeTarget::Type, ResizeTarget::Size, ResizeTarget::Folder] {
                     this.autofit_column(t, cx);
                 }
             }),
@@ -5600,7 +5651,16 @@ impl Explorer {
     /// Double-click on a column divider: width that fits the visible values.
     pub fn autofit_column(&mut self, target: ResizeTarget, cx: &mut Context<Self>) {
         let t = self.tab();
+        if target == ResizeTarget::Name {
+            let show_ext = self.prefs(cx).show_extensions;
+            let longest = t.entries.iter().take(5000).map(|e| e.display_name(show_ext).chars().count()).max().unwrap_or(0).max(4);
+            // Icon, gaps and padding besides the text.
+            let w = (longest as f32 * 7.2 + 64.).clamp(NAME_MIN, 1200.);
+            self.update_prefs(cx, |p| p.col_name = w);
+            return;
+        }
         let header = match target {
+            ResizeTarget::Name => return,
             ResizeTarget::Date => 13,
             ResizeTarget::Type => 4,
             ResizeTarget::Size => 4,
@@ -5627,7 +5687,7 @@ impl Explorer {
             ResizeTarget::Type => p.col_type = w,
             ResizeTarget::Size => p.col_size = w,
             ResizeTarget::Folder => p.col_folder = w,
-            ResizeTarget::Sidebar => {}
+            ResizeTarget::Sidebar | ResizeTarget::Name => {}
         });
     }
 
@@ -5666,8 +5726,10 @@ impl Explorer {
 
     pub fn view_menu(&self, cx: &App) -> Vec<MenuItem> {
         let p = cx.global::<Prefs>();
-        let mut items = self.view_modes_menu(cx);
+        let mut items = vec![MenuItem::Heading("Layout")];
+        items.extend(self.view_modes_menu(cx));
         items.push(MenuItem::Separator);
+        items.push(MenuItem::Heading("Panes"));
         items.push(
             item("Preview pane", |this: &mut Explorer, w, cx| this.toggle_preview(&TogglePreview, w, cx)).key("Alt+P").checked(p.preview_pane),
         );
@@ -5676,6 +5738,11 @@ impl Explorer {
                 .key("Alt+Shift+P")
                 .checked(p.details_pane),
         );
+        items.push(
+            item("Command bar", |this: &mut Explorer, w, cx| this.toggle_command_bar(&ToggleCommandBar, w, cx))
+                .key("Ctrl+Shift+B")
+                .checked(p.show_command_bar),
+        );
         items.push(MenuItem::Separator);
         items.extend(self.settings_items(cx));
         items
@@ -5683,8 +5750,7 @@ impl Explorer {
 
     pub fn settings_items(&self, cx: &App) -> Vec<MenuItem> {
         let p = cx.global::<Prefs>();
-        let current = self.tab().location.dir().map(Path::to_path_buf);
-        let mut items = Vec::new();
+        let mut items = vec![MenuItem::Heading("Show")];
         items.push(
             item("File name extensions", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.show_extensions = !p.show_extensions))
                 .checked(p.show_extensions),
@@ -5707,6 +5773,7 @@ impl Explorer {
             .checked(p.tree_follow),
         );
         items.push(MenuItem::Separator);
+        items.push(MenuItem::Heading("Hidden items"));
         items.push(
             item("Show hidden items", |this: &mut Explorer, w, cx| this.toggle_hidden(&ToggleHidden, w, cx))
                 .key("Ctrl+H")
@@ -5716,71 +5783,6 @@ impl Explorer {
             item("Show protected operating system files", |this: &mut Explorer, w, cx| this.toggle_protected(&ToggleProtected, w, cx))
                 .checked(p.show_protected && p.show_hidden),
         );
-        items.push(MenuItem::Separator);
-        let startup = p.startup.clone();
-        items.push(
-            item("Restore tabs on startup", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.restore_tabs = !p.restore_tabs))
-                .checked(p.restore_tabs),
-        );
-        items.push(item("Start in: Home", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.startup = Startup::Home)).checked(startup == Startup::Home));
-        items.push(
-            item("Start in: This PC", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.startup = Startup::ThisPc))
-                .checked(startup == Startup::ThisPc),
-        );
-        items.push(
-            item("Start in: Last location", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.startup = Startup::LastLocation))
-                .checked(startup == Startup::LastLocation),
-        );
-        let is_this_folder = matches!((&startup, &current), (Startup::Folder(a), Some(b)) if fs::same_path(a, b));
-        let enabled = current.is_some();
-        let startup_folder_label = match (&startup, &self.tab().location) {
-            (Startup::Folder(path), Location::Settings) => format!("Start in: {}", path.display()),
-            _ => "Start in: This folder".to_string(),
-        };
-        items.push(
-            item(startup_folder_label, move |this: &mut Explorer, _, cx| {
-                if let Some(c) = current.clone() {
-                    this.update_prefs(cx, |p| p.startup = Startup::Folder(c));
-                }
-            })
-            .enabled(enabled)
-            .checked(is_this_folder || (self.tab().location == Location::Settings && matches!(startup, Startup::Folder(_)))),
-        );
-        items.push(MenuItem::Separator);
-        let nt = p.new_tab.clone();
-        items.push(
-            item("New tab opens: Current folder", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.new_tab = NewTabTarget::CurrentFolder))
-                .checked(nt == NewTabTarget::CurrentFolder),
-        );
-        items.push(
-            item("New tab opens: Home", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.new_tab = NewTabTarget::Home))
-                .checked(nt == NewTabTarget::Home),
-        );
-        items.push(
-            item("New tab opens: This PC", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.new_tab = NewTabTarget::ThisPc))
-                .checked(nt == NewTabTarget::ThisPc),
-        );
-        let cur2 = self.tab().location.dir().map(Path::to_path_buf);
-        let is_chosen = matches!((&nt, &cur2), (NewTabTarget::Folder(a), Some(b)) if fs::same_path_lexical(a, b));
-        let chosen_label = match (&nt, &self.tab().location) {
-            (NewTabTarget::Folder(f), Location::Settings) => format!("New tab opens: {}", f.display()),
-            (NewTabTarget::Folder(f), _) => format!("New tab opens: {} (set to this folder)", f.display()),
-            _ => "New tab opens: This folder".to_string(),
-        };
-        items.push(
-            item(chosen_label, move |this: &mut Explorer, _, cx| {
-                if let Some(c) = cur2.clone() {
-                    this.update_prefs(cx, |p| p.new_tab = NewTabTarget::Folder(c));
-                }
-            })
-            .enabled(enabled)
-            .checked(is_chosen || matches!(nt, NewTabTarget::Folder(_))),
-        );
-        items.push(MenuItem::Separator);
-        let theme = p.theme;
-        for (label, t) in [("Theme: System", ThemePref::System), ("Theme: Light", ThemePref::Light), ("Theme: Dark", ThemePref::Dark)] {
-            items.push(item(label, move |this: &mut Explorer, w, cx| this.set_theme(t, w, cx)).checked(theme == t));
-        }
         items
     }
 
@@ -6226,6 +6228,8 @@ impl Explorer {
         let p = self.prefs(cx);
         let start_value = match target {
             ResizeTarget::Sidebar => p.sidebar_width,
+            // Start from the width on screen (it may be narrower than the saved one).
+            ResizeTarget::Name => self.columns(cx).name,
             ResizeTarget::Date => p.col_date,
             ResizeTarget::Type => p.col_type,
             ResizeTarget::Size => p.col_size,
@@ -6240,10 +6244,14 @@ impl Explorer {
         let target = r.target;
         let v = match target {
             ResizeTarget::Sidebar => (r.start_value + dx).clamp(150., 480.),
-            _ => (r.start_value - dx).clamp(60., 600.),
+            // Like Explorer: a divider sits on its column's right edge, so dragging right
+            // widens that column and the columns after it move along.
+            ResizeTarget::Name => (r.start_value + dx).clamp(NAME_MIN, 1200.),
+            _ => (r.start_value + dx).clamp(60., 600.),
         };
         cx.update_global::<Prefs, _>(|p, _| match target {
             ResizeTarget::Sidebar => p.sidebar_width = v,
+            ResizeTarget::Name => p.col_name = v,
             ResizeTarget::Date => p.col_date = v,
             ResizeTarget::Type => p.col_type = v,
             ResizeTarget::Size => p.col_size = v,
@@ -6935,8 +6943,10 @@ mod tests {
 
     #[test]
     fn columns_fit_narrow_windows() {
-        let wanted = Columns { folder: None, date: Some(170.), kind: Some(140.), size: Some(110.), checkbox: false };
+        let wanted = Columns { name: 360., folder: None, date: Some(170.), kind: Some(140.), size: Some(110.), checkbox: false };
         assert_eq!(Columns::fit(wanted, 1400.), wanted, "wide windows keep the chosen widths");
+        assert!(Columns::fit(wanted, 700.).name < 360., "Name gives way in a narrow window");
+        assert!(Columns::fit(wanted, 560.).name >= NAME_MIN);
         let mid = Columns::fit(wanted, 560.);
         let used: f32 = [mid.date, mid.kind, mid.size].iter().flatten().sum();
         assert!(used <= 560. - NAME_MIN, "Name keeps its minimum: {mid:?}");

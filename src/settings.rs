@@ -8,7 +8,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::explorer::{Explorer, FolderSetting, PEEK_BAR_CHOICES, ToggleDetailsPane, TogglePreview, ToggleHidden, ToggleProtected, hotkey_is_custom};
+use crate::explorer::{Explorer, FolderSetting, PEEK_BAR_CHOICES, ToggleCommandBar, ToggleDetailsPane, TogglePreview, ToggleHidden, ToggleProtected, hotkey_is_custom};
 use crate::fs::{self, DriveKind};
 use crate::prefs::{NewTabTarget, Prefs, Startup, ThemePref};
 
@@ -407,11 +407,11 @@ impl Explorer {
         let new_tab = p.new_tab.clone();
         let theme = p.theme;
         let (restore_tabs, show_ext, show_boxes, show_thumbs) = (p.restore_tabs, p.show_extensions, p.show_checkboxes, p.show_thumbnails);
-        let (show_hidden, show_protected, tree_follow) = (p.show_hidden, p.show_protected && p.show_hidden, p.tree_follow);
+        let (show_hidden, show_protected, tree_follow, show_network) = (p.show_hidden, p.show_protected && p.show_hidden, p.tree_follow, p.show_network);
         let (background, autostart) = (p.run_in_background, p.start_with_windows && p.run_in_background);
         let hotkey = if hotkey_is_custom(p) { format!("Custom: {}", p.hotkey) } else { p.hotkey.clone() };
         let excludes = p.index_excludes.clone();
-        let (preview_pane, details_pane) = (p.preview_pane, p.details_pane);
+        let (preview_pane, details_pane, show_command_bar) = (p.preview_pane, p.details_pane, p.show_command_bar);
         let (peek_autoplay, peek_repeat, peek_muted, peek_fullscreen, peek_remember) =
             (p.peek_autoplay, p.peek_repeat, p.peek_muted, p.peek_fullscreen, p.peek_remember_size);
         let peek_bar = PEEK_BAR_CHOICES.iter().find(|(s, _)| *s == p.peek_bar_seconds).map_or_else(|| format!("{} seconds", p.peek_bar_seconds), |(_, l)| l.to_string());
@@ -488,6 +488,13 @@ impl Explorer {
                 cards.push(card(c, first, Vec::new()));
             }
         }
+        if hit(&["Show command bar", "Ctrl+Shift+B toolbar new cut copy paste sort view"]) {
+            let first = row("icons/panel-top.svg", "Show command bar", "Ctrl+Shift+B · New, Cut, Copy, Sort, View and more above the file list")
+                .control(self.switch("command-bar", "Show command bar", show_command_bar, true, c, cx, |this, _, w, cx| {
+                    this.toggle_command_bar(&ToggleCommandBar, w, cx)
+                }));
+            cards.push(card(c, first, Vec::new()));
+        }
         if hit(&["Show preview pane", "Alt+P pane preview"]) {
             let first = row("icons/panel-right.svg", "Show preview pane", "Alt+P · a preview of the selected file beside the list")
                 .control(self.switch("preview-pane", "Show preview pane", preview_pane, true, c, cx, |this, _, w, cx| this.toggle_preview(&TogglePreview, w, cx)));
@@ -535,6 +542,13 @@ impl Explorer {
             let first = row("icons/folder-tree.svg", "Expand navigation pane to current folder", "Open the folder tree down to the folder you're in")
                 .control(self.switch("tree-follow", "Expand navigation pane to current folder", tree_follow, true, c, cx, |this, on, _, cx| {
                     this.set_tree_follow(on, cx)
+                }));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Show Network in the navigation pane", "sidebar server share smb open a server"]) {
+            let first = row("icons/network.svg", "Show Network in the navigation pane", "The \"Open a server…\" entry for browsing \\\\server shares")
+                .control(self.switch("show-network", "Show Network in the navigation pane", show_network, true, c, cx, |this, on, _, cx| {
+                    this.update_prefs(cx, |p| p.show_network = on)
                 }));
             cards.push(card(c, first, Vec::new()));
         }

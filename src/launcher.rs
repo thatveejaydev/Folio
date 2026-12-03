@@ -695,7 +695,7 @@ impl Palette {
                     self.record(&hit, cx);
                     cx.defer(move |cx| {
                         hide(cx);
-                        crate::open_window(Location::Dir(p), None, cx);
+                        crate::open_in_tab(Location::Dir(p), None, cx);
                     });
                 }
                 return;
@@ -709,7 +709,7 @@ impl Palette {
                 self.record(&hit, cx);
                 cx.defer(move |cx| {
                     hide(cx);
-                    crate::open_window(Location::Dir(parent), Some(p), cx);
+                    crate::open_in_tab(Location::Dir(parent), Some(p), cx);
                 });
                 return;
             }
