@@ -14,6 +14,7 @@ notify = "9"
 raw-window-handle = "0.6"
 # Same version GPUI uses for render frames.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+velopack = "1.2.161"
 
 [target.'cfg(windows)'.dependencies.windows-core]
 version = "0.62"

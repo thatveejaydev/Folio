@@ -17,7 +17,31 @@ source tree. This folder has a rustup override to `1.100.1-x86_64-pc-windows-gnu
 Rust >= 1.100; no MSVC Build Tools are installed).
 
 Settings live in `%APPDATA%\Folio\settings.json` (override the folder with `FOLIO_CONFIG_DIR`).
+Debug builds default to `%APPDATA%\Folio-dev` instead, which also gives them their own single-instance
+names and never touches the "Start with Windows" entry, so `cargo run` runs beside an installed Folio
+without forwarding to it or changing its settings, history or index.
 Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
+
+## Install and update
+
+Folio is installed and updated with [Velopack](https://velopack.io). Releases are published to the
+public `thatveejaydev/folio-releases` repository; the code repository stays private.
+
+    .\release.ps1             # build and package into dist\releases (nothing uploaded)
+    .\release.ps1 -Publish    # also publish to GitHub and tag the commit
+
+- `dist\releases\FolioApp-win-Setup.exe` installs per user (no admin) into `%LOCALAPPDATA%\FolioApp`
+  with a Start menu shortcut and an uninstall entry. Settings stay in `%APPDATA%\Folio`.
+- To release: bump `version` in Cargo.toml, commit, run `.\release.ps1 -Publish`. It refuses
+  uncommitted changes and versions already tagged, packs only the changes since the previous release,
+  and writes release notes from the commit subjects. Never edit or delete a published release.
+- The installed app checks for a newer release 15 s after starting and then every 6 hours (primary
+  instance only), downloads it in the background, and offers **Restart now** in Settings › About. The
+  restart is refused while file operations are running; every window's tabs and placement are saved
+  first. A downloaded update is never applied by a plain launch.
+- Builds not installed by Setup.exe (`cargo run`, a copied exe) show the version but can't update.
+- Needs the .NET 8 SDK and `vpk` (`dotnet tool install -g vpk`) to package, and `gh auth login` (or
+  `GITHUB_TOKEN`) to publish.
 
 ## Features
 
@@ -245,6 +269,8 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 - `src/apps.rs` – Start-menu apps
 - `src/search.rs` – matching and ranking
 - `src/launcher.rs` – Quickdraw, the search palette window
+- `src/update.rs` – Velopack install hooks, update check / download, restart to update
+- `release.ps1` – build, package and publish a release
 - `build.rs` – embeds `assets/ferrule-open-fit.ico` as the application icon (exe, windows, tray); needs
   `windres` from MinGW-w64 on `PATH` (or set `WINDRES`)
 

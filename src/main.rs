@@ -18,6 +18,7 @@ mod settings;
 mod preview;
 mod shell;
 mod tray;
+mod update;
 mod view;
 mod wic;
 mod volume;
@@ -380,7 +381,22 @@ fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, b
     (prefs.startup_location(), None, false)
 }
 
+/// Debug builds get their own settings, history, index and single-instance names (all
+/// follow `FOLIO_CONFIG_DIR`), so `cargo run` never talks to or changes the installed Folio.
+#[cfg(debug_assertions)]
+fn use_dev_identity() {
+    if std::env::var_os("FOLIO_CONFIG_DIR").is_none() {
+        if let Some(dir) = dirs::config_dir() {
+            // SAFETY: first thing in `main`, before any other thread exists.
+            unsafe { std::env::set_var("FOLIO_CONFIG_DIR", dir.join("Folio-dev")) };
+        }
+    }
+}
+
 fn main() {
+    #[cfg(debug_assertions)]
+    use_dev_identity();
+    update::run_hooks();
     win::init_process();
     let req = Request::current();
     // Hand the launch to an already running Folio (unless asked to run separately).
@@ -411,6 +427,7 @@ fn main() {
         let theme = prefs.theme;
         cx.set_global(prefs);
         cx.set_global(Resident { enabled: resident, primary, ..Default::default() });
+        update::init(primary, cx);
         apply_theme(theme, None, cx);
         explorer::bind_keys(cx);
         launcher::bind_keys(cx);

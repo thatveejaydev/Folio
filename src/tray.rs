@@ -322,6 +322,11 @@ mod imp {
     /// background, without a window).
     pub fn set_autostart(enabled: bool) -> Result<(), String> {
         use windows::Win32::System::Registry::*;
+        // The entry belongs to the installed Folio; a debug build must neither point it at
+        // itself nor remove it.
+        if cfg!(debug_assertions) {
+            return Ok(());
+        }
         unsafe {
             if enabled {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;

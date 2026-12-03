@@ -1327,8 +1327,16 @@ impl Explorer {
         this
     }
 
-    fn running_ops(&self) -> usize {
+    pub fn running_ops(&self) -> usize {
         self.ops.len()
+    }
+
+    /// Saves what a normal close would (session, placement) before the process exits
+    /// without closing its windows (restart to update).
+    pub fn prepare_for_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_peek_window(cx);
+        self.save_session(cx);
+        self.save_placement(window, cx);
     }
 
     /// Asks before closing a window that still has operations running.

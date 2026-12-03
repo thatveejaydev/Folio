@@ -900,6 +900,38 @@ impl Explorer {
         }
         sections.push(Section { id: "background", title: "Background", cards });
 
+        // ---- About
+        let mut cards = Vec::new();
+        if hit(&["About Folio", "version update updates check download restart release"]) {
+            use crate::update::Status;
+            let status = cx.global::<crate::update::Updater>().status.clone();
+            let blocker = crate::update::restart_blocker(cx);
+            let (desc, label, enabled): (String, &'static str, bool) = match &status {
+                Status::NotInstalled => ("Updates work in the copy installed with Setup.exe".into(), "Check for updates", false),
+                Status::Idle => ("Folio checks for updates automatically".into(), "Check for updates", true),
+                Status::Checking => ("Checking for updates…".into(), "Checking…", false),
+                Status::UpToDate => ("You're up to date".into(), "Check for updates", true),
+                Status::Downloading { version, percent } => (format!("Downloading Folio {version}… {percent}%"), "Downloading…", false),
+                Status::Ready { version } => (format!("Folio {version} is ready. Folio closes and restarts with the new version."), "Restart now", blocker.is_none()),
+                Status::Failed(why) => (why.clone(), "Try again", true),
+            };
+            let ready = matches!(status, Status::Ready { .. });
+            let button = self.settings_button("update", label, enabled, c, cx, move |_, _, cx| {
+                if ready {
+                    cx.defer(crate::update::restart_to_update);
+                } else {
+                    cx.defer(crate::update::check);
+                }
+            });
+            let first = row("icons/info.svg", format!("Folio {}", crate::update::VERSION), desc).control(button);
+            let nested = match blocker.filter(|_| ready) {
+                Some(why) => vec![div().pl(px(56.)).pr_4().py_3().bg(c.sub).child(info_bar(c, true, why, None)).into_any_element()],
+                None => Vec::new(),
+            };
+            cards.push(card(c, first, nested));
+        }
+        sections.push(Section { id: "about", title: "About", cards });
+
         let searching = !query.is_empty();
         let page = self.settings_page;
         // Category list, like Windows Settings: every section, the open one marked.
@@ -1003,6 +1035,7 @@ fn section_icon(id: &str) -> &'static str {
         "quickdraw" => "icons/zap.svg",
         "peek" => "icons/scan-eye.svg",
         "workspaces" => "icons/layers.svg",
+        "about" => "icons/info.svg",
         _ => "icons/app-window.svg",
     }
 }

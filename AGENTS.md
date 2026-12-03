@@ -26,8 +26,14 @@ cargo test -- --ignored           # also runs tests that touch the real Recycle 
 Env vars: `FOLIO_CONFIG_DIR` overrides the settings folder (default `%APPDATA%\Folio`, holds
 `settings.json`, history, index); `FOLIO_DEBUG=1` logs drag-and-drop and palette diagnostics to stderr.
 
-A running primary instance receives launches from later `folio.exe` invocations, so when testing a
-change, quit the tray-resident instance first (or use `--standalone`).
+Debug builds set `FOLIO_CONFIG_DIR` to `%APPDATA%\Folio-dev` when it's unset (`use_dev_identity` in
+`main.rs`), which also separates the single-instance mutex/pipe, and `tray::set_autostart` is a no-op
+in them, so `cargo run` never forwards to or alters the installed Folio. Release builds run from the
+target folder share the installed copy's identity: quit it first or use `--standalone`.
+
+Releases: `.\release.ps1` packages with Velopack into `dist\releases`; `-Publish` uploads to the public
+`thatveejaydev/folio-releases` repo and tags `v<version>` (bump Cargo.toml and commit first). See README
+"Install and update".
 
 ## Architecture
 
@@ -61,6 +67,12 @@ previews). Non-Windows code paths exist only as `#[cfg(not(windows))]` stubs.
 `Launcher` with a pre-built palette window and an `Engine`: `IndexService` (own crawler over configured
 roots, `notify`-based reconcile, saved/loaded index on disk), Start-menu apps, and a `Searcher` thread that
 ranks results and sends them back to the palette. Started only in background mode on the primary instance.
+
+**Updates (`update.rs`).** `update::run_hooks()` must stay the first call in `main` (Velopack's
+install/uninstall hooks exit there), with auto-apply on startup off because a launch may be a secondary
+process. `Updater` is a GPUI global; checks and downloads run on a worker thread and report over an
+`async_channel`. `restart_to_update` saves each window (`Explorer::prepare_for_exit`) and refuses while
+file operations run; call it via `cx.defer` from inside an entity update.
 
 **Settings (`prefs.rs`).** `Prefs` is a GPUI global loaded at startup and persisted to `settings.json`,
 including migration of older formats (covered by tests).
