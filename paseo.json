@@ -1,18 +1,12 @@
 {
   "scripts": {
-    "Run (debug)": {
-      "command": "cargo run"
-    },
-    "Run (optimized, no console window)": {
-      "command": "cargo run --release"
-    },
-    "Build only": {
-      "command": "cargo build --release"
-    },
-    "Rebuild and rerun on file changes": {
+    "Dev watch": {
       "command": "cargo watch -x run"
     },
-    "Release Update": {
+    "Dev run": {
+      "command": "cargo run"
+    },
+    "Publish release": {
       "command": "powershell -ExecutionPolicy Bypass -File release.ps1 -Publish"
     }
   }

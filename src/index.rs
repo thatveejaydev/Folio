@@ -650,6 +650,8 @@ pub struct Excludes {
     relative: Vec<(String, String)>,
     /// Lower-case full paths (`d:\games\cache`), and the same with `\`.
     full: Vec<(String, String)>,
+    /// Lower-case file name endings with the dot (`.pek`, `.tar.gz`); folders never match.
+    exts: Vec<String>,
 }
 
 impl Excludes {
@@ -660,7 +662,22 @@ impl Excludes {
         };
         let relative = DEFAULT_EXCLUDES.iter().map(|s| pair(s.to_lowercase())).collect();
         let full = user.iter().map(|p| pair(p.to_string_lossy().trim_end_matches('\\').to_lowercase())).collect();
-        Excludes { relative, full }
+        Excludes { relative, full, exts: Vec::new() }
+    }
+
+    /// Also leaves out files with these extensions (as stored in prefs: lower-case, no dot).
+    pub fn with_extensions(mut self, exts: &[String]) -> Self {
+        self.exts = exts.iter().filter(|e| !e.is_empty()).map(|e| format!(".{}", e.to_lowercase())).collect();
+        self
+    }
+
+    /// A file named `name` is left out by its extension.
+    pub fn excluded_file(&self, name: &str) -> bool {
+        if self.exts.is_empty() {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.exts.iter().any(|e| name.len() > e.len() && name.ends_with(e.as_str()))
     }
 
     pub fn excluded(&self, path: &Path) -> bool {
@@ -692,7 +709,7 @@ fn list_dir(dir: &Path, excludes: &Excludes) -> std::io::Result<Vec<Item>> {
     let mut out = Vec::new();
     for e in volume::list(dir)? {
         let is_dir = e.attrs & volume::ATTR_DIRECTORY != 0;
-        if is_dir && excludes.excluded(&dir.join(&e.name)) {
+        if if is_dir { excludes.excluded(&dir.join(&e.name)) } else { excludes.excluded_file(&e.name) } {
             continue;
         }
         let flags = flags_from_attrs(e.attrs, is_dir, &e.name);
@@ -889,6 +906,8 @@ pub fn index_path() -> Option<PathBuf> {
 pub struct Scope {
     pub roots: Vec<PathBuf>,
     pub excludes: Vec<PathBuf>,
+    /// File extensions left out (lower-case, no dot).
+    pub exclude_exts: Vec<String>,
 }
 
 impl Scope {
@@ -902,7 +921,7 @@ impl Scope {
                 .map(|d| d.root)
                 .collect(),
         };
-        Scope { roots, excludes: p.index_excludes.clone() }
+        Scope { roots, excludes: p.index_excludes.clone(), exclude_exts: p.index_exclude_exts.clone() }
     }
 
     /// Identifies the roots and exclusions (a saved index built with others is not reused).
@@ -915,6 +934,12 @@ impl Scope {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key(&self.roots).hash(&mut h);
         key(&self.excludes).hash(&mut h);
+        // Only when set, so indexes saved before extensions could be excluded stay valid.
+        if !self.exclude_exts.is_empty() {
+            let mut exts = self.exclude_exts.clone();
+            exts.sort();
+            exts.hash(&mut h);
+        }
         h.finish()
     }
 }
@@ -981,7 +1006,7 @@ fn run(
     generation: Arc<AtomicUsize>,
     changed: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let excludes = Excludes::new(&scope.excludes);
+    let excludes = Excludes::new(&scope.excludes).with_extensions(&scope.exclude_exts);
     let fingerprint = scope.fingerprint();
     let set_status = |phase: Phase, items: usize| {
         *status.lock().unwrap() = Status { phase, items };
@@ -1390,7 +1415,7 @@ mod tests {
         std::fs::create_dir_all(data.join("docs")).unwrap();
         std::fs::write(data.join(r"docs\first.txt"), "x").unwrap();
         let store = t.0.as_path().join("index.bin");
-        let scope = Scope { roots: vec![data.clone()], excludes: vec![] };
+        let scope = Scope { roots: vec![data.clone()], excludes: vec![], exclude_exts: vec![] };
         let wait_ready = |svc: &IndexService| {
             let until = Instant::now() + Duration::from_secs(20);
             while svc.status().phase != Phase::Ready {
@@ -1436,6 +1461,17 @@ mod tests {
     }
 
     #[test]
+    fn excludes_files_by_extension() {
+        let e = Excludes::new(&[]).with_extensions(&["pek".into(), "tar.gz".into()]);
+        assert!(e.excluded_file("Voice.PEK"));
+        assert!(e.excluded_file("a.tar.gz"));
+        assert!(!e.excluded_file("a.gz"));
+        assert!(!e.excluded_file("speak"));
+        assert!(!e.excluded_file(".pek"));
+        assert!(!Excludes::new(&[]).excluded_file("a.pek"));
+    }
+
+    #[test]
     fn excludes_by_relative_and_full_path() {
         let e = Excludes::new(&[PathBuf::from(r"D:\Games\Cache\")]);
         assert!(e.excluded(Path::new(r"C:\Windows\WinSxS")));
@@ -1447,9 +1483,9 @@ mod tests {
 
     #[test]
     fn scope_fingerprint_tracks_exclusions() {
-        let a = Scope { roots: vec![PathBuf::from(r"C:\")], excludes: vec![] };
-        let b = Scope { roots: vec![PathBuf::from(r"c:\")], excludes: vec![] };
-        let c = Scope { roots: vec![PathBuf::from(r"C:\")], excludes: vec![PathBuf::from(r"C:\x")] };
+        let a = Scope { roots: vec![PathBuf::from(r"C:\")], excludes: vec![], exclude_exts: vec![] };
+        let b = Scope { roots: vec![PathBuf::from(r"c:\")], excludes: vec![], exclude_exts: vec![] };
+        let c = Scope { roots: vec![PathBuf::from(r"C:\")], excludes: vec![PathBuf::from(r"C:\x")], exclude_exts: vec![] };
         assert_eq!(a.fingerprint(), b.fingerprint());
         assert_ne!(a.fingerprint(), c.fingerprint());
     }

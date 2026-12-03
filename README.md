@@ -143,7 +143,9 @@ public `thatveejaydev/folio-releases` repository; the code repository stays priv
   change-journal position (read without administrator rights), so the next start lists again only the
   folders that changed meanwhile; other drives, a lost journal position or changed drives / exclusions
   mean a full rescan at background priority. Drives to index, "Exclude from Quickdraw" (folder background
-  menu) and "Quickdraw: re-index now" are in Settings.
+  menu), excluded file types (extensions such as `.pek, .cfa`, typed comma-separated; matched
+  case-insensitively against the end of file names, never folders) and "Quickdraw: re-index now" are in
+  Settings.
 
 **Drag and drop**
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"
@@ -208,7 +210,7 @@ public `thatveejaydev/folio-releases` repository; the code repository stays priv
 **Workspaces**
 - A workspace is a named, ordered group of folders. The sidebar's Workspaces section shows the window's
   workspace; its header is the switcher (click, or Ctrl+Alt+W) and Ctrl+Alt+1…9 switch directly to the
-  first nine. The workspace's name also shows in the title bar.
+  first nine.
 - Switching changes only that window's sidebar folders: tabs, history, selection and running operations stay.
   Each window has its own workspace; new windows and the restored session start with the one used last.
 - Add folders with "Add to workspace…" (folder, background and sidebar menus): a picker with checkmarks where
@@ -224,7 +226,7 @@ public `thatveejaydev/folio-releases` repository; the code repository stays priv
   remaining workspace; the last workspace can't be deleted. Names are trimmed, up to 60 characters, and unique
   ignoring case.
 - Each workspace can have a colour and an icon ("Colour and icon…" in the switcher, or the palette button in
-  Settings → Workspaces), shown in the sidebar header, the title bar, the switcher and pickers, and Quickdraw.
+  Settings → Workspaces), shown in the sidebar header, the switcher and pickers, and Quickdraw.
 - Folders on unplugged drives or unreachable shares are kept. Local workspace folders are checked on a worker
   thread (when the lists change and when drives come or go) and missing ones are dimmed ("Not available");
   drawing never touches the disk, and shares aren't checked. Pinned folders from older versions become the

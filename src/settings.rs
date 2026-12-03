@@ -571,6 +571,7 @@ impl Explorer {
         let (background, autostart) = (p.run_in_background, p.start_with_windows && p.run_in_background);
         let hotkey = if hotkey_is_custom(p) { format!("Custom: {}", p.hotkey) } else { p.hotkey.clone() };
         let excludes = p.index_excludes.clone();
+        let exclude_exts = p.index_exclude_exts.clone();
         let (preview_pane, details_pane, show_command_bar) = (p.preview_pane, p.details_pane, p.show_command_bar);
         let (peek_autoplay, peek_repeat, peek_muted, peek_fullscreen, peek_remember) =
             (p.peek_autoplay, p.peek_repeat, p.peek_muted, p.peek_fullscreen, p.peek_remember_size);
@@ -760,7 +761,7 @@ impl Explorer {
         // ---- Quickdraw
         let mut cards = Vec::new();
         let locked = !primary || !background;
-        let quickdraw_words = ["Quickdraw", "search palette index shortcut hotkey drives excluded folders re-index"];
+        let quickdraw_words = ["Quickdraw", "search palette index shortcut hotkey drives excluded folders file types extensions re-index"];
         if hit(&quickdraw_words) {
             if !primary {
                 cards.push(info_bar(c, false, "These settings are managed by the Folio that's already running.", None).into_any_element());
@@ -863,6 +864,44 @@ impl Explorer {
                         .child(self.settings_button("exclude-add", "Add folder…", !locked, c, cx, |this, w, cx| {
                             this.pick_setting_folder(FolderSetting::Exclude, w, cx)
                         })),
+                );
+            }
+            cards.push(group.into_any_element());
+        }
+        if hit(&["Excluded file types", "Quickdraw exclude leave out extensions formats"]) {
+            let summary = match exclude_exts.len() {
+                0 => "None".to_string(),
+                1 => "1 type".to_string(),
+                n => format!("{n} types"),
+            };
+            let header = self.expander("excluded-exts", row("icons/file-x.svg", "Excluded file types", "Files Quickdraw leaves out by extension").enabled(!locked), summary, c, cx);
+            let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(header);
+            if self.settings_expanded.contains("excluded-exts") {
+                let sub = || h_flex().pl(px(56.)).pr_4().py_2p5().gap_3().bg(c.sub).border_t_1().border_color(c.border).text_sm();
+                if exclude_exts.is_empty() {
+                    group = group.child(sub().text_color(c.muted).child("No file types are excluded."));
+                }
+                for (i, ext) in exclude_exts.into_iter().enumerate() {
+                    let label = format!(".{ext}");
+                    let remove = self
+                        .control_style(("exclude-ext-remove", i), c, !locked)
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Remove {label}")))
+                        .flex_shrink_0()
+                        .child("Remove")
+                        .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| this.remove_search_exclude_ext(ext.clone(), cx))));
+                    group = group.child(
+                        sub()
+                            .child(icon("icons/file.svg").small().text_color(c.muted).flex_shrink_0())
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(remove),
+                    );
+                }
+                let typed = !self.exclude_ext_input.read(cx).value().trim().is_empty();
+                group = group.child(
+                    sub()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.exclude_ext_input).h(px(32.)).disabled(locked)))
+                        .child(self.settings_button("exclude-ext-add", "Add", !locked && typed, c, cx, |this, w, cx| this.add_search_exclude_exts(w, cx))),
                 );
             }
             cards.push(group.into_any_element());

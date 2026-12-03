@@ -332,6 +332,8 @@ pub struct Prefs {
     pub index_drives: Option<Vec<PathBuf>>,
     /// Folders left out of the search index (besides the built-in system ones).
     pub index_excludes: Vec<PathBuf>,
+    /// File extensions left out of the search index (lower-case, no dot, e.g. "pek").
+    pub index_exclude_exts: Vec<String>,
     /// Old (lifetime counts without dates). Read for migration, never written.
     #[serde(skip_serializing)]
     pub launch_counts: HashMap<String, u32>,
@@ -400,6 +402,7 @@ impl Default for Prefs {
             hotkey: crate::hotkey::DEFAULT.to_string(),
             index_drives: None,
             index_excludes: Vec::new(),
+            index_exclude_exts: Vec::new(),
             launch_counts: HashMap::new(),
             launches: HashMap::new(),
             picks: Vec::new(),
@@ -409,6 +412,21 @@ impl Default for Prefs {
 }
 
 impl gpui_kit::Global for Prefs {}
+
+/// Splits typed extensions ("pek, .CFA; *.tmp") into normalized ones ("pek", "cfa", "tmp").
+pub fn parse_extensions(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let e = part.trim().trim_start_matches('*').trim_start_matches('.').trim_end_matches('.').to_lowercase();
+        if e.is_empty() || e.chars().any(|c| matches!(c, '\\' |'/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+            continue;
+        }
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
 
 impl Prefs {
     pub fn path() -> Option<PathBuf> {
@@ -741,6 +759,12 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_typed_extensions() {
+        assert_eq!(parse_extensions("pek, .CFA; *.tmp  tar.gz pek"), ["pek", "cfa", "tmp", "tar.gz"]);
+        assert!(parse_extensions(" , . *.* a\\b").is_empty());
+    }
 
     #[test]
     fn round_trip_and_tolerates_missing_fields() {

@@ -1342,40 +1342,6 @@ Not available") } else { tooltip };
             .child(open_all)
     }
 
-    /// The workspace name in the title bar (opens the switcher).
-    fn render_workspace_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, hover, border) = (theme.muted_foreground, theme.list_hover, theme.border);
-        let w = self.current_workspace(cx);
-        let (name, ws_icon, tint) = (w.name.clone(), w.icon_path(), Self::workspace_tint(w));
-        h_flex()
-            .id("workspace-pill")
-            .role(Role::Button)
-            .aria_label(SharedString::from(format!("Workspace: {name}. Switch workspace")))
-            .flex_shrink_0()
-            .max_w(px(180.))
-            .h(px(24.))
-            .mr_2()
-            .px_2()
-            .gap_1()
-            .rounded_full()
-            .border_1()
-            .border_color(tint.map_or(border, |t| t.opacity(0.6)))
-            .when_some(tint, |d, t| d.bg(t.opacity(0.12)))
-            .text_xs()
-            .text_color(muted)
-            .cursor_pointer()
-            .hover(move |d| d.bg(hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
-                let items = this.workspace_menu(cx);
-                let pos = ev.position();
-                this.open_menu("Workspaces", point(pos.x, pos.y + px(12.)), items, w, cx);
-            }))
-            .child(icon(ws_icon).xsmall().flex_shrink_0().when_some(tint, |i, t| i.text_color(t)))
-            .child(div().min_w_0().truncate().child(name))
-    }
-
     // ---- file list ---------------------------------------------------------------------------------
 
     /// The Details columns actually shown at the current width.
@@ -3594,7 +3560,7 @@ impl Render for Explorer {
             self.render_list(window, cx).into_any_element()
         };
         // No title bar bottom border: it would draw a line between the active tab and the toolbar.
-        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_workspace_pill(cx)).child(self.render_tabs(cx)))
+        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tabs(cx)))
             .child(self.render_toolbar(cx))
             .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
             .when(!is_settings, |d| d.child(self.render_banners(cx)))

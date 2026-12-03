@@ -1067,6 +1067,8 @@ pub struct Explorer {
     /// This window's workspace (its folders are the sidebar's first section).
     pub workspace: u64,
     pub workspace_input: Entity<InputState>,
+    /// Settings › Quickdraw › Excluded file types: extensions to add.
+    pub exclude_ext_input: Entity<InputState>,
     /// Where the workspace switcher was drawn (Ctrl+Alt+W opens its menu there).
     pub workspace_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The workspace whose folders Settings is editing (0 = this window's).
@@ -1100,6 +1102,7 @@ impl Explorer {
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         let workspace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name"));
+        let exclude_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".pek, .cfa, …"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
                                handler: fn(&mut Self, &Entity<InputState>, &InputEvent, &mut Window, &mut Context<Self>),
@@ -1121,6 +1124,7 @@ impl Explorer {
             subscribe_input(&rename_input, Self::on_rename_input_event, cx),
             subscribe_input(&settings_filter, Self::on_settings_filter_event, cx),
             subscribe_input(&workspace_input, Self::on_workspace_input_event, cx),
+            subscribe_input(&exclude_ext_input, Self::on_exclude_ext_input_event, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -1290,6 +1294,7 @@ impl Explorer {
                 p.resolve_workspace(p.active_workspace)
             },
             workspace_input,
+            exclude_ext_input,
             workspace_anchor: Rc::new(Cell::new(None)),
             settings_workspace: 0,
             folder_available: HashMap::new(),
@@ -6109,6 +6114,36 @@ impl Explorer {
             }
         });
         self.announce(if was { format!("{} is back in Quickdraw", dir.display()) } else { format!("{} is left out of Quickdraw", dir.display()) });
+        crate::launcher::restart(cx);
+    }
+
+    fn on_exclude_ext_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::PressEnter { .. } => self.add_search_exclude_exts(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }
+    }
+
+    /// Leaves the extensions typed in Settings out of Quickdraw.
+    pub fn add_search_exclude_exts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = crate::prefs::parse_extensions(&self.exclude_ext_input.read(cx).value());
+        let new: Vec<String> = typed.into_iter().filter(|e| !cx.global::<Prefs>().index_exclude_exts.contains(e)).collect();
+        self.exclude_ext_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if new.is_empty() {
+            cx.notify();
+            return;
+        }
+        let list = new.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
+        self.update_prefs(cx, |p| p.index_exclude_exts.extend(new));
+        self.announce(format!("{list} left out of Quickdraw"));
+        crate::launcher::restart(cx);
+    }
+
+    /// Puts files with this extension back in Quickdraw.
+    pub fn remove_search_exclude_ext(&mut self, ext: String, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.index_exclude_exts.retain(|e| *e != ext));
+        self.announce(format!(".{ext} files are back in Quickdraw"));
         crate::launcher::restart(cx);
     }
 
