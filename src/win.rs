@@ -373,7 +373,7 @@ mod imp {
         Ok(())
     }
 
-    /// Files on the clipboard (from Ferrule or Explorer) and whether they were cut.
+    /// Files on the clipboard (from Folio or Explorer) and whether they were cut.
     pub fn clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
         unsafe {
             if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
@@ -539,7 +539,7 @@ mod imp {
             let me = GetCurrentThreadId();
             let attached = AttachThreadInput(me, ui_thread, true).as_bool();
             let _ = OleInitialize(None);
-            let debug = std::env::var_os("FERRULE_DEBUG").is_some();
+            let debug = std::env::var_os("FOLIO_DEBUG").is_some();
             let mut on_ended = Some(on_ended);
             if let Some(data) = shell_data_object(&paths) {
                 // Ask targets to complete the drop synchronously; otherwise Explorer reads the
@@ -745,7 +745,7 @@ mod imp {
         }
     }
 
-    /// Shows the reused Peek window; showing activates it because Ferrule owns the foreground.
+    /// Shows the reused Peek window; showing activates it because Folio owns the foreground.
     pub fn show_peek_hwnd(hwnd: isize) {
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
         unsafe {
@@ -802,7 +802,7 @@ mod imp {
                 let x = work.left + (work.right - work.left - w) / 2;
                 let y = work.top + (work.bottom - work.top) / 5;
                 let r = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
-                if std::env::var_os("FERRULE_DEBUG").is_some() {
+                if std::env::var_os("FOLIO_DEBUG").is_some() {
                     eprintln!("palette: placed at {x},{y} {w}x{h} scale {scale}: {r:?}");
                 }
             } else {

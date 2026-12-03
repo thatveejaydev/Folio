@@ -1,4 +1,4 @@
-//! Persistent preferences shared by every window (`%APPDATA%\Ferrule\settings.json`).
+//! Persistent preferences shared by every window (`%APPDATA%\Folio\settings.json`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,26 @@ pub struct RecentLaunch {
 /// Recent palette launches kept.
 pub const MAX_RECENT_LAUNCHES: usize = 20;
 
+/// How often and when something was opened from the palette.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchStat {
+    pub count: u32,
+    /// Seconds since 1970.
+    pub last: u64,
+}
+
+/// Something opened from the palette for a query (normalized: lower case, single spaces).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub query: String,
+    pub key: String,
+    pub count: u32,
+    pub last: u64,
+}
+
+const MAX_LAUNCHES: usize = 2000;
+const MAX_PICKS: usize = 400;
+
 /// Window position in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlacement {
@@ -226,9 +246,13 @@ pub struct Prefs {
     pub index_drives: Option<Vec<PathBuf>>,
     /// Folders left out of the search index (besides the built-in system ones).
     pub index_excludes: Vec<PathBuf>,
-    /// How often each search result was opened (key: lower-case path or app ID), to rank
-    /// favourites first.
+    /// Old (lifetime counts without dates). Read for migration, never written.
+    #[serde(skip_serializing)]
     pub launch_counts: HashMap<String, u32>,
+    /// How often and when each search result was opened (key: lower-case path or app ID).
+    pub launches: HashMap<String, LaunchStat>,
+    /// Which result was opened for which query (most influential for ranking).
+    pub picks: Vec<Pick>,
     /// Most recent first.
     pub recent_launches: Vec<RecentLaunch>,
 }
@@ -282,6 +306,8 @@ impl Default for Prefs {
             index_drives: None,
             index_excludes: Vec::new(),
             launch_counts: HashMap::new(),
+            launches: HashMap::new(),
+            picks: Vec::new(),
             recent_launches: Vec::new(),
         }
     }
@@ -291,17 +317,27 @@ impl gpui_kit::Global for Prefs {}
 
 impl Prefs {
     pub fn path() -> Option<PathBuf> {
-        if let Some(dir) = std::env::var_os("FERRULE_CONFIG_DIR") {
+        if let Some(dir) = std::env::var_os("FOLIO_CONFIG_DIR") {
             return Some(PathBuf::from(dir).join("settings.json"));
         }
-        dirs::config_dir().map(|d| d.join("Ferrule").join("settings.json"))
+        dirs::config_dir().map(|d| d.join("Folio").join("settings.json"))
     }
 
     pub fn load() -> Self {
-        Self::path()
+        let mut p: Self = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        p.migrate(crate::search::now_secs());
+        p
+    }
+
+    /// Brings older settings up to date.
+    pub fn migrate(&mut self, now: u64) {
+        // Launch counts without dates count from now.
+        for (key, count) in self.launch_counts.drain() {
+            self.launches.entry(key).or_insert(LaunchStat { count, last: now });
+        }
     }
 
     pub fn save(&self) {
@@ -375,15 +411,32 @@ impl Prefs {
         }
     }
 
-    /// Counts a palette launch and moves it to the front of the recent list.
-    pub fn record_launch(&mut self, launch: RecentLaunch) {
-        *self.launch_counts.entry(launch.key.clone()).or_insert(0) += 1;
-        // Keep the map bounded: forget the rarest entries.
-        if self.launch_counts.len() > 2000 {
-            let mut v: Vec<(String, u32)> = self.launch_counts.drain().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
-            v.truncate(1500);
-            self.launch_counts = v.into_iter().collect();
+    /// Counts a palette launch (for `query`), and moves it to the front of the recent list.
+    pub fn record_launch(&mut self, launch: RecentLaunch, query: &str, now: u64) {
+        let stat = self.launches.entry(launch.key.clone()).or_default();
+        stat.count += 1;
+        stat.last = now;
+        // Keep the map bounded: forget the least used (recent use counts more).
+        if self.launches.len() > MAX_LAUNCHES {
+            let weight = |l: &LaunchStat| l.count as f64 * 0.5f64.powf(now.saturating_sub(l.last) as f64 / (30.0 * 86_400.0));
+            let mut v: Vec<(String, LaunchStat)> = self.launches.drain().collect();
+            v.sort_by(|a, b| weight(&b.1).total_cmp(&weight(&a.1)));
+            v.truncate(MAX_LAUNCHES * 3 / 4);
+            self.launches = v.into_iter().collect();
+        }
+        let q = crate::search::pick_query(query);
+        if !q.is_empty() {
+            match self.picks.iter_mut().find(|p| p.query == q && p.key == launch.key) {
+                Some(p) => {
+                    p.count += 1;
+                    p.last = now;
+                }
+                None => self.picks.push(Pick { query: q, key: launch.key.clone(), count: 1, last: now }),
+            }
+            if self.picks.len() > MAX_PICKS {
+                self.picks.sort_by(|a, b| b.last.cmp(&a.last));
+                self.picks.truncate(MAX_PICKS * 3 / 4);
+            }
         }
         self.recent_launches.retain(|r| r.key != launch.key);
         self.recent_launches.insert(0, launch);
@@ -456,6 +509,21 @@ mod tests {
         assert!(!json.contains("session_tabs"));
         let back: Prefs = serde_json::from_str(&json).unwrap();
         assert_eq!(back.session().unwrap().0, vec![Location::ThisPc], "a This PC-only session doesn't revive stale folders");
+    }
+
+    #[test]
+    fn migrates_launch_counts_and_records_picks() {
+        let mut p: Prefs = serde_json::from_str(r#"{"launch_counts":{"app:calc":3}}"#).unwrap();
+        p.migrate(1000);
+        assert_eq!(p.launches["app:calc"], LaunchStat { count: 3, last: 1000 });
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("launch_counts"));
+        let launch = RecentLaunch { key: "app:calc".into(), name: "Calculator".into(), path: None, app_id: Some("calc".into()), is_dir: false };
+        p.record_launch(launch.clone(), "  Calc ", 2000);
+        p.record_launch(launch, "calc", 3000);
+        assert_eq!(p.launches["app:calc"], LaunchStat { count: 5, last: 3000 });
+        assert_eq!(p.picks, vec![Pick { query: "calc".into(), key: "app:calc".into(), count: 2, last: 3000 }]);
+        assert_eq!(p.recent_launches.len(), 1);
     }
 
     #[test]

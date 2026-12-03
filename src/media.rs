@@ -222,7 +222,7 @@ mod native {
         }
     }
 
-    // Resolve on first playback so Windows editions missing Media Foundation can still open Ferrule.
+    // Resolve on first playback so Windows editions missing Media Foundation can still open Folio.
     type CreatePlayer = unsafe extern "system" fn(
         PCWSTR,
         BOOL,

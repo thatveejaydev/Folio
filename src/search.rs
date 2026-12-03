@@ -7,9 +7,13 @@
 //! with `\` also constrains the folders above the item (`proj\readme`). The filter box's
 //! terms work too: `ext:pdf,docx`, `type:folder`, `size:>10mb`, `modified:week`, `*`/`?`.
 //!
-//! Ranking then favours things opened from the palette before, items in the user's profile,
-//! recently modified and shallower items, and pushes down caches, dependencies and system
-//! folders.
+//! Each distinct name in the index is matched once per search; then every item carrying a
+//! matching name is checked against the filters and fully ranked before the best are kept,
+//! so filters and usage can't lose results to a cut-off.
+//!
+//! Ranking favours things opened from the palette before (recently and often, and most of
+//! all for the same query), items in the user's profile, recently modified and shallower
+//! items, and pushes down caches, dependencies and system folders.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -21,11 +25,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::apps::{self, App};
 use crate::fs::{self, Visibility};
-use crate::index::{F_DIR, F_HIDDEN, F_NON_ASCII, F_SYSTEM, Index, NO_PARENT};
+use crate::index::{F_DIR, F_HIDDEN, F_SYSTEM, Index, NO_PARENT, Names, Node};
+use crate::prefs::{LaunchStat, Pick};
 
 /// Results shown at most.
 pub const MAX_FILES: usize = 60;
 pub const MAX_APPS: usize = 5;
+/// Candidates kept for a `size:` search (sizes aren't indexed; they're checked afterwards).
+const SIZE_CANDIDATES: usize = 3000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitKind {
@@ -58,6 +65,72 @@ impl Hit {
 
 pub fn file_key(p: &Path) -> String {
     format!("file:{}", p.to_string_lossy().to_lowercase())
+}
+
+// ---- usage ----------------------------------------------------------------------------
+
+/// Days for a launch's weight to halve.
+const LAUNCH_HALF_DAYS: f64 = 30.0;
+/// Days for a query → pick association's weight to halve.
+const PICK_HALF_DAYS: f64 = 14.0;
+
+/// What was opened from the palette, and for which queries.
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    pub launches: HashMap<String, LaunchStat>,
+    pub picks: Vec<Pick>,
+}
+
+/// The normalized form of a query for remembering picks.
+pub fn pick_query(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn decay(count: u32, last: u64, now: u64, half_days: f64) -> f64 {
+    let days = now.saturating_sub(last) as f64 / 86_400.0;
+    count as f64 * 0.5f64.powf(days / half_days)
+}
+
+impl Usage {
+    /// Ranking points per key for `query`: frequent and recent launches rise a little; items
+    /// picked before for the same (or a similar) query rise a lot. One fresh pick for the
+    /// exact query is worth more than the step from a word-start to a prefix match.
+    pub fn points(&self, query: &str, now: u64) -> HashMap<String, i32> {
+        let mut out: HashMap<String, i32> = HashMap::new();
+        for (key, l) in &self.launches {
+            let w = decay(l.count, l.last, now, LAUNCH_HALF_DAYS);
+            let p = ((w.ln_1p() * 150.0) as i32).min(400);
+            if p > 0 {
+                out.insert(key.clone(), p);
+            }
+        }
+        let q = pick_query(query);
+        if !q.is_empty() {
+            let mut weights: HashMap<&str, f64> = HashMap::new();
+            for pick in &self.picks {
+                let closeness = if pick.query == q {
+                    1.0
+                } else if pick.query.starts_with(&q) {
+                    // Typed more last time: probably heading the same way.
+                    0.6
+                } else if q.starts_with(&pick.query) {
+                    0.4
+                } else {
+                    continue;
+                };
+                *weights.entry(pick.key.as_str()).or_default() += closeness * decay(pick.count, pick.last, now, PICK_HALF_DAYS);
+            }
+            for (key, w) in weights {
+                let p = ((w.ln_1p() * 400.0) as i32).min(600);
+                *out.entry(key.to_string()).or_default() += p;
+            }
+        }
+        out
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 // ---- matching -------------------------------------------------------------------------
@@ -95,6 +168,10 @@ impl Plan {
 
     pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.filter.is_empty()
+    }
+
+    pub fn has_size(&self) -> bool {
+        self.filter.has_size()
     }
 }
 
@@ -143,12 +220,34 @@ fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .find(|&i| hay[i].to_ascii_lowercase() == first && hay[i..i + needle.len()].iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
+/// Fuzzy score for ASCII names and words, without allocating (same rules as [`fuzzy_with`]).
+fn fuzzy_ascii(name: &[u8], word: &[u8], boundaries_only: bool) -> Option<i32> {
+    let mut score = 0;
+    let mut pos = 0;
+    let mut last: Option<usize> = None;
+    for &wc in word {
+        let k = (pos..name.len())
+            .find(|&k| name[k].to_ascii_lowercase() == wc && (!boundaries_only || last.is_some_and(|l| l + 1 == k) || is_boundary(name, k)))?;
+        if last.is_some_and(|l| l + 1 == k) {
+            score += 8;
+        } else if last.is_some() {
+            score -= 3;
+        }
+        if is_boundary(name, k) {
+            score += 10;
+        }
+        last = Some(k);
+        pos = k + 1;
+    }
+    Some(score)
+}
+
 /// In-order letters with bonuses for word starts and runs; `None` if not all present.
 /// Prefers letters that continue a run or start a word ("vsc" → **V**isual **S**tudio
 /// **C**ode), falling back to the first occurrence of each letter.
-fn fuzzy(name: &str, word: &str) -> Option<(i32, Vec<Range<usize>>)> {
-    // Cheap rejection first: most names don't contain the letters in order at all.
+fn fuzzy(name: &str, word: &str, want_ranges: bool) -> Option<(i32, Vec<Range<usize>>)> {
     if name.is_ascii() && word.is_ascii() {
+        // Cheap rejection first: most names don't contain the letters in order at all.
         let mut want = word.bytes().peekable();
         for b in name.bytes() {
             if want.peek().is_some_and(|w| *w == b.to_ascii_lowercase()) {
@@ -157,6 +256,10 @@ fn fuzzy(name: &str, word: &str) -> Option<(i32, Vec<Range<usize>>)> {
         }
         if want.peek().is_some() {
             return None;
+        }
+        if !want_ranges {
+            let (n, w) = (name.as_bytes(), word.as_bytes());
+            return fuzzy_ascii(n, w, true).or_else(|| fuzzy_ascii(n, w, false)).map(|s| (s, Vec::new()));
         }
     }
     fuzzy_with(name, word, true).or_else(|| fuzzy_with(name, word, false))
@@ -192,23 +295,26 @@ fn fuzzy_with(name: &str, word: &str, boundaries_only: bool) -> Option<(i32, Vec
     Some((score, ranges))
 }
 
-/// How well one word matches a name.
-fn match_word(name: &str, ascii: bool, word: &Word, allow_fuzzy: bool, initials: Option<&str>) -> Option<(Strength, i32, Vec<Range<usize>>)> {
+/// How well one word matches a name. `folded` is the lower-case name for non-ASCII names.
+/// Highlight ranges are only built when `want_ranges` is set (the final few results).
+fn match_word(
+    name: &str,
+    folded: Option<&str>,
+    word: &Word,
+    allow_fuzzy: bool,
+    initials: Option<&str>,
+    want_ranges: bool,
+) -> Option<(Strength, i32, Vec<Range<usize>>)> {
     let w = word.text.as_str();
     if word.wildcard {
         return fs::name_matches(name, w).then(|| (Strength::Substring, 0, Vec::new()));
     }
-    let owned;
-    let (hay, needle): (&[u8], &[u8]) = if ascii {
-        (name.as_bytes(), w.as_bytes())
-    } else {
-        // Lower-casing may change byte offsets; highlight on the lower-cased text only when
-        // the lengths agree.
-        owned = name.to_lowercase();
-        (owned.as_bytes(), w.as_bytes())
-    };
+    // Lower-casing may change byte offsets; highlight on the lower-cased text only when the
+    // lengths agree.
+    let hay = folded.unwrap_or(name).as_bytes();
+    let needle = w.as_bytes();
     let offsets_ok = hay.len() == name.len();
-    let range = |i: usize| if offsets_ok { vec![i..i + needle.len()] } else { Vec::new() };
+    let range = |i: usize| if offsets_ok && want_ranges { vec![i..i + needle.len()] } else { Vec::new() };
     if let Some(first) = find_ci(hay, needle, 0) {
         if hay.len() == needle.len() {
             return Some((Strength::Exact, 0, range(0)));
@@ -237,19 +343,26 @@ fn match_word(name: &str, ascii: bool, word: &Word, allow_fuzzy: bool, initials:
         }
     }
     if allow_fuzzy && needle.len() >= 2 {
-        let (bonus, ranges) = fuzzy(name, w)?;
+        let (bonus, ranges) = fuzzy(name, w, want_ranges)?;
         return Some((Strength::Fuzzy, bonus, ranges));
     }
     None
 }
 
 /// Every word must match; returns the weakest strength, total score and highlights.
-fn match_all(name: &str, ascii: bool, words: &[Word], allow_fuzzy: bool, initials: Option<&str>) -> Option<(Strength, i32, Vec<Range<usize>>)> {
+fn match_all(
+    name: &str,
+    folded: Option<&str>,
+    words: &[Word],
+    allow_fuzzy: bool,
+    initials: Option<&str>,
+    want_ranges: bool,
+) -> Option<(Strength, i32, Vec<Range<usize>>)> {
     let mut weakest = Strength::Exact;
     let mut score = 0;
     let mut ranges = Vec::new();
     for w in words {
-        let (s, bonus, r) = match_word(name, ascii, w, allow_fuzzy, initials)?;
+        let (s, bonus, r) = match_word(name, folded, w, allow_fuzzy, initials, want_ranges)?;
         weakest = weakest.min(s);
         score += s.score() + bonus;
         ranges.extend(r);
@@ -261,29 +374,38 @@ fn match_all(name: &str, ascii: bool, words: &[Word], allow_fuzzy: bool, initial
     Some((weakest, score, ranges))
 }
 
+/// `match_all` for a name that isn't in the index's name table.
+fn match_text(name: &str, words: &[Word], allow_fuzzy: bool, initials: Option<&str>) -> Option<(Strength, i32, Vec<Range<usize>>)> {
+    let low = (!name.is_ascii()).then(|| name.to_lowercase());
+    match_all(name, low.as_deref(), words, allow_fuzzy, initials, true)
+}
+
 // ---- apps -----------------------------------------------------------------------------
 
-/// Apps whose names match well (fuzzy matches are kept but sorted to the end by the caller).
-pub fn search_apps(list: &[App], plan: &Plan, counts: &HashMap<String, u32>) -> Vec<Hit> {
+/// Apps whose names match: strong matches, and weak (fuzzy-only) ones to list after files.
+pub fn search_apps(list: &[App], plan: &Plan, points: &HashMap<String, i32>) -> (Vec<Hit>, Vec<Hit>) {
     // Apps only answer plain name searches.
-    if plan.words.is_empty() || plan.words.iter().any(|w| w.wildcard || !w.folders.is_empty()) || !plan.filter.exts().is_empty() || plan.filter.kind().is_some() {
-        return Vec::new();
+    if plan.words.is_empty()
+        || plan.words.iter().any(|w| w.wildcard || !w.folders.is_empty())
+        || !plan.filter.exts().is_empty()
+        || plan.filter.kind().is_some()
+        || plan.filter.has_size()
+    {
+        return (Vec::new(), Vec::new());
     }
-    let mut hits: Vec<Hit> = list
-        .iter()
-        .filter_map(|a| {
-            let ini = apps::initials(&a.name);
-            let (strength, mut score, highlight) = match_all(&a.name, a.name.is_ascii(), &plan.words, true, Some(&ini))?;
-            score += counts.get(&a.key()).map_or(0, |&n| (n as i32 * 60).min(500));
-            score -= a.name.len() as i32 / 3;
-            if strength == Strength::Fuzzy {
-                score -= 1000;
-            }
-            Some(Hit { kind: HitKind::App(a.clone()), name: a.name.clone(), path: a.target.clone(), detail: "App".into(), highlight, score })
-        })
-        .collect();
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
-    hits
+    let (mut strong, mut weak) = (Vec::new(), Vec::new());
+    for a in list {
+        let ini = apps::initials(&a.name);
+        let Some((strength, mut score, highlight)) = match_text(&a.name, &plan.words, true, Some(&ini)) else { continue };
+        score += points.get(&a.key()).copied().unwrap_or(0);
+        score -= a.name.len() as i32 / 3;
+        let hit = Hit { kind: HitKind::App(a.clone()), name: a.name.clone(), path: a.target.clone(), detail: "App".into(), highlight, score };
+        if strength == Strength::Fuzzy { weak.push(hit) } else { strong.push(hit) }
+    }
+    for v in [&mut strong, &mut weak] {
+        v.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    }
+    (strong, weak)
 }
 
 // ---- files ----------------------------------------------------------------------------
@@ -293,28 +415,8 @@ pub fn search_apps(list: &[App], plan: &Plan, counts: &HashMap<String, u32>) -> 
 pub struct Context {
     pub visibility: Visibility,
     pub home: Option<PathBuf>,
-    pub counts: HashMap<String, u32>,
+    pub usage: Arc<Usage>,
 }
-
-/// Folder names whose contents are rarely what someone is looking for.
-const NOISY: &[(&str, i32)] = &[
-    ("node_modules", 300),
-    (".git", 300),
-    ("$recycle.bin", 300),
-    ("site-packages", 200),
-    ("__pycache__", 250),
-    (".cache", 200),
-    ("cache", 120),
-    ("temp", 150),
-    ("tmp", 120),
-    ("appdata", 150),
-    ("windows", 200),
-    ("programdata", 150),
-    ("target", 120),
-    (".cargo", 150),
-    (".rustup", 200),
-    ("winsxs", 300),
-];
 
 fn attrs_of(flags: u16) -> u32 {
     let mut a = 0;
@@ -345,17 +447,21 @@ fn ancestors(ix: &Index, i: u32) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
+/// Whether name `id` contains `needle` (lower-case), ignoring case.
+fn name_contains(names: &Names, id: u32, needle: &str) -> bool {
+    find_ci(names.folded(id).unwrap_or(names.get(id)).as_bytes(), needle.as_bytes(), 0).is_some()
+}
+
 /// `a\b\name`: each folder word must match an ancestor, in order from the outside in.
 fn folders_ok(ix: &Index, i: u32, words: &[Word]) -> bool {
     words.iter().all(|w| {
-        if w.folders.is_empty() {
+        let mut need = w.folders.iter().rev().peekable();
+        if need.peek().is_none() {
             return true;
         }
-        let chain: Vec<u32> = ancestors(ix, i).collect();
-        let mut need = w.folders.iter().rev().peekable();
-        for &a in &chain {
+        for a in ancestors(ix, i) {
             let Some(f) = need.peek() else { break };
-            if ix.name(a).to_lowercase().contains(f.as_str()) {
+            if name_contains(&ix.names, ix.nodes[a as usize].name, f) {
                 need.next();
             }
         }
@@ -363,29 +469,9 @@ fn folders_ok(ix: &Index, i: u32, words: &[Word]) -> bool {
     })
 }
 
-/// Score adjustments from where an item is and how it's used.
-fn rank_bonus(ix: &Index, i: u32, home: Option<u32>, now: u32) -> i32 {
-    let n = ix.nodes[i as usize];
+/// Score adjustments that depend only on the item itself.
+fn local_bonus(ix: &Index, n: &Node, now: u32) -> i32 {
     let mut bonus = 0;
-    let mut depth = 0;
-    let mut in_home = false;
-    for a in ancestors(ix, i) {
-        depth += 1;
-        if Some(a) == home {
-            in_home = true;
-        }
-        let name = ix.name(a);
-        if let Some((_, p)) = NOISY.iter().find(|(k, _)| name.eq_ignore_ascii_case(k)) {
-            bonus -= p;
-        } else if name.starts_with('.') {
-            // Tool and config folders (.vscode, .cargo, …).
-            bonus -= 120;
-        }
-    }
-    if in_home {
-        bonus += 120;
-    }
-    bonus -= depth * 6;
     if n.flags & F_DIR != 0 {
         bonus += 25;
     }
@@ -401,12 +487,59 @@ fn rank_bonus(ix: &Index, i: u32, home: Option<u32>, now: u32) -> i32 {
             _ => 0,
         };
     }
-    bonus -= ix.name(i).len() as i32 / 4;
-    bonus
+    bonus - ix.names.get(n.name).len() as i32 / 4
 }
 
-/// Searches the index. `cancelled` is polled so a newer keystroke can abandon this search.
-pub fn search_index(ix: &Index, plan: &Plan, ctx: &Context, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Hit>> {
+/// The most the folders above an item can add (being in the profile).
+const MAX_PLACE_BONUS: i32 = 120;
+
+/// Score adjustments from where an item is: depth, the user's profile, noisy folders.
+fn place_bonus(ix: &Index, i: u32, home: Option<u32>) -> i32 {
+    let mut bonus = 0;
+    let mut depth = 0;
+    let mut in_home = false;
+    for a in ancestors(ix, i) {
+        depth += 1;
+        if Some(a) == home {
+            in_home = true;
+        }
+        bonus -= ix.names.noise(ix.nodes[a as usize].name);
+    }
+    if in_home {
+        bonus += MAX_PLACE_BONUS;
+    }
+    bonus - depth * 6
+}
+
+/// No match for this name.
+const NO_MATCH: i32 = i32::MIN;
+
+/// Runs `f` over `0..total` split across threads; `None` if any part was cancelled.
+fn parallel<T: Send>(total: usize, f: impl Fn(Range<usize>) -> Option<T> + Sync) -> Option<Vec<T>> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let threads = if total < 50_000 { 1 } else { threads };
+    let chunk = total.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let f = &f;
+                s.spawn(move || f(t * chunk..((t + 1) * chunk).min(total)))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    })
+}
+
+/// Searches the index: the best results first (more than [`MAX_FILES`] for a `size:`
+/// search, to be checked with [`filter_sizes`] outside the index lock). `cancelled` is polled
+/// so a newer keystroke can abandon this search.
+pub fn search_index(
+    ix: &Index,
+    plan: &Plan,
+    ctx: &Context,
+    points: &HashMap<String, i32>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Hit>> {
     if plan.is_empty() {
         return Some(Vec::new());
     }
@@ -414,125 +547,160 @@ pub fn search_index(ix: &Index, plan: &Plan, ctx: &Context, cancelled: &(dyn Fn(
     let home = ctx.home.as_deref().and_then(|h| ix.lookup_dir(h));
     let want_dirs = plan.filter.kind();
     let exts = plan.filter.exts();
-    // The cheap per-node test (name and attributes); folder words and metadata come later.
-    let candidate = |i: usize, fuzzy: bool| -> Option<(i32, Strength)> {
-        let n = &ix.nodes[i];
-        if n.is_deleted() || n.parent == NO_PARENT {
-            return None;
+    let any_folders = plan.words.iter().any(|w| !w.folders.is_empty());
+    let keep = if plan.has_size() { SIZE_CANDIDATES } else { MAX_FILES };
+
+    // Files and folders opened before, by folder: (parent, lower-case name, points).
+    let mut used: HashMap<u32, Vec<(String, i32)>> = HashMap::new();
+    for (key, &p) in points {
+        let Some(path) = key.strip_prefix("file:") else { continue };
+        let path = Path::new(path);
+        if let (Some(parent), Some(name)) = (path.parent().and_then(|d| ix.lookup_dir(d)), path.file_name()) {
+            used.entry(parent).or_default().push((name.to_string_lossy().into_owned(), p));
         }
-        let is_dir = n.flags & F_DIR != 0;
-        if want_dirs.is_some_and(|d| d != is_dir) || (!exts.is_empty() && is_dir) {
-            return None;
-        }
-        if n.flags & (F_HIDDEN | F_SYSTEM) != 0 && !ctx.visibility.allows(attrs_of(n.flags)) {
-            return None;
-        }
-        let name = ix.name(i as u32);
-        if !ext_ok(name, exts) {
-            return None;
-        }
-        if plan.words.is_empty() {
-            return Some((0, Strength::Exact));
-        }
-        let (s, score, _) = match_all(name, n.flags & F_NON_ASCII == 0, &plan.words, fuzzy, None)?;
-        Some((score, s))
-    };
-    // Keep the best few thousand by match score, scanning in parallel.
-    const KEEP: usize = 3000;
-    let scan = |fuzzy: bool| -> Option<Vec<(i32, u32)>> {
-        let total = ix.nodes.len();
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-        let chunk = total.div_ceil(threads).max(1);
-        let parts: Vec<Option<Vec<(i32, u32)>>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..threads)
-                .map(|t| {
-                    let candidate = &candidate;
-                    s.spawn(move || {
-                        let mut heap: BinaryHeap<Reverse<(i32, u32)>> = BinaryHeap::new();
-                        let end = ((t + 1) * chunk).min(total);
-                        for i in t * chunk..end {
-                            if i % 65_536 == 0 && cancelled() {
-                                return None;
-                            }
-                            if let Some((score, s)) = candidate(i, fuzzy) {
-                                if fuzzy && s != Strength::Fuzzy {
-                                    continue; // already found by the first pass
-                                }
-                                let key = (score + ix.nodes[i].mtime as i32 / 1_000_000_000, i as u32);
-                                if heap.len() < KEEP {
-                                    heap.push(Reverse(key));
-                                } else if heap.peek().is_some_and(|Reverse(min)| key > *min) {
-                                    heap.pop();
-                                    heap.push(Reverse(key));
-                                }
-                            }
-                        }
-                        Some(heap.into_iter().map(|Reverse(k)| k).collect())
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
-        });
-        let mut all = Vec::new();
-        for p in parts {
-            all.extend(p?);
-        }
-        Some(all)
-    };
-    let mut found = scan(false)?;
-    if found.len() < MAX_FILES && plan.words.iter().any(|w| !w.wildcard && w.text.chars().count() >= 3) {
-        found.extend(scan(true)?);
     }
-    // Full ranking for the candidates.
-    let mut hits: Vec<(i32, u32)> = found
-        .into_iter()
-        .filter(|&(_, i)| folders_ok(ix, i, &plan.words))
-        .filter(|&(_, i)| {
-            let m = ix.nodes[i as usize].mtime;
-            plan.filter.modified_ok((m > 0).then(|| UNIX_EPOCH + Duration::from_secs(m as u64)))
-        })
-        .map(|(score, i)| {
-            let mut s = score + rank_bonus(ix, i, home, now);
-            if !ctx.counts.is_empty() {
-                if let Some(&c) = ctx.counts.get(&file_key(&ix.path(i))) {
-                    s += (c as i32 * 80).min(600);
+    let usage_points = |n: &Node| -> i32 {
+        let Some(list) = used.get(&n.parent) else { return 0 };
+        let name = ix.names.folded(n.name).unwrap_or(ix.names.get(n.name));
+        list.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map_or(0, |(_, p)| *p)
+    };
+
+    // 1. Score each distinct name once.
+    let score_names = |fuzzy: bool, skip: Option<&[i32]>| -> Option<Vec<i32>> {
+        let total = ix.names.len();
+        let parts = parallel(total, |range| {
+            let mut out = Vec::with_capacity(range.len());
+            for id in range {
+                if id % 65_536 == 0 && cancelled() {
+                    return None;
+                }
+                let id32 = id as u32;
+                let name = ix.names.get(id32);
+                let score = if skip.is_some_and(|s| s[id] != NO_MATCH) || !ext_ok(name, exts) {
+                    NO_MATCH
+                } else if plan.words.is_empty() {
+                    0
+                } else {
+                    match match_all(name, ix.names.folded(id32), &plan.words, fuzzy, None, false) {
+                        Some((s, score, _)) if !fuzzy || s == Strength::Fuzzy => score,
+                        _ => NO_MATCH,
+                    }
+                };
+                out.push(score);
+            }
+            Some(out)
+        })?;
+        Some(parts.into_iter().flatten().collect())
+    };
+
+    // 2. Every item with a matching name: filters, full ranking, best `keep` per thread.
+    let scan_nodes = |scores: &[i32]| -> Option<(usize, Vec<(i32, u32)>)> {
+        let parts = parallel(ix.nodes.len(), |range| {
+            let mut heap: BinaryHeap<Reverse<(i32, u32)>> = BinaryHeap::new();
+            let mut eligible = 0usize;
+            for i in range {
+                if i % 65_536 == 0 && cancelled() {
+                    return None;
+                }
+                let n = &ix.nodes[i];
+                let s = scores[n.name as usize];
+                if s == NO_MATCH || n.is_deleted() || n.parent == NO_PARENT {
+                    continue;
+                }
+                let is_dir = n.flags & F_DIR != 0;
+                if want_dirs.is_some_and(|d| d != is_dir) || (!exts.is_empty() && is_dir) {
+                    continue;
+                }
+                if n.flags & (F_HIDDEN | F_SYSTEM) != 0 && !ctx.visibility.allows(attrs_of(n.flags)) {
+                    continue;
+                }
+                if !plan.filter.modified_ok((n.mtime > 0).then(|| UNIX_EPOCH + Duration::from_secs(n.mtime as u64))) {
+                    continue;
+                }
+                if any_folders && !folders_ok(ix, i as u32, &plan.words) {
+                    continue;
+                }
+                eligible += 1;
+                let local = s + local_bonus(ix, n, now) + usage_points(n);
+                let full = heap.peek().map(|Reverse((min, _))| *min);
+                if heap.len() >= keep && full.is_some_and(|min| local + MAX_PLACE_BONUS <= min) {
+                    continue; // can't make the cut wherever it is
+                }
+                let key = (local + place_bonus(ix, i as u32, home), i as u32);
+                if heap.len() < keep {
+                    heap.push(Reverse(key));
+                } else if heap.peek().is_some_and(|Reverse(min)| key > *min) {
+                    heap.pop();
+                    heap.push(Reverse(key));
                 }
             }
-            (s, i)
-        })
-        .collect();
+            Some((eligible, heap.into_iter().map(|Reverse(k)| k).collect::<Vec<_>>()))
+        })?;
+        let mut eligible = 0;
+        let mut all = Vec::new();
+        for (e, v) in parts {
+            eligible += e;
+            all.extend(v);
+        }
+        Some((eligible, all))
+    };
+
+    let scores = score_names(false, None)?;
+    let (eligible, mut found) = scan_nodes(&scores)?;
+    if eligible < MAX_FILES && plan.words.iter().any(|w| !w.wildcard && w.text.chars().count() >= 3) {
+        // Fuzzy fills in when little matched directly.
+        let fuzzy = score_names(true, Some(&scores))?;
+        found.extend(scan_nodes(&fuzzy)?.1);
+    }
     if cancelled() {
         return None;
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| ix.name(a.1).cmp(ix.name(b.1))));
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| ix.name(a.1).cmp(ix.name(b.1))));
+    found.truncate(keep);
+    let hits = found
+        .into_iter()
+        .map(|(score, i)| {
+            let n = ix.nodes[i as usize];
+            let name = ix.name(i).to_string();
+            let highlight = if plan.words.is_empty() {
+                Vec::new()
+            } else {
+                match_all(&name, ix.names.folded(n.name), &plan.words, true, None, true).map(|m| m.2).unwrap_or_default()
+            };
+            Hit {
+                kind: HitKind::File { is_dir: n.flags & F_DIR != 0 },
+                detail: ix.parent_path(i).display().to_string(),
+                name,
+                path: Some(ix.path(i)),
+                highlight,
+                score,
+            }
+        })
+        .collect();
+    Some(hits)
+}
+
+/// Applies a `size:` term to ranked candidates (reads each file's size; call without holding
+/// the index lock).
+pub fn filter_sizes(hits: Vec<Hit>, plan: &Plan, cancelled: &dyn Fn() -> bool) -> Option<Vec<Hit>> {
+    if !plan.has_size() {
+        return Some(hits);
+    }
     let mut out = Vec::new();
-    for (score, i) in hits {
+    for hit in hits {
         if out.len() >= MAX_FILES {
             break;
         }
-        let n = ix.nodes[i as usize];
-        let path = ix.path(i);
-        if plan.filter.has_size() {
-            // Sizes aren't indexed: check the few items that would be shown.
-            let size = std::fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if n.flags & F_DIR != 0 || !plan.filter.size_ok(size) {
-                continue;
-            }
+        if cancelled() {
+            return None;
         }
-        let name = ix.name(i).to_string();
-        let highlight = if plan.words.is_empty() {
-            Vec::new()
-        } else {
-            match_all(&name, n.flags & F_NON_ASCII == 0, &plan.words, true, None).map(|m| m.2).unwrap_or_default()
-        };
-        out.push(Hit {
-            kind: HitKind::File { is_dir: n.flags & F_DIR != 0 },
-            detail: ix.parent_path(i).display().to_string(),
-            name,
-            path: Some(path),
-            highlight,
-            score,
-        });
+        if matches!(hit.kind, HitKind::File { is_dir: true }) {
+            continue;
+        }
+        let size = hit.path.as_deref().and_then(|p| std::fs::symlink_metadata(p).ok()).map_or(0, |m| m.len());
+        if plan.filter.size_ok(size) {
+            out.push(hit);
+        }
     }
     Some(out)
 }
@@ -555,16 +723,12 @@ pub struct Searcher {
 }
 
 impl Searcher {
-    pub fn new(
-        index: Arc<RwLock<Index>>,
-        apps: Arc<Mutex<Vec<App>>>,
-        done: impl Fn(Results) + Send + 'static,
-    ) -> Searcher {
+    pub fn new(index: Arc<RwLock<Index>>, apps: Arc<Mutex<Vec<App>>>, done: impl Fn(Results) + Send + 'static) -> Searcher {
         let latest = Arc::new(AtomicU64::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<(u64, String, Context)>();
         let current = latest.clone();
         std::thread::Builder::new()
-            .name("ferrule-search".into())
+            .name("folio-search".into())
             .spawn(move || {
                 while let Ok(mut job) = rx.recv() {
                     // Skip to the newest queued query.
@@ -574,16 +738,15 @@ impl Searcher {
                     let (id, query, ctx) = job;
                     let cancelled = || current.load(Ordering::Relaxed) != id;
                     let plan = Plan::parse(&query);
-                    let mut app_hits = search_apps(&apps.lock().unwrap(), &plan, &ctx.counts);
-                    let split = app_hits.iter().position(|h| h.score < 0).unwrap_or(app_hits.len());
-                    let mut more_apps = app_hits.split_off(split);
+                    let points = ctx.usage.points(&query, now_secs());
+                    let (mut app_hits, mut more_apps) = search_apps(&apps.lock().unwrap(), &plan, &points);
                     app_hits.truncate(MAX_APPS);
                     more_apps.truncate(MAX_APPS);
                     let files = {
                         let ix = index.read().unwrap();
-                        search_index(&ix, &plan, &ctx, &cancelled)
+                        search_index(&ix, &plan, &ctx, &points, &cancelled)
                     };
-                    let Some(files) = files else { continue };
+                    let Some(files) = files.and_then(|f| filter_sizes(f, &plan, &cancelled)) else { continue };
                     if cancelled() {
                         continue;
                     }
@@ -603,6 +766,7 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::F_NON_ASCII;
 
     fn index_of(paths: &[(&str, bool)]) -> Index {
         let mut ix = Index::default();
@@ -625,9 +789,19 @@ mod tests {
         ix
     }
 
+    fn ctx() -> Context {
+        Context { home: Some(PathBuf::from(r"C:\Users\me")), ..Default::default() }
+    }
+
+    fn search(ix: &Index, q: &str, ctx: &Context) -> Vec<Hit> {
+        let points = ctx.usage.points(q, now_secs());
+        let plan = Plan::parse(q);
+        let hits = search_index(ix, &plan, ctx, &points, &|| false).unwrap();
+        filter_sizes(hits, &plan, &|| false).unwrap()
+    }
+
     fn names(ix: &Index, q: &str) -> Vec<String> {
-        let ctx = Context { home: Some(PathBuf::from(r"C:\Users\me")), ..Default::default() };
-        search_index(ix, &Plan::parse(q), &ctx, &|| false).unwrap().into_iter().map(|h| h.path.unwrap().display().to_string()).collect()
+        search(ix, q, &ctx()).into_iter().map(|h| h.path.unwrap().display().to_string()).collect()
     }
 
     #[test]
@@ -668,6 +842,48 @@ mod tests {
     }
 
     #[test]
+    fn filters_apply_before_the_cut() {
+        // Many better-named matches elsewhere must not hide the one inside `proj`.
+        let mut paths: Vec<(String, bool)> = (0..200).map(|k| (format!(r"other{k}\main.rs"), false)).collect();
+        paths.push((r"deep\a\b\c\d\proj\src\main_old.rs".into(), false));
+        let refs: Vec<(&str, bool)> = paths.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let ix = index_of(&refs);
+        assert_eq!(names(&ix, r"proj\main"), vec![r"C:\deep\a\b\c\d\proj\src\main_old.rs"]);
+    }
+
+    #[test]
+    fn picks_for_a_query_rise_to_the_top() {
+        let mut paths: Vec<(String, bool)> = (0..100).map(|k| (format!(r"Users\me\p{k}\budget.xlsx"), false)).collect();
+        paths.push((r"x\y\z\old\budget-2019.xlsx".into(), false));
+        let refs: Vec<(&str, bool)> = paths.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let ix = index_of(&refs);
+        let target = r"C:\x\y\z\old\budget-2019.xlsx";
+        let mut usage = Usage::default();
+        usage.picks.push(Pick { query: "budget".into(), key: file_key(Path::new(target)), count: 2, last: now_secs() });
+        let c = Context { usage: Arc::new(usage), ..ctx() };
+        let r: Vec<String> = search(&ix, "budget", &c).into_iter().map(|h| h.path.unwrap().display().to_string()).collect();
+        assert_eq!(r[0], target);
+        // Other queries aren't affected much.
+        let r: Vec<String> = search(&ix, "xlsx", &c).into_iter().map(|h| h.path.unwrap().display().to_string()).collect();
+        assert_ne!(r[0], target);
+    }
+
+    #[test]
+    fn usage_points_decay_and_follow_the_query() {
+        let now = 1_000_000_000;
+        let mut u = Usage::default();
+        u.launches.insert("a".into(), LaunchStat { count: 5, last: now });
+        u.launches.insert("b".into(), LaunchStat { count: 5, last: now - 365 * 86_400 });
+        u.picks.push(Pick { query: "calc".into(), key: "c".into(), count: 1, last: now });
+        let p = u.points("calc", now);
+        assert!(p["a"] > p.get("b").copied().unwrap_or(0), "old launches fade");
+        assert!(p["c"] > p["a"], "a pick for this query beats general use");
+        let shorter = u.points("ca", now);
+        assert!(shorter["c"] > 0 && shorter["c"] < p["c"], "a similar query counts, less");
+        assert!(!u.points("notes", now).contains_key("c"));
+    }
+
+    #[test]
     fn non_ascii_names_match_case_insensitively() {
         let ix = index_of(&[(r"Users\me\Ériс.txt", false), (r"Users\me\Straße.doc", false)]);
         assert_eq!(names(&ix, "éri").len(), 1);
@@ -681,8 +897,8 @@ mod tests {
         let i = ix.nodes.iter().position(|n| n.parent != NO_PARENT && n.flags & F_DIR == 0).unwrap();
         ix.nodes[i].flags |= F_HIDDEN;
         assert!(names(&ix, "secret").is_empty());
-        let ctx = Context { visibility: Visibility { hidden: true, protected: false }, ..Default::default() };
-        assert_eq!(search_index(&ix, &Plan::parse("secret"), &ctx, &|| false).unwrap().len(), 1);
+        let c = Context { visibility: Visibility { hidden: true, protected: false }, ..Default::default() };
+        assert_eq!(search(&ix, "secret", &c).len(), 1);
     }
 
     #[test]
@@ -690,27 +906,32 @@ mod tests {
         let app = |n: &str| App { name: n.into(), id: n.into(), target: None };
         let list = vec![app("Visual Studio Code"), app("Calculator"), app("Steam"), app("Microsoft Teams")];
         let none = HashMap::new();
-        let top = |q: &str| search_apps(&list, &Plan::parse(q), &none).into_iter().map(|h| (h.name, h.score >= 0)).collect::<Vec<_>>();
-        assert_eq!(top("calc")[0], ("Calculator".into(), true));
-        assert_eq!(top("vsc")[0], ("Visual Studio Code".into(), true), "initials");
-        assert_eq!(top("code")[0], ("Visual Studio Code".into(), true), "word start");
-        let teams = top("tms");
-        assert_eq!(teams[0].0, "Microsoft Teams");
-        assert!(!teams[0].1, "fuzzy-only matches are marked weak");
-        let mut counts = HashMap::new();
-        counts.insert(app("Microsoft Teams").key(), 5);
-        let ranked: Vec<String> = search_apps(&list, &Plan::parse("te"), &counts).into_iter().map(|h| h.name).collect();
+        let top = |q: &str| search_apps(&list, &Plan::parse(q), &none);
+        assert_eq!(top("calc").0[0].name, "Calculator");
+        assert_eq!(top("vsc").0[0].name, "Visual Studio Code", "initials");
+        assert_eq!(top("code").0[0].name, "Visual Studio Code", "word start");
+        let (strong, weak) = top("tms");
+        assert!(strong.is_empty(), "fuzzy-only matches are marked weak");
+        assert_eq!(weak[0].name, "Microsoft Teams");
+        let mut points = HashMap::new();
+        points.insert(app("Microsoft Teams").key(), 500);
+        let ranked: Vec<String> = search_apps(&list, &Plan::parse("te"), &points).0.into_iter().map(|h| h.name).collect();
         assert_eq!(ranked[0], "Microsoft Teams", "often-launched apps rise");
     }
 
     #[test]
     fn highlights_matched_text() {
         let w = Plan::parse("rep").words;
-        let (_, _, r) = match_all("my-report.pdf", true, &w, false, None).unwrap();
+        let (_, _, r) = match_all("my-report.pdf", None, &w, false, None, true).unwrap();
         assert_eq!(r, vec![3..6]);
-        let (s, _, r) = match_all("Visual Studio Code", true, &Plan::parse("vsc").words, true, None).unwrap();
+        let (s, _, r) = match_all("Visual Studio Code", None, &Plan::parse("vsc").words, true, None, true).unwrap();
         assert_eq!(s, Strength::Fuzzy);
         assert_eq!(r, vec![0..1, 7..8, 14..15]);
+        // Scoring without highlights gives the same score.
+        let (s2, score2, r2) = match_all("Visual Studio Code", None, &Plan::parse("vsc").words, true, None, false).unwrap();
+        let (_, score, _) = match_all("Visual Studio Code", None, &Plan::parse("vsc").words, true, None, true).unwrap();
+        assert_eq!((s2, score2), (s, score));
+        assert!(r2.is_empty());
     }
 }
 
@@ -726,16 +947,17 @@ fn bench_real_index() {
     let index = RwLock::new(Index::default());
     let r = index.write().unwrap().add_root(&root);
     let t = Instant::now();
-    crate::index::crawl(&index, r, &root, &crate::index::Excludes::new(&[]), &AtomicBool::new(false), &AtomicUsize::new(0));
+    crate::index::crawl(&index, r, r, &root, &crate::index::Excludes::new(&[]), &AtomicBool::new(false), &AtomicUsize::new(0));
     let ix = index.read().unwrap();
-    println!("crawled {} entries in {:?}; names {} MB, nodes {} MB", ix.len(), t.elapsed(), ix.names.len() >> 20, (ix.nodes.len() * 16) >> 20);
+    println!("crawled {} entries ({} distinct names) in {:?}", ix.len(), ix.names.len(), t.elapsed());
     let ctx = Context { home: dirs::home_dir(), ..Default::default() };
+    let points = HashMap::new();
     for q in ["a", "report", "notes ext:txt", "chrome", r"src\main.rs", "dwnld"] {
         let t = Instant::now();
-        let hits = search_index(&ix, &Plan::parse(q), &ctx, &|| false).unwrap();
+        let hits = search_index(&ix, &Plan::parse(q), &ctx, &points, &|| false).unwrap();
         println!("{q:>14}: {:>3} hits in {:>8.1?}  first: {:?}", hits.len(), t.elapsed(), hits.first().map(|h| h.path.clone()));
     }
-    let file = std::env::temp_dir().join("ferrule-bench-index.bin");
+    let file = std::env::temp_dir().join("folio-bench-index.bin");
     let t = Instant::now();
     ix.save(&file).unwrap();
     let saved = t.elapsed();

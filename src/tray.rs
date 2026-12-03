@@ -5,7 +5,7 @@ use async_channel::Sender;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentEvent {
-    /// Tray click or "Open Ferrule".
+    /// Tray click or "Open Folio".
     Open,
     /// The hotkey or the tray's "Search" item.
     Search,
@@ -126,12 +126,12 @@ mod imp {
         let search: Vec<u16> = search.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open Ferrule"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open Folio"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_SEARCH, PCWSTR(search.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit Ferrule"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit Folio"));
             let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
             // Without this the menu doesn't close when clicking elsewhere.
             let _ = SetForegroundWindow(hwnd);
@@ -217,34 +217,37 @@ mod imp {
         }
     }
 
-    fn folder_icon() -> HICON {
-        let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+    /// The icon `build.rs` embeds as resource 1, at the notification area's size.
+    fn app_icon() -> HICON {
         unsafe {
-            if SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &mut info).is_ok() {
-                return info.hIcon;
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+            // Not LR_SHARED: that could hand back the large copy GPUI already loaded.
+            match LoadImageW(Some(instance.into()), PCWSTR(1 as _), IMAGE_ICON, w, h, LR_DEFAULTCOLOR) {
+                Ok(icon) => HICON(icon.0),
+                Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             }
-            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
         }
     }
 
     /// Starts the agent thread and shows the tray icon.
     pub fn start(events: Sender<AgentEvent>, tooltip: String) {
         std::thread::Builder::new()
-            .name("ferrule-agent".into())
+            .name("folio-agent".into())
             .spawn(move || unsafe {
                 let instance = GetModuleHandleW(None).unwrap_or_default();
-                let class = w!("FerruleAgent");
+                let class = w!("FolioAgent");
                 let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
                 RegisterClassW(&wc);
                 TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
                 // A hidden top-level window (not message-only) so it hears "TaskbarCreated".
                 let Ok(hwnd) = CreateWindowExW(
-                    WINDOW_EX_STYLE(0), class, w!("Ferrule"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None,
+                    WINDOW_EX_STYLE(0), class, w!("Folio"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None,
                 ) else {
-                    eprintln!("ferrule: couldn't create the tray window");
+                    eprintln!("folio: couldn't create the tray window");
                     return;
                 };
-                STATE.with(|s| *s.borrow_mut() = Some(State { events, tooltip, hotkey_label: String::new(), icon: folder_icon() }));
+                STATE.with(|s| *s.borrow_mut() = Some(State { events, tooltip, hotkey_label: String::new(), icon: app_icon() }));
                 AGENT.store(hwnd.0 as isize, Ordering::Release);
                 add_icon(hwnd);
                 let mut msg = MSG::default();
@@ -315,7 +318,7 @@ mod imp {
 
     const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 
-    /// Adds or removes Ferrule from the programs Windows starts at sign-in (it starts in the
+    /// Adds or removes Folio from the programs Windows starts at sign-in (it starts in the
     /// background, without a window).
     pub fn set_autostart(enabled: bool) -> Result<(), String> {
         use windows::Win32::System::Registry::*;
@@ -327,16 +330,16 @@ mod imp {
                 let err = RegSetKeyValueW(
                     HKEY_CURRENT_USER,
                     RUN_KEY,
-                    w!("Ferrule"),
+                    w!("Folio"),
                     REG_SZ.0,
                     Some(data.as_ptr() as *const c_void),
                     (data.len() * 2) as u32,
                 );
-                if err.is_err() { Err(format!("Couldn't add Ferrule to startup apps ({})", err.0)) } else { Ok(()) }
+                if err.is_err() { Err(format!("Couldn't add Folio to startup apps ({})", err.0)) } else { Ok(()) }
             } else {
-                let err = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Ferrule"));
+                let err = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Folio"));
                 if err.is_err() && err != ERROR_FILE_NOT_FOUND {
-                    Err(format!("Couldn't remove Ferrule from startup apps ({})", err.0))
+                    Err(format!("Couldn't remove Folio from startup apps ({})", err.0))
                 } else {
                     Ok(())
                 }

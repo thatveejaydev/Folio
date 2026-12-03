@@ -20,6 +20,7 @@ mod shell;
 mod tray;
 mod view;
 mod wic;
+mod volume;
 mod win;
 
 use std::path::PathBuf;
@@ -116,7 +117,7 @@ pub struct Resident {
     pub explorers: Vec<(AnyWindowHandle, WeakEntity<explorer::Explorer>)>,
     /// Why the global hotkey couldn't be registered, if it couldn't.
     pub hotkey_error: Option<String>,
-    /// This is the session's main Ferrule process (others forward to it), so it may own the
+    /// This is the session's main Folio process (others forward to it), so it may own the
     /// tray icon and hotkey.
     pub primary: bool,
 }
@@ -237,7 +238,7 @@ fn start_agent(cx: &mut App) {
         return;
     }
     let (tx, rx) = async_channel::unbounded::<AgentEvent>();
-    tray::start(tx, "Ferrule".into());
+    tray::start(tx, "Folio".into());
     apply_hotkey(cx);
     cx.spawn(async move |cx| {
         while let Ok(event) = rx.recv().await {
@@ -268,7 +269,7 @@ pub fn apply_background_prefs(cx: &mut App) {
         launcher::hide(cx);
     }
     if let Err(e) = tray::set_autostart(autostart) {
-        eprintln!("ferrule: {e}");
+        eprintln!("folio: {e}");
     }
 }
 
@@ -287,13 +288,13 @@ pub fn apply_hotkey(cx: &mut App) {
 fn update_tray_texts(cx: &App) {
     let label = hotkey::Hotkey::parse(&cx.global::<Prefs>().hotkey).map(|k| k.label()).unwrap_or_default();
     let tooltip = match &cx.global::<Resident>().hotkey_error {
-        None if !label.is_empty() => format!("Ferrule — {label} for Quickdraw"),
-        _ => "Ferrule — Quickdraw shortcut unavailable".to_string(),
+        None if !label.is_empty() => format!("Folio — {label} for Quickdraw"),
+        _ => "Folio — Quickdraw shortcut unavailable".to_string(),
     };
     tray::set_texts(tooltip, label);
 }
 
-/// A launch handed over by another `ferrule.exe`.
+/// A launch handed over by another `folio.exe`.
 fn on_forwarded(req: Request, cx: &mut App) {
     if req.has_flag("--search") {
         on_agent_event(AgentEvent::Search, cx);
@@ -312,7 +313,7 @@ fn on_forwarded(req: Request, cx: &mut App) {
     open_default_window(cx);
 }
 
-/// Command line: `ferrule [PATH]`. A folder opens in that folder; a file opens its folder
+/// Command line: `folio [PATH]`. A folder opens in that folder; a file opens its folder
 /// with the file selected. Relative paths and %VARIABLES% are resolved.
 fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, bool) {
     if let Some(arg) = req.target() {
@@ -328,7 +329,7 @@ fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, b
                 return (Location::Dir(parent.to_path_buf()), Some(path), true);
             }
         }
-        eprintln!("ferrule: \"{arg}\" was not found; opening the default location");
+        eprintln!("folio: \"{arg}\" was not found; opening the default location");
     }
     (prefs.startup_location(), None, false)
 }
@@ -336,7 +337,7 @@ fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, b
 fn main() {
     win::init_process();
     let req = Request::current();
-    // Hand the launch to an already running Ferrule (unless asked to run separately).
+    // Hand the launch to an already running Folio (unless asked to run separately).
     let listener = if req.has_flag("--standalone") {
         None
     } else {

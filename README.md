@@ -1,4 +1,4 @@
-# Ferrule (working name)
+# Folio
 
 A Windows file explorer in Rust, built on GPUI (`gpui-pre`) + gpui-component via `gpui-kit` 0.12.
 
@@ -6,18 +6,18 @@ A Windows file explorer in Rust, built on GPUI (`gpui-pre`) + gpui-component via
 
     cargo run                      # debug
     cargo run --release            # optimized, no console window
-    ferrule.exe "D:\Projects"      # open a folder
-    ferrule.exe "%USERPROFILE%\notes.txt"   # open its folder with the file selected
-    ferrule.exe \\nas              # list a server's shared folders
+    folio.exe "D:\Projects"        # open a folder
+    folio.exe "%USERPROFILE%\notes.txt"     # open its folder with the file selected
+    folio.exe \\nas                # list a server's shared folders
 
-A Windows shortcut to `ferrule.exe` with a folder as its argument opens that folder.
+A Windows shortcut to `folio.exe` with a folder as its argument opens that folder.
 
-Build output goes to `C:/Users/omiso/.cargo-targets/ferrule` (see `.cargo/config.toml`) to keep it out of the
-OneDrive-synced Desktop. This folder has a rustup override to `1.100.1-x86_64-pc-windows-gnu` (GPUI needs
+Build output goes to `C:/Users/omiso/.cargo-targets/folio` (see `.cargo/config.toml`) outside the
+source tree. This folder has a rustup override to `1.100.1-x86_64-pc-windows-gnu` (GPUI needs
 Rust >= 1.100; no MSVC Build Tools are installed).
 
-Settings live in `%APPDATA%\Ferrule\settings.json` (override the folder with `FERRULE_CONFIG_DIR`).
-Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
+Settings live in `%APPDATA%\Folio\settings.json` (override the folder with `FOLIO_CONFIG_DIR`).
+Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 
 ## Features
 
@@ -53,7 +53,7 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   The sidebar's **Recycle Bin** lists your deleted items (original location, date deleted) with Restore and
   Delete permanently. Restoring never overwrites: if something has taken the original name, it says so.
 - Shift+Delete asks for confirmation before deleting permanently (Cancel is the default button).
-- Locations without a Recycle Bin (network shares, removable drives) are never silently deleted: Ferrule
+- Locations without a Recycle Bin (network shares, removable drives) are never silently deleted: Folio
   explains that and asks before deleting permanently. If Windows can't recycle an item for another reason
   (e.g. too large), Windows' own warning appears.
 
@@ -97,30 +97,35 @@ Set `FERRULE_DEBUG=1` to log drag-and-drop diagnostics to stderr.
   returns to the same results, selection and scroll without searching again.
 
 **Quickdraw (Alt+Space)**
-- Ferrule keeps running in the notification area (tray icon: Open, Search, Settings, Quit) so a global
-  shortcut opens Quickdraw, a search palette, from anywhere. Launching `ferrule.exe` again hands its folder to the running
+- Folio keeps running in the notification area (tray icon: Open, Search, Settings, Quit) so a global
+  shortcut opens Quickdraw, a search palette, from anywhere. Launching `folio.exe` again hands its folder to the running
   instance; `--background` starts without a window, `--search` opens the palette, `--standalone` runs a
   separate process without tray or shortcut. Settings: keep running in the background, start with Windows,
   the shortcut (Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space, Alt+`, or any `hotkey` in settings.json).
 - Finds files and folders on every fixed drive plus Start-menu apps (desktop and Store). Ranking: exact name,
   name without extension, prefix, start of a word, anywhere, then fuzzy letters (`vsc` → Visual Studio Code);
-  apps you launch often and items in your profile rise; caches, `node_modules`, `.git` and system folders sink.
-  The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and `proj
-eadme` constrains
-  parent folders. An empty query lists recent launches.
-- Enter opens (folders open in Ferrule), Ctrl+Enter shows the item in Ferrule, Ctrl+Shift+Enter runs as
+  what you opened from Quickdraw rises (recent use counts more and fades over weeks; what you picked for the
+  same or a similar query rises most), and so do items in your profile; caches, `node_modules`, `.git` and
+  system folders sink. The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and
+  `proj\readme` constrains parent folders. Filters and ranking apply to every match before the best are
+  kept, so a filter never hides a result. An empty query lists recent launches.
+- Enter opens (folders open in Folio), Ctrl+Enter shows the item in Folio, Ctrl+Shift+Enter runs as
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
-  right-click shows the Windows menu; drag a result into other apps.
-- The index (`%LOCALAPPDATA%\Ferrule\index.bin`, about 40 bytes per item) loads instantly at start, is
-  rescanned at background priority and kept current by watching each drive. Drives to index, "Exclude from
-  Quickdraw" (folder background menu) and "Quickdraw: re-index now" are in Settings.
+  right-click shows the Windows menu; drag a result into other apps. A key pressed before the results for
+  the latest typing arrive waits for them (it never opens a result of the previous query).
+- The index (`%LOCALAPPDATA%\Folio\index.bin`, about 30 bytes per item; each distinct name is stored
+  once) loads at start and is kept current by watching each drive. On NTFS it also records the drive's
+  change-journal position (read without administrator rights), so the next start lists again only the
+  folders that changed meanwhile; other drives, a lost journal position or changed drives / exclusions
+  mean a full rescan at background priority. Drives to index, "Exclude from Quickdraw" (folder background
+  menu) and "Quickdraw: re-index now" are in Settings.
 
 **Drag and drop**
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"
   (same drive moves, other drives copy; Ctrl forces copy, Shift forces move).
 - Drag files out of the window into Explorer, the desktop or other apps (native shell drag).
-- Drop files from Explorer or other apps onto Ferrule. These always copy, so the shell's "+ Copy" cursor
-  badge, Ferrule's label and the result agree (use Cut/Paste to move from other apps).
+- Drop files from Explorer or other apps onto Folio. These always copy, so the shell's "+ Copy" cursor
+  badge, Folio's label and the result agree (use Cut/Paste to move from other apps).
 
 **Views and icons**
 - Details, List, Small / Medium / Large icons: Ctrl+mouse wheel over the files (touchpads too), Ctrl+= / Ctrl+-,
@@ -138,7 +143,8 @@ eadme` constrains
   repeat, start muted, volume, the playback-bar delay, full screen and a remembered size.
   Hover over the top or bottom edge for the corresponding controls, or use Tab to focus them.
   Use Left/Right to seek and Up/Down to browse the current list. Enter opens
-  the item, and Space or Esc closes Peek and stops playback.
+  the item, and Space or Esc closes Peek and stops playback. Selecting another single item in the same
+  folder while Peek is open shows it in Peek; selecting several items, none, or another folder closes it.
   Page Up/Page Down scrolls text.
 - Preview pane (Alt+P: images, text, shell thumbnails) and Details pane (Alt+Shift+P).
 - Theme: System / Light / Dark (View menu).
@@ -177,7 +183,7 @@ eadme` constrains
 
 - Drops from other apps can't move (GPUI always reports "Copy" to the drag source).
 - The window doesn't repaint while a drag is outside it.
-- Ferrule's Recycle Bin view reads your bin on fixed drives (the same items Windows shows); use "Windows
+- Folio's Recycle Bin view reads your bin on fixed drives (the same items Windows shows); use "Windows
   Recycle Bin" for anything else.
 - List view is a single compact column (not Explorer's column-wrapping List).
 - Accessibility roles, names and announcements are implemented but haven't been checked with Narrator/NVDA.
@@ -201,6 +207,8 @@ eadme` constrains
 - `src/apps.rs` – Start-menu apps
 - `src/search.rs` – matching and ranking
 - `src/launcher.rs` – Quickdraw, the search palette window
+- `build.rs` – embeds `assets/ferrule-open-fit.ico` as the application icon (exe, windows, tray); needs
+  `windres` from MinGW-w64 on `PATH` (or set `WINDRES`)
 
 `cargo test` runs the unit tests (filesystem rules, the operation engine with temp fixtures, Windows
 clipboard-format data objects, drives, transfer undo, settings migration, native icons / shortcuts).

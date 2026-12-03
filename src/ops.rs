@@ -250,7 +250,7 @@ pub fn start_undo(effects: Vec<Effect>) -> Operation {
 
 fn recycle_for_undo(p: &Path) -> Result<(), String> {
     if !win::recycle_supported(p) {
-        return Err("This location has no Recycle Bin, so Ferrule won't delete the copy automatically. Delete it yourself if you don't need it.".into());
+        return Err("This location has no Recycle Bin, so Folio won't delete the copy automatically. Delete it yourself if you don't need it.".into());
     }
     win::recycle(p)
 }
@@ -544,7 +544,7 @@ fn transfer(kind: Kind, source: &Path, dest: &Path, more: bool, ctx: &mut Ctx) -
                 if is_link(&tmd) {
                     return (
                         Some(target),
-                        Outcome::Failed("The existing item is a link or junction; Ferrule won't replace or write through it.".into()),
+                        Outcome::Failed("The existing item is a link or junction; Folio won't replace or write through it.".into()),
                     );
                 }
                 if src_is_dir != target_is_dir {
@@ -777,7 +777,7 @@ fn merge_children(
 fn staging_path(dst: &Path) -> PathBuf {
     let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = STAGING.fetch_add(1, Ordering::Relaxed);
-    dst.with_file_name(format!("~{name}.{}-{n}.ferrule-partial", std::process::id()))
+    dst.with_file_name(format!("~{name}.{}-{n}.folio-partial", std::process::id()))
 }
 
 /// Copies a file to a staging file beside `dst`, then publishes it with one rename.
@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     fn no_staging_files(dir: &Path) -> bool {
-        walk(dir).iter().all(|p| !p.to_string_lossy().ends_with(".ferrule-partial"))
+        walk(dir).iter().all(|p| !p.to_string_lossy().ends_with(".folio-partial"))
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

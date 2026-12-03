@@ -321,7 +321,7 @@ mod imp {
     pub fn create_shortcut(target: &Path, link: &Path) -> Result<(), String> {
         crate::win::com_init_thread();
         let name = link.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let staging = link.with_file_name(format!("~{name}.{}.ferrule-partial", std::process::id()));
+        let staging = link.with_file_name(format!("~{name}.{}.folio-partial", std::process::id()));
         let result = (|| -> windows::core::Result<()> {
             unsafe {
                 let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -408,7 +408,7 @@ mod imp {
     unsafe fn owner_window(x: i32, y: i32) -> Option<HWND> {
         unsafe {
             let inst = GetModuleHandleW(None).ok()?;
-            let class = w!("FerruleShellMenuOwner");
+            let class = w!("FolioShellMenuOwner");
             let wc = WNDCLASSW { lpfnWndProc: Some(owner_proc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
             RegisterClassW(&wc); // fails harmlessly if already registered
             CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, x, y, 1, 1, None, None, Some(inst.into()), None).ok()
@@ -475,7 +475,7 @@ mod imp {
 
     /// Shows Windows' own context menu (with shell extensions: Send to, archive tools, …)
     /// at screen position `(x, y)` on a dedicated STA thread, and runs the chosen command
-    /// there. `done` receives `Ok(Some(verb))` for a command Ferrule should handle itself
+    /// there. `done` receives `Ok(Some(verb))` for a command Folio should handle itself
     /// (currently "rename"), `Ok(None)` otherwise, or an explanation on failure.
     pub fn show_shell_menu(target: MenuTarget, x: i32, y: i32, extended: bool, done: impl FnOnce(Result<Option<String>, String>) + Send + 'static) {
         std::thread::spawn(move || unsafe {
@@ -770,7 +770,7 @@ mod tests {
         let before = std::fs::read(&link).unwrap();
         assert!(create_shortcut(&dir.0.join("other.txt"), &link).is_err(), "never overwrites");
         assert_eq!(std::fs::read(&link).unwrap(), before);
-        assert!(std::fs::read_dir(&dir.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".ferrule-partial")));
+        assert!(std::fs::read_dir(&dir.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".folio-partial")));
     }
 
     /// Recycles a temp file for real and restores it; run with `--ignored`.

@@ -20,7 +20,7 @@ use crate::win;
 use crate::{icons, media, pdf, preview, shell, wic};
 
 actions!(
-    ferrule,
+    folio,
     [
         NewTab, CloseTab, NextTab, PrevTab, Back, Forward, Up, Refresh, EditPath, ToggleHidden, ToggleProtected,
         NewWindow, NewFolder, Paste, FocusFilter, FocusList, OpenSelected, SelectNext, SelectPrev, ExtendNext,
@@ -804,7 +804,7 @@ pub struct DropHint {
     pub position: Point<Pixels>,
 }
 
-/// Items dragged inside Ferrule.
+/// Items dragged inside Folio.
 #[derive(Clone)]
 pub struct DraggedItems {
     pub paths: Vec<PathBuf>,
@@ -4522,7 +4522,7 @@ impl Explorer {
                 Ok(md) => Ok(md.is_dir()),
                 Err(e) => Err(match e.kind() {
                     std::io::ErrorKind::NotFound => {
-                        format!("Ferrule can't find \"{}\". Check the spelling and try again.", path.display())
+                        format!("Folio can't find \"{}\". Check the spelling and try again.", path.display())
                     }
                     std::io::ErrorKind::PermissionDenied => format!("Access to \"{}\" was denied.", path.display()),
                     _ => format!("Can't open \"{}\": {}", path.display(), e),
@@ -5220,9 +5220,9 @@ impl Explorer {
         let (ctrl, shift) = win::modifier_keys();
         let same_volume = sources.iter().all(|s| fs::volume_root(s) == fs::volume_root(dest));
         // Drops from other apps default to Copy: GPUI always reports "Copy" to the source's
-        // drag cursor, so this keeps the shell's cursor badge and Ferrule's hint in agreement.
+        // drag cursor, so this keeps the shell's cursor badge and Folio's hint in agreement.
         // Drops from other apps always copy: GPUI reports "Copy" to the source's drag
-        // cursor, so the shell badge, Ferrule's hint and the result always agree.
+        // cursor, so the shell badge, Folio's hint and the result always agree.
         let kind = if ctrl || external {
             Kind::Copy
         } else if shift || same_volume {
@@ -5273,7 +5273,7 @@ impl Explorer {
     }
 
     pub fn drop_on(&mut self, sources: Vec<PathBuf>, dest: PathBuf, external: bool, cx: &mut Context<Self>) {
-        if std::env::var_os("FERRULE_DEBUG").is_some() {
+        if std::env::var_os("FOLIO_DEBUG").is_some() {
             eprintln!("drop {sources:?} -> {dest:?} external={external}");
         }
         self.drop_hint = None;
@@ -5815,7 +5815,7 @@ impl Explorer {
     /// Opens the list of a Settings drop-down under it.
     pub fn open_settings_combo(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let (label, items) = match key {
-            "startup" => ("Open Ferrule to", self.startup_choices(cx)),
+            "startup" => ("Open Folio to", self.startup_choices(cx)),
             "new-tab" => ("New tabs open to", self.new_tab_choices(cx)),
             "theme" => ("App theme", self.theme_choices(cx)),
             "hotkey" => ("Quickdraw shortcut", self.hotkey_choices(cx)),
@@ -5912,7 +5912,7 @@ impl Explorer {
         let owner = win::native_window_id(window);
         let p = cx.global::<Prefs>();
         let (title, initial) = match which {
-            FolderSetting::Startup => ("Choose the folder Ferrule opens to", match &p.startup {
+            FolderSetting::Startup => ("Choose the folder Folio opens to", match &p.startup {
                 Startup::Folder(f) => Some(f.clone()),
                 _ => None,
             }),
@@ -5978,7 +5978,7 @@ impl Explorer {
     }
 
     pub fn reindex(&mut self, cx: &mut Context<Self>) {
-        crate::launcher::restart(cx);
+        crate::launcher::reindex(cx);
         self.announce("Re-indexing");
         cx.notify();
     }
@@ -6420,7 +6420,7 @@ const TEXT_EXTS: [&str; 41] = [
 pub const PREVIEW_IMAGE_MAX: u64 = 40 * 1024 * 1024;
 /// Bytes of delimited text parsed into a table.
 const PREVIEW_TABLE_MAX: usize = 4 * 1024 * 1024;
-const PREVIEW_OFFLINE: &str = "This file is online-only or offline. Ferrule doesn't download it just to preview it.";
+const PREVIEW_OFFLINE: &str = "This file is online-only or offline. Folio doesn't download it just to preview it.";
 
 fn is_raw_ext(ext: &str) -> bool {
     WIC_EXTS[8..].contains(&ext)

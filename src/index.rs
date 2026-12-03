@@ -1,23 +1,27 @@
 //! The system-wide file index behind the search palette.
 //!
-//! Every file and folder on the indexed drives is one [`Node`]: a name in a shared UTF-8
-//! arena, a link to its parent folder, a few attribute flags and the modified time. Full
-//! paths are rebuilt from parent links, so 2 million entries take roughly 70 MB.
+//! Every file and folder on the indexed drives is one [`Node`]: a name, a link to its parent
+//! folder, a few attribute flags and the modified time. Names are stored once each in a
+//! [`Names`] table (most names repeat: `index.js`, `README.md`, …), so search matches each
+//! distinct name once per keystroke, and full paths are rebuilt from parent links.
 //!
 //! The index is crawled in parallel at background I/O priority, saved to
-//! `%LOCALAPPDATA%\Ferrule\index.bin` so search works immediately on the next start, and
+//! `%LOCALAPPDATA%\Folio\index.bin` so search works immediately on the next start, and
 //! kept current by a recursive change watcher on each root: changed folders are re-read and
-//! reconciled with what the index has.
+//! reconciled with what the index has. On NTFS, the saved index also records each volume's
+//! change-journal position, so a start lists again only the folders that changed while
+//! Folio wasn't running instead of walking whole drives.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::fs::{ATTR_HIDDEN, ATTR_REPARSE, ATTR_SYSTEM};
+use crate::volume;
 
 pub const F_DIR: u16 = 1;
 pub const F_HIDDEN: u16 = 2;
@@ -30,12 +34,37 @@ pub const F_LINK: u16 = 32;
 
 pub const NO_PARENT: u32 = u32::MAX;
 
+/// A fast hasher for the index's internal tables (keys are small integers and hashes; no
+/// untrusted input), after rustc's FxHash.
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(b));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Fx>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
-    /// Offset of the name in [`Index::names`].
+    /// The name's ID in [`Index::names`].
     pub name: u32,
     pub parent: u32,
-    pub len: u16,
     pub flags: u16,
     /// Last modified, seconds since 1970 (0 = unknown).
     pub mtime: u32,
@@ -50,27 +79,178 @@ impl Node {
     }
 }
 
+// ---- names ----------------------------------------------------------------------------
+
+/// Folder names whose contents are rarely what someone is looking for, with how far search
+/// pushes their contents down.
+const NOISY: &[(&str, i32)] = &[
+    ("node_modules", 300),
+    (".git", 300),
+    ("$recycle.bin", 300),
+    ("site-packages", 200),
+    ("__pycache__", 250),
+    (".cache", 200),
+    ("cache", 120),
+    ("temp", 150),
+    ("tmp", 120),
+    ("appdata", 150),
+    ("windows", 200),
+    ("programdata", 150),
+    ("target", 120),
+    (".cargo", 150),
+    (".rustup", 200),
+    ("winsxs", 300),
+];
+
+/// How much being inside a folder of this name pushes results down.
+pub fn noise_of(name: &str) -> i32 {
+    if name.len() > 13 && !name.starts_with('.') {
+        return 0;
+    }
+    match NOISY.iter().find(|(k, _)| name.eq_ignore_ascii_case(k)) {
+        Some((_, p)) => *p,
+        // Tool and config folders (.vscode, .cargo, …).
+        None if name.starts_with('.') => 120,
+        None => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NameEntry {
+    off: u32,
+    len: u16,
+    /// For non-ASCII names, the length of the lower-case copy stored right after the name
+    /// (0 for ASCII names, which are compared case-insensitively in place).
+    low_len: u16,
+}
+
+/// Each distinct name once, in a UTF-8 arena.
+#[derive(Default)]
+pub struct Names {
+    bytes: Vec<u8>,
+    entries: Vec<NameEntry>,
+    /// [`noise_of`] for each name, in tens.
+    noise: Vec<u8>,
+    /// Exact-name hash → ID (collisions just store the name twice).
+    lookup: FxMap<u64, u32>,
+}
+
+fn exact_hash(name: &[u8]) -> u64 {
+    let mut h = Fx::default();
+    h.write(name);
+    h.write_u64(name.len() as u64);
+    h.finish()
+}
+
+impl Names {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn get(&self, id: u32) -> &str {
+        let e = self.entries[id as usize];
+        // Names are only ever written from &str (cut at char boundaries).
+        std::str::from_utf8(&self.bytes[e.off as usize..e.off as usize + e.len as usize]).unwrap_or("")
+    }
+
+    /// The lower-case name, for non-ASCII names only.
+    pub fn folded(&self, id: u32) -> Option<&str> {
+        let e = self.entries[id as usize];
+        if e.low_len == 0 {
+            return None;
+        }
+        let start = e.off as usize + e.len as usize;
+        std::str::from_utf8(&self.bytes[start..start + e.low_len as usize]).ok()
+    }
+
+    /// Search penalty for results inside a folder with this name.
+    pub fn noise(&self, id: u32) -> i32 {
+        self.noise[id as usize] as i32 * 10
+    }
+
+    fn push(&mut self, name: &str) -> u32 {
+        // Windows names are at most 255 UTF-16 units (765 bytes); keep u16 safe anyway.
+        let cut = |s: &str| {
+            let mut end = s.len().min(u16::MAX as usize);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        };
+        let name = &name[..cut(name)];
+        let off = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(name.as_bytes());
+        let mut low_len = 0;
+        if !name.is_ascii() {
+            let low = name.to_lowercase();
+            let low = &low[..cut(&low)];
+            self.bytes.extend_from_slice(low.as_bytes());
+            low_len = low.len() as u16;
+        }
+        let id = self.entries.len() as u32;
+        self.entries.push(NameEntry { off, len: name.len() as u16, low_len });
+        self.noise.push((noise_of(name) / 10).min(255) as u8);
+        id
+    }
+
+    pub fn intern(&mut self, name: &str) -> u32 {
+        let h = exact_hash(name.as_bytes());
+        if let Some(&id) = self.lookup.get(&h) {
+            if self.get(id) == name {
+                return id;
+            }
+            return self.push(name);
+        }
+        let id = self.push(name);
+        self.lookup.insert(h, id);
+        id
+    }
+}
+
+// ---- the index ------------------------------------------------------------------------
+
+/// A root's change-journal position (NTFS), saved with the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub root: u32,
+    pub journal: u64,
+    pub next: i64,
+}
+
 #[derive(Default)]
 pub struct Index {
-    pub names: Vec<u8>,
+    pub names: Names,
     pub nodes: Vec<Node>,
     /// Folders by (parent, hash of lower-case name), for resolving paths from change events.
-    dirs: HashMap<(u32, u64), u32>,
+    dirs: FxMap<(u32, u64), u32>,
+    /// Each folder's children: the contiguous run written when it was listed, plus any added
+    /// later.
+    runs: FxMap<u32, (u32, u32)>,
+    extra: FxMap<u32, Vec<u32>>,
+    roots: Vec<u32>,
+    /// Folders by (root, file ID), for the change journal (which names folders by ID).
+    ids: FxMap<(u32, u64), u32>,
+    pub marks: Vec<Mark>,
+    /// Identifies the roots and exclusions the index was built with.
+    pub scope: u64,
     pub deleted: usize,
 }
 
 fn name_hash(name: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
     if name.is_ascii() {
-        for b in name.bytes() {
-            b.to_ascii_lowercase().hash(&mut h);
+        let mut h = Fx::default();
+        for chunk in name.as_bytes().chunks(8) {
+            let mut b = [0u8; 8];
+            for (d, s) in b.iter_mut().zip(chunk) {
+                *d = s.to_ascii_lowercase();
+            }
+            h.write_u64(u64::from_le_bytes(b));
         }
+        h.write_u64(name.len() as u64);
+        h.finish()
     } else {
-        for b in name.to_lowercase().bytes() {
-            b.hash(&mut h);
-        }
+        exact_hash(name.to_lowercase().as_bytes())
     }
-    h.finish()
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -97,11 +277,7 @@ pub fn flags_from_attrs(attrs: u32, is_dir: bool, name: &str) -> u16 {
     f
 }
 
-fn mtime_secs(t: Option<SystemTime>) -> u32 {
-    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs().min(u32::MAX as u64) as u32).unwrap_or(0)
-}
-
-/// Path components after the root, lower-cased for comparison.
+/// Path components after the root.
 fn components_after<'a>(path: &'a Path, root: &Path) -> Option<Vec<&'a str>> {
     let mut p = path.components();
     for rc in root.components() {
@@ -121,9 +297,7 @@ impl Index {
     }
 
     pub fn name(&self, i: u32) -> &str {
-        let n = &self.nodes[i as usize];
-        // Names are only ever written from &str.
-        std::str::from_utf8(&self.names[n.name as usize..n.name as usize + n.len as usize]).unwrap_or("")
+        self.names.get(self.nodes[i as usize].name)
     }
 
     pub fn path(&self, i: u32) -> PathBuf {
@@ -148,24 +322,33 @@ impl Index {
         }
     }
 
-    fn push_name(&mut self, name: &str) -> (u32, u16) {
-        // Windows names are at most 255 UTF-16 units, so 765 bytes; keep u16 safe anyway.
-        let mut end = name.len().min(u16::MAX as usize);
-        while !name.is_char_boundary(end) {
-            end -= 1;
+    /// Records node `i` in the lookup tables (it is already in `nodes`).
+    fn link(&mut self, i: u32) {
+        let n = self.nodes[i as usize];
+        if n.parent == NO_PARENT {
+            if !n.is_deleted() {
+                self.roots.push(i);
+            }
+            return;
         }
-        let off = self.names.len() as u32;
-        self.names.extend_from_slice(&name.as_bytes()[..end]);
-        (off, end as u16)
+        match self.runs.get_mut(&n.parent) {
+            Some(run) if run.0 + run.1 == i => run.1 += 1,
+            Some(_) => self.extra.entry(n.parent).or_default().push(i),
+            None => {
+                self.runs.insert(n.parent, (i, 1));
+            }
+        }
+        if n.is_dir() && !n.is_deleted() {
+            let h = name_hash(self.name(i));
+            self.dirs.insert((n.parent, h), i);
+        }
     }
 
     pub fn add(&mut self, parent: u32, name: &str, flags: u16, mtime: u32) -> u32 {
-        let (off, len) = self.push_name(name);
+        let name = self.names.intern(name);
         let i = self.nodes.len() as u32;
-        self.nodes.push(Node { name: off, parent, len, flags, mtime });
-        if flags & F_DIR != 0 {
-            self.dirs.insert((parent, name_hash(name)), i);
-        }
+        self.nodes.push(Node { name, parent, flags, mtime });
+        self.link(i);
         i
     }
 
@@ -178,30 +361,58 @@ impl Index {
     }
 
     pub fn roots(&self) -> Vec<u32> {
-        (0..self.nodes.len() as u32).filter(|&i| self.nodes[i as usize].parent == NO_PARENT && !self.nodes[i as usize].is_deleted()).collect()
+        self.roots.iter().copied().filter(|&r| !self.nodes[r as usize].is_deleted()).collect()
     }
 
-    fn root_of(&self, root: &Path) -> Option<u32> {
+    pub fn root_of(&self, root: &Path) -> Option<u32> {
         self.roots().into_iter().find(|&r| crate::fs::same_path_lexical(Path::new(self.name(r)), root))
+    }
+
+    /// The root above node `i`.
+    pub fn root_above(&self, mut i: u32) -> u32 {
+        while self.nodes[i as usize].parent != NO_PARENT {
+            i = self.nodes[i as usize].parent;
+        }
+        i
+    }
+
+    /// Remembers a folder's file ID (for the change journal).
+    pub fn set_id(&mut self, root: u32, id: u64, node: u32) {
+        if id != 0 {
+            self.ids.insert((root, id), node);
+        }
+    }
+
+    /// The live folder with file ID `id` under `root`.
+    pub fn by_id(&self, root: u32, id: u64) -> Option<u32> {
+        self.ids.get(&(root, id)).copied().filter(|&i| !self.nodes[i as usize].is_deleted())
+    }
+
+    /// Live children of a folder.
+    pub fn children(&self, dir: u32) -> impl Iterator<Item = u32> + '_ {
+        let run = self.runs.get(&dir).map_or(0..0, |&(s, n)| s..s + n);
+        let extra = self.extra.get(&dir).map(|v| v.as_slice()).unwrap_or(&[]);
+        run.chain(extra.iter().copied()).filter(move |&c| {
+            let n = &self.nodes[c as usize];
+            n.parent == dir && !n.is_deleted()
+        })
     }
 
     /// The live child folder `name` of `parent`.
     fn child_dir(&self, parent: u32, name: &str) -> Option<u32> {
-        let hit = self.dirs.get(&(parent, name_hash(name))).copied();
-        if let Some(i) = hit {
-            let n = &self.nodes[i as usize];
-            if !n.is_deleted() && n.parent == parent && same_name(self.name(i), name) {
-                return Some(i);
-            }
-        }
-        None
+        let i = self.dirs.get(&(parent, name_hash(name))).copied()?;
+        let n = &self.nodes[i as usize];
+        (!n.is_deleted() && n.parent == parent && same_name(self.name(i), name)).then_some(i)
     }
 
     /// The node of an indexed folder, from its full path.
     pub fn lookup_dir(&self, path: &Path) -> Option<u32> {
         // The deepest root that contains the path (roots may be nested in tests).
         let mut best: Option<(u32, Vec<&str>)> = None;
-        for r in self.roots() {
+        for &r in &self.roots {
+            if self.nodes[r as usize].is_deleted() {
+                continue;
+            }
             if let Some(rest) = components_after(path, Path::new(self.name(r))) {
                 if best.as_ref().is_none_or(|(_, b)| rest.len() < b.len()) {
                     best = Some((r, rest));
@@ -217,35 +428,38 @@ impl Index {
 
     /// Marks nodes deleted, along with everything inside deleted folders.
     pub fn delete(&mut self, gone: &[u32]) {
-        if gone.is_empty() {
-            return;
-        }
-        let mut any_dir = false;
-        for &i in gone {
-            let n = &mut self.nodes[i as usize];
-            if !n.is_deleted() {
-                n.flags |= F_DELETED;
-                self.deleted += 1;
-                any_dir |= n.is_dir();
+        let mut stack: Vec<u32> = gone.to_vec();
+        while let Some(i) = stack.pop() {
+            if self.nodes[i as usize].is_deleted() {
+                continue;
             }
-        }
-        if !any_dir {
-            return;
-        }
-        // Children always come after their parent, so one forward pass covers subtrees.
-        let first = *gone.iter().min().unwrap_or(&0) as usize;
-        for i in first..self.nodes.len() {
-            let p = self.nodes[i].parent;
-            if p != NO_PARENT && self.nodes[p as usize].is_deleted() && !self.nodes[i].is_deleted() {
-                self.nodes[i].flags |= F_DELETED;
-                self.deleted += 1;
+            let is_dir = self.nodes[i as usize].is_dir();
+            if is_dir {
+                stack.extend(self.children(i));
             }
+            self.nodes[i as usize].flags |= F_DELETED;
+            self.deleted += 1;
         }
     }
 
-    /// Drops deleted nodes and their names (after many changes).
+    /// Rebuilds the lookup tables from `nodes` (after loading).
+    fn relink(&mut self) {
+        self.dirs.clear();
+        self.runs.clear();
+        self.extra.clear();
+        self.roots.clear();
+        self.deleted = 0;
+        for i in 0..self.nodes.len() as u32 {
+            if self.nodes[i as usize].is_deleted() {
+                self.deleted += 1;
+            }
+            self.link(i);
+        }
+    }
+
+    /// Drops deleted nodes and unused names (after many changes).
     pub fn compact(&mut self) {
-        let mut out = Index::default();
+        let mut out = Index { scope: self.scope, ..Index::default() };
         let mut map = vec![NO_PARENT; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
             if n.is_deleted() || (n.parent != NO_PARENT && map[n.parent as usize] == NO_PARENT) {
@@ -254,26 +468,45 @@ impl Index {
             let parent = if n.parent == NO_PARENT { NO_PARENT } else { map[n.parent as usize] };
             map[i] = out.add(parent, self.name(i as u32), n.flags, n.mtime);
         }
-        *self = out;
-    }
-
-    /// Live children of each folder in `dirs` (one pass over the index).
-    fn children_of(&self, dirs: &HashSet<u32>) -> HashMap<u32, Vec<u32>> {
-        let mut out: HashMap<u32, Vec<u32>> = dirs.iter().map(|&d| (d, Vec::new())).collect();
-        for (i, n) in self.nodes.iter().enumerate() {
-            if !n.is_deleted() {
-                if let Some(v) = out.get_mut(&n.parent) {
-                    v.push(i as u32);
+        for (&(root, id), &node) in &self.ids {
+            if let (Some(&r), Some(&n)) = (map.get(root as usize), map.get(node as usize)) {
+                if r != NO_PARENT && n != NO_PARENT {
+                    out.ids.insert((r, id), n);
                 }
             }
         }
-        out
+        out.marks = self.marks.iter().filter_map(|m| (map[m.root as usize] != NO_PARENT).then(|| Mark { root: map[m.root as usize], ..*m })).collect();
+        *self = out;
+    }
+
+    /// Replaces everything under `root` with what `fresh` holds under `fresh_root`.
+    pub fn replace_subtree(&mut self, root: u32, fresh: &Index, fresh_root: u32) {
+        let old: Vec<u32> = self.children(root).collect();
+        self.delete(&old);
+        self.ids.retain(|&(r, _), _| r != root);
+        let mut map = vec![NO_PARENT; fresh.nodes.len()];
+        map[fresh_root as usize] = root;
+        for (i, n) in fresh.nodes.iter().enumerate() {
+            if i as u32 == fresh_root || n.is_deleted() || n.parent == NO_PARENT {
+                continue;
+            }
+            let parent = map[n.parent as usize];
+            if parent == NO_PARENT {
+                continue;
+            }
+            map[i] = self.add(parent, fresh.name(i as u32), n.flags, n.mtime);
+        }
+        for (&(r, id), &node) in &fresh.ids {
+            if r == fresh_root && map[node as usize] != NO_PARENT {
+                self.ids.insert((root, id), map[node as usize]);
+            }
+        }
     }
 
     // ---- persistence --------------------------------------------------------------------
 
     const MAGIC: &'static [u8; 4] = b"FRIX";
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -281,75 +514,118 @@ impl Index {
         }
         let tmp = path.with_extension("bin.tmp");
         {
-            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
             w.write_all(Self::MAGIC)?;
             w.write_all(&Self::VERSION.to_le_bytes())?;
-            let live: Vec<(usize, &Node)> = self.nodes.iter().enumerate().collect();
-            w.write_all(&(live.len() as u32).to_le_bytes())?;
-            w.write_all(&(self.names.len() as u64).to_le_bytes())?;
-            for (_, n) in &live {
+            w.write_all(&self.scope.to_le_bytes())?;
+            // Names: all lengths, then all bytes.
+            w.write_all(&(self.names.len() as u32).to_le_bytes())?;
+            for id in 0..self.names.len() as u32 {
+                w.write_all(&(self.names.get(id).len() as u16).to_le_bytes())?;
+            }
+            for id in 0..self.names.len() as u32 {
+                w.write_all(self.names.get(id).as_bytes())?;
+            }
+            w.write_all(&(self.nodes.len() as u32).to_le_bytes())?;
+            for n in &self.nodes {
                 w.write_all(&n.name.to_le_bytes())?;
                 w.write_all(&n.parent.to_le_bytes())?;
-                w.write_all(&n.len.to_le_bytes())?;
                 w.write_all(&n.flags.to_le_bytes())?;
                 w.write_all(&n.mtime.to_le_bytes())?;
             }
-            w.write_all(&self.names)?;
+            let ids: Vec<(&(u32, u64), &u32)> = self.ids.iter().filter(|(_, n)| !self.nodes[**n as usize].is_deleted()).collect();
+            w.write_all(&(ids.len() as u32).to_le_bytes())?;
+            for (&(root, id), &node) in ids {
+                w.write_all(&root.to_le_bytes())?;
+                w.write_all(&id.to_le_bytes())?;
+                w.write_all(&node.to_le_bytes())?;
+            }
+            w.write_all(&(self.marks.len() as u32).to_le_bytes())?;
+            for m in &self.marks {
+                w.write_all(&m.root.to_le_bytes())?;
+                w.write_all(&m.journal.to_le_bytes())?;
+                w.write_all(&m.next.to_le_bytes())?;
+            }
             w.flush()?;
         }
         std::fs::rename(&tmp, path)
     }
 
     pub fn load(path: &Path) -> Option<Index> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-        let mut pos = 0usize;
-        let mut take = |n: usize| -> Option<&[u8]> {
-            let s = bytes.get(pos..pos + n)?;
-            pos += n;
-            Some(s)
+        let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path).ok()?);
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        let mut u32_ = |r: &mut BufReader<std::fs::File>| -> Option<u32> {
+            r.read_exact(&mut b4).ok()?;
+            Some(u32::from_le_bytes(b4))
         };
-        if take(4)? != Self::MAGIC {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic).ok()?;
+        if &magic != Self::MAGIC || u32_(&mut r)? != Self::VERSION {
             return None;
         }
-        let u32_at = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-        if u32_at(take(4)?) != Self::VERSION {
-            return None;
+        r.read_exact(&mut b8).ok()?;
+        let mut ix = Index { scope: u64::from_le_bytes(b8), ..Index::default() };
+        // Names. Reject anything inconsistent rather than trusting it.
+        let count = u32_(&mut r)? as usize;
+        ix.names.entries.reserve_exact(count.min(1 << 26));
+        ix.names.noise.reserve_exact(count.min(1 << 26));
+        ix.names.lookup.reserve(count.min(1 << 26));
+        let mut lens = vec![0u8; count.checked_mul(2)?];
+        r.read_exact(&mut lens).ok()?;
+        let total: usize = lens.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).sum();
+        let mut blob = vec![0u8; total];
+        r.read_exact(&mut blob).ok()?;
+        ix.names.bytes.reserve(total + total / 16);
+        let mut at = 0;
+        for b in lens.chunks_exact(2) {
+            let len = u16::from_le_bytes([b[0], b[1]]) as usize;
+            let s = std::str::from_utf8(&blob[at..at + len]).ok()?;
+            at += len;
+            let id = ix.names.push(s);
+            ix.names.lookup.entry(exact_hash(s.as_bytes())).or_insert(id);
         }
-        let count = u32_at(take(4)?) as usize;
-        let names_len = u64::from_le_bytes(take(8)?.try_into().ok()?) as usize;
-        let mut nodes = Vec::with_capacity(count);
-        for _ in 0..count {
-            let b = take(16)?;
-            nodes.push(Node {
-                name: u32_at(&b[0..4]),
-                parent: u32_at(&b[4..8]),
-                len: u16::from_le_bytes([b[8], b[9]]),
-                flags: u16::from_le_bytes([b[10], b[11]]),
-                mtime: u32_at(&b[12..16]),
-            });
-        }
-        let names = take(names_len)?.to_vec();
-        // Reject anything inconsistent rather than trusting it.
-        let mut index = Index { names, nodes: Vec::new(), dirs: HashMap::new(), deleted: 0 };
-        for (i, n) in nodes.iter().enumerate() {
-            let in_range = (n.name as usize + n.len as usize) <= index.names.len();
-            let parent_ok = n.parent == NO_PARENT || (n.parent as usize) < i;
-            if !in_range || !parent_ok || std::str::from_utf8(&index.names[n.name as usize..n.name as usize + n.len as usize]).is_err() {
+        let count = u32_(&mut r)? as usize;
+        let names = ix.names.len() as u32;
+        ix.nodes.reserve_exact(count);
+        let mut block = vec![0u8; count.checked_mul(14)?];
+        r.read_exact(&mut block).ok()?;
+        for (i, rec) in block.chunks_exact(14).enumerate() {
+            let n = Node {
+                name: u32::from_le_bytes(rec[0..4].try_into().unwrap()),
+                parent: u32::from_le_bytes(rec[4..8].try_into().unwrap()),
+                flags: u16::from_le_bytes([rec[8], rec[9]]),
+                mtime: u32::from_le_bytes(rec[10..14].try_into().unwrap()),
+            };
+            if n.name >= names || !(n.parent == NO_PARENT || (n.parent as usize) < i) {
                 return None;
             }
+            ix.nodes.push(n);
         }
-        index.nodes = nodes;
-        for i in 0..index.nodes.len() {
-            let n = index.nodes[i];
-            if n.is_deleted() {
-                index.deleted += 1;
-            } else if n.is_dir() {
-                let h = name_hash(index.name(i as u32));
-                index.dirs.insert((n.parent, h), i as u32);
+        let nodes = ix.nodes.len() as u32;
+        let count = u32_(&mut r)? as usize;
+        for _ in 0..count {
+            let root = u32_(&mut r)?;
+            r.read_exact(&mut b8).ok()?;
+            let node = u32_(&mut r)?;
+            if root >= nodes || node >= nodes {
+                return None;
             }
+            ix.ids.insert((root, u64::from_le_bytes(b8)), node);
         }
-        Some(index)
+        let count = u32_(&mut r)? as usize;
+        for _ in 0..count {
+            let root = u32_(&mut r)?;
+            r.read_exact(&mut b8).ok()?;
+            let journal = u64::from_le_bytes(b8);
+            r.read_exact(&mut b8).ok()?;
+            if root >= nodes {
+                return None;
+            }
+            ix.marks.push(Mark { root, journal, next: i64::from_le_bytes(b8) });
+        }
+        ix.relink();
+        Some(ix)
     }
 }
 
@@ -370,23 +646,27 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
 /// Exclusion rules, compared case-insensitively against full paths.
 #[derive(Clone, Debug, Default)]
 pub struct Excludes {
-    /// Lower-case paths relative to a drive root (`windows\winsxs`).
-    relative: Vec<String>,
-    /// Lower-case full paths (`d:\games\cache`).
-    full: Vec<String>,
+    /// Lower-case paths relative to a drive root (`windows\winsxs`), and the same with `\`.
+    relative: Vec<(String, String)>,
+    /// Lower-case full paths (`d:\games\cache`), and the same with `\`.
+    full: Vec<(String, String)>,
 }
 
 impl Excludes {
     pub fn new(user: &[PathBuf]) -> Self {
-        let relative = DEFAULT_EXCLUDES.iter().map(|s| s.to_lowercase()).collect();
-        let full = user.iter().map(|p| p.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
+        let pair = |s: String| {
+            let slash = format!("{s}\\");
+            (s, slash)
+        };
+        let relative = DEFAULT_EXCLUDES.iter().map(|s| pair(s.to_lowercase())).collect();
+        let full = user.iter().map(|p| pair(p.to_string_lossy().trim_end_matches('\\').to_lowercase())).collect();
         Excludes { relative, full }
     }
 
     pub fn excluded(&self, path: &Path) -> bool {
         let s = path.to_string_lossy().to_lowercase();
         let s = s.trim_end_matches('\\');
-        if self.full.iter().any(|f| s == f || s.starts_with(&format!("{f}\\"))) {
+        if self.full.iter().any(|(f, fs)| s == f || s.starts_with(fs.as_str())) {
             return true;
         }
         // "C:\Windows\WinSxS" -> "windows\winsxs"
@@ -394,41 +674,42 @@ impl Excludes {
             [_, b':', b'\\', ..] => &s[3..],
             _ => return false,
         };
-        self.relative.iter().any(|r| rest == r || rest.starts_with(&format!("{r}\\")))
+        self.relative.iter().any(|(r, rs)| rest == r || rest.starts_with(rs.as_str()))
     }
 }
 
-/// One directory's entries: (name, flags, mtime, recurse into it).
-type Listing = Vec<(String, u16, u32, bool)>;
+/// One directory entry for the index.
+struct Item {
+    name: String,
+    flags: u16,
+    mtime: u32,
+    /// A real folder to descend into (not a link).
+    recurse: bool,
+    id: u64,
+}
 
-fn list_dir(dir: &Path, excludes: &Excludes) -> std::io::Result<Listing> {
+fn list_dir(dir: &Path, excludes: &Excludes) -> std::io::Result<Vec<Item>> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let Ok(md) = entry.metadata() else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let attrs = crate::fs::attributes(&md);
-        let link = attrs & ATTR_REPARSE != 0 || md.file_type().is_symlink();
-        let is_dir = md.is_dir() || (link && {
-            use std::os::windows::fs::FileTypeExt;
-            md.file_type().is_symlink_dir()
-        });
-        if is_dir && excludes.excluded(&dir.join(&name)) {
+    for e in volume::list(dir)? {
+        let is_dir = e.attrs & volume::ATTR_DIRECTORY != 0;
+        if is_dir && excludes.excluded(&dir.join(&e.name)) {
             continue;
         }
-        let flags = flags_from_attrs(attrs, is_dir, &name) | if link { F_LINK } else { 0 };
-        out.push((name, flags, mtime_secs(md.modified().ok()), is_dir && !link));
+        let flags = flags_from_attrs(e.attrs, is_dir, &e.name);
+        let recurse = is_dir && flags & F_LINK == 0;
+        out.push(Item { name: e.name, flags, mtime: e.mtime, recurse, id: e.id });
     }
     Ok(out)
 }
 
-/// Crawls `root_path` (already added as node `root`) into `index` with several threads.
-/// `progress` counts entries added. Stops early when `cancel` is set.
-pub fn crawl(index: &RwLock<Index>, root: u32, root_path: &Path, excludes: &Excludes, cancel: &AtomicBool, progress: &AtomicUsize) {
+/// Crawls `root_path` (already added as node `node`, inside index root `root`) into `index`
+/// with several threads. `progress` counts entries added. Stops early when `cancel` is set.
+pub fn crawl(index: &RwLock<Index>, root: u32, node: u32, root_path: &Path, excludes: &Excludes, cancel: &AtomicBool, progress: &AtomicUsize) {
     struct Queue {
         work: Vec<(PathBuf, u32)>,
         busy: usize,
     }
-    let queue = Mutex::new(Queue { work: vec![(root_path.to_path_buf(), root)], busy: 0 });
+    let queue = Mutex::new(Queue { work: vec![(root_path.to_path_buf(), node)], busy: 0 });
     let wake = Condvar::new();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     std::thread::scope(|s| {
@@ -440,6 +721,7 @@ pub fn crawl(index: &RwLock<Index>, root: u32, root_path: &Path, excludes: &Excl
                         let mut q = queue.lock().unwrap();
                         loop {
                             if cancel.load(Ordering::Relaxed) {
+                                wake.notify_all();
                                 return;
                             }
                             if let Some(w) = q.work.pop() {
@@ -457,10 +739,11 @@ pub fn crawl(index: &RwLock<Index>, root: u32, root_path: &Path, excludes: &Excl
                     let mut subdirs = Vec::new();
                     {
                         let mut ix = index.write().unwrap();
-                        for (name, flags, mtime, recurse) in &listing {
-                            let i = ix.add(node, name, *flags, *mtime);
-                            if *recurse {
-                                subdirs.push((dir.join(name), i));
+                        for item in &listing {
+                            let i = ix.add(node, &item.name, item.flags, item.mtime);
+                            if item.recurse {
+                                ix.set_id(root, item.id, i);
+                                subdirs.push((dir.join(&item.name), i));
                             }
                         }
                     }
@@ -476,8 +759,9 @@ pub fn crawl(index: &RwLock<Index>, root: u32, root_path: &Path, excludes: &Excl
 }
 
 /// Re-reads changed folders and brings the index in line: new items are added (new folders
-/// crawled), missing ones deleted, existing ones keep their node (so their children stay).
-pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &Excludes) {
+/// crawled), missing ones deleted, existing ones keep their node (so their children stay)
+/// unless the folder was replaced by a different one of the same name.
+pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &Excludes, cancel: &AtomicBool) {
     // Resolve each folder to the nearest indexed ancestor (a brand new folder is picked up
     // by re-reading its parent).
     let mut dirs: HashMap<u32, PathBuf> = HashMap::new();
@@ -497,13 +781,12 @@ pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &E
             }
         }
     }
-    if dirs.is_empty() {
-        return;
-    }
-    let keys: HashSet<u32> = dirs.keys().copied().collect();
-    let children = index.read().unwrap().children_of(&keys);
     let mut new_dirs = Vec::new();
     for (dir, path) in &dirs {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        // Disk I/O happens outside the lock.
         let listing = match list_dir(path, excludes) {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -516,28 +799,33 @@ pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &E
         if ix.nodes[*dir as usize].is_deleted() {
             continue;
         }
-        let mut existing: HashMap<String, u32> =
-            children[dir].iter().map(|&c| (ix.name(c).to_lowercase(), c)).collect();
-        for (name, flags, mtime, recurse) in listing {
-            match existing.remove(&name.to_lowercase()) {
-                Some(c) if ix.nodes[c as usize].is_dir() == (flags & F_DIR != 0) => {
+        let root = ix.root_above(*dir);
+        let mut existing: HashMap<String, u32> = ix.children(*dir).map(|c| (ix.name(c).to_lowercase(), c)).collect();
+        for item in listing {
+            let old = existing.remove(&item.name.to_lowercase());
+            let same = old.is_some_and(|c| {
+                let n = ix.nodes[c as usize];
+                let kind = |f: u16| f & (F_DIR | F_LINK);
+                // A folder replaced by another of the same name has a different file ID.
+                kind(n.flags) == kind(item.flags) && (!item.recurse || item.id == 0 || ix.ids.get(&(root, item.id)) == Some(&c))
+            });
+            match old {
+                Some(c) if same => {
+                    let name = ix.names.intern(&item.name);
                     let n = &mut ix.nodes[c as usize];
-                    n.flags = flags;
-                    n.mtime = mtime;
-                    if ix.name(c) != name {
-                        // Only the case changed.
-                        let (off, len) = ix.push_name(&name);
-                        let n = &mut ix.nodes[c as usize];
-                        (n.name, n.len) = (off, len);
-                    }
+                    n.flags = item.flags;
+                    n.mtime = item.mtime;
+                    // Only the case may have changed.
+                    n.name = name;
                 }
                 other => {
                     if let Some(c) = other {
                         ix.delete(&[c]);
                     }
-                    let i = ix.add(*dir, &name, flags, mtime);
-                    if recurse {
-                        new_dirs.push((path.join(&name), i));
+                    let i = ix.add(*dir, &item.name, item.flags, item.mtime);
+                    if item.recurse {
+                        ix.set_id(root, item.id, i);
+                        new_dirs.push((root, path.join(&item.name), i));
                     }
                 }
             }
@@ -545,11 +833,30 @@ pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &E
         let gone: Vec<u32> = existing.into_values().collect();
         ix.delete(&gone);
     }
-    let cancel = AtomicBool::new(false);
     let progress = AtomicUsize::new(0);
-    for (path, node) in new_dirs {
-        crawl(index, node, &path, excludes, &cancel, &progress);
+    for (root, path, node) in new_dirs {
+        crawl(index, root, node, &path, excludes, cancel, &progress);
     }
+}
+
+/// Lists again the folders under `root` that the change journal says changed since `mark`.
+/// Returns the journal position read up to, or `None` when the journal can't tell (the root
+/// must be walked again).
+fn catch_up(index: &RwLock<Index>, root: u32, root_path: &Path, mark: Mark, excludes: &Excludes, stop: &AtomicBool) -> Option<i64> {
+    // More changed folders than this and a walk is about as fast.
+    const MAX_FOLDERS: usize = 200_000;
+    let (ids, next) = volume::changed_folders(root_path, mark.journal, mark.next, MAX_FOLDERS).ok()?;
+    let paths: HashSet<PathBuf> = {
+        let ix = index.read().unwrap();
+        ids.iter().filter_map(|&id| ix.by_id(root, id)).map(|i| ix.path(i)).collect()
+    };
+    for chunk in paths.into_iter().collect::<Vec<_>>().chunks(500) {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        reconcile(index, &chunk.iter().cloned().collect(), excludes, stop);
+    }
+    Some(next)
 }
 
 // ---- the service ----------------------------------------------------------------------
@@ -569,12 +876,12 @@ pub struct Status {
     pub items: usize,
 }
 
-/// Where the index lives (`FERRULE_CONFIG_DIR` keeps tests and dev runs separate).
+/// Where the index lives (`FOLIO_CONFIG_DIR` keeps tests and dev runs separate).
 pub fn index_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FERRULE_CONFIG_DIR") {
+    if let Some(dir) = std::env::var_os("FOLIO_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join("index.bin"));
     }
-    dirs::data_local_dir().map(|d| d.join("Ferrule").join("index.bin"))
+    dirs::data_local_dir().map(|d| d.join("Folio").join("index.bin"))
 }
 
 /// What to index.
@@ -596,6 +903,19 @@ impl Scope {
                 .collect(),
         };
         Scope { roots, excludes: p.index_excludes.clone() }
+    }
+
+    /// Identifies the roots and exclusions (a saved index built with others is not reused).
+    pub fn fingerprint(&self) -> u64 {
+        let key = |v: &[PathBuf]| {
+            let mut k: Vec<String> = v.iter().map(|p| p.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
+            k.sort();
+            k
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key(&self.roots).hash(&mut h);
+        key(&self.excludes).hash(&mut h);
+        h.finish()
     }
 }
 
@@ -622,9 +942,10 @@ impl IndexService {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    /// Loads the saved index, rescans `scope` in the background and then follows changes.
-    /// `changed` is called (from a background thread) when the status or contents change.
-    pub fn start(scope: Scope, store: Option<PathBuf>, changed: impl Fn() + Send + Sync + 'static) -> IndexService {
+    /// Loads the saved index, catches up with changes (or rescans; always with `rescan`) and
+    /// then follows changes. `changed` is called (from a background thread) when the status or
+    /// contents change.
+    pub fn start(scope: Scope, store: Option<PathBuf>, rescan: bool, changed: impl Fn() + Send + Sync + 'static) -> IndexService {
         let svc = IndexService {
             index: Arc::new(RwLock::new(Index::default())),
             status: Arc::new(Mutex::new(Status { phase: Phase::Loading, items: 0 })),
@@ -636,17 +957,23 @@ impl IndexService {
             (svc.index.clone(), svc.status.clone(), svc.progress.clone(), svc.stop.clone(), svc.generation.clone());
         let changed = Arc::new(changed);
         std::thread::Builder::new()
-            .name("ferrule-index".into())
-            .spawn(move || run(scope, store, index, status, progress, stop, generation, changed))
+            .name("folio-index".into())
+            .spawn(move || run(scope, store, rescan, index, status, progress, stop, generation, changed))
             .expect("spawn index thread");
         svc
     }
+}
+
+/// Each root's current journal position (None where there is no journal).
+fn journal_marks(roots: &[(PathBuf, u32)]) -> Vec<Mark> {
+    roots.iter().filter_map(|(p, r)| volume::journal(p).map(|j| Mark { root: *r, journal: j.id, next: j.next })).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     scope: Scope,
     store: Option<PathBuf>,
+    force_rescan: bool,
     live: Arc<RwLock<Index>>,
     status: Arc<Mutex<Status>>,
     progress: Arc<AtomicUsize>,
@@ -654,27 +981,37 @@ fn run(
     generation: Arc<AtomicUsize>,
     changed: Arc<dyn Fn() + Send + Sync>,
 ) {
-    crate::win::background_io_priority();
     let excludes = Excludes::new(&scope.excludes);
+    let fingerprint = scope.fingerprint();
     let set_status = |phase: Phase, items: usize| {
         *status.lock().unwrap() = Status { phase, items };
         generation.fetch_add(1, Ordering::Relaxed);
         changed();
     };
 
-    // 1. The saved index, if it covers the same roots.
+    // 1. The saved index (read at normal priority: it's one sequential read), if it was
+    //    built for the same roots and exclusions.
     let saved = store.as_deref().and_then(Index::load).filter(|ix| {
         let roots: Vec<PathBuf> = ix.roots().iter().map(|&r| PathBuf::from(ix.name(r))).collect();
-        roots.len() == scope.roots.len() && scope.roots.iter().all(|r| roots.iter().any(|x| crate::fs::same_path_lexical(x, r)))
+        ix.scope == fingerprint
+            && roots.len() == scope.roots.len()
+            && scope.roots.iter().all(|r| roots.iter().any(|x| crate::fs::same_path_lexical(x, r)))
     });
+    crate::win::background_io_priority();
     let had_snapshot = saved.is_some();
-    if let Some(ix) = saved {
+    if let Some(mut ix) = saved {
+        if force_rescan {
+            // Keep serving the saved index, but walk every root again.
+            ix.marks.clear();
+        }
         let n = ix.len();
         *live.write().unwrap() = ix;
         set_status(Phase::Scanning { root: String::new() }, n);
+    } else {
+        live.write().unwrap().scope = fingerprint;
     }
 
-    // 2. Watch for changes from now on (applied after the scan, which may have missed them).
+    // 2. Watch for changes from now on (applied after the catch-up, which may miss them).
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watchers = Vec::new();
     for root in &scope.roots {
@@ -685,7 +1022,7 @@ fn run(
                     watchers.push(w);
                 }
             }
-            Err(e) => eprintln!("ferrule: can't watch {}: {e}", root.display()),
+            Err(e) => eprintln!("folio: can't watch {}: {e}", root.display()),
         }
     }
     let mut pending: HashSet<PathBuf> = HashSet::new();
@@ -714,74 +1051,122 @@ fn run(
         }
     };
 
-    // 3. Full scan: straight into the live index on first run (results appear as found),
-    //    into a fresh one when a saved index is already serving searches.
-    let full_scan = |stop: &AtomicBool| -> bool {
-        progress.store(0, Ordering::Relaxed);
-        let target = if had_snapshot { Arc::new(RwLock::new(Index::default())) } else { live.clone() };
-        if !had_snapshot {
-            *target.write().unwrap() = Index::default();
+    // 3. Each root: catch up from the change journal, or walk it. The first walk goes
+    //    straight into the live index (results appear as found); later ones into a fresh
+    //    index that replaces the root's contents when done.
+    for root_path in &scope.roots {
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
-        for root in &scope.roots {
-            set_status(Phase::Scanning { root: root.display().to_string() }, live.read().unwrap().len());
-            let r = target.write().unwrap().add_root(root);
-            crawl(&target, r, root, &excludes, stop, &progress);
-            if stop.load(Ordering::Relaxed) {
-                return false;
+        let root = live.write().unwrap().add_root(root_path);
+        let saved_mark = live.read().unwrap().marks.iter().find(|m| m.root == root).copied();
+        let now = volume::journal(root_path);
+        if had_snapshot {
+            if let Some(mark) = saved_mark {
+                set_status(Phase::Scanning { root: String::new() }, live.read().unwrap().len());
+                if let Some(next) = catch_up(&live, root, root_path, mark, &excludes, &stop) {
+                    let mut ix = live.write().unwrap();
+                    ix.marks.retain(|m| m.root != root);
+                    ix.marks.push(Mark { next, ..mark });
+                    continue;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
             }
         }
+        set_status(Phase::Scanning { root: root_path.display().to_string() }, live.read().unwrap().len());
+        progress.store(0, Ordering::Relaxed);
+        let root_id = volume::file_id(root_path).unwrap_or(0);
         if had_snapshot {
-            let fresh = std::mem::take(&mut *target.write().unwrap());
-            *live.write().unwrap() = fresh;
+            let fresh = RwLock::new(Index::default());
+            let r = fresh.write().unwrap().add_root(root_path);
+            fresh.write().unwrap().set_id(r, root_id, r);
+            crawl(&fresh, r, r, root_path, &excludes, &stop, &progress);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let fresh = fresh.into_inner().unwrap();
+            live.write().unwrap().replace_subtree(root, &fresh, r);
+        } else {
+            live.write().unwrap().set_id(root, root_id, root);
+            crawl(&live, root, root, root_path, &excludes, &stop, &progress);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
         }
-        true
-    };
-    if !full_scan(&stop) {
-        return;
+        let mut ix = live.write().unwrap();
+        ix.set_id(root, root_id, root);
+        ix.marks.retain(|m| m.root != root);
+        // The position from before the walk: what changed during it is replayed next time.
+        if let Some(j) = now {
+            ix.marks.push(Mark { root, journal: j.id, next: j.next });
+        }
     }
     drain(&mut pending, &mut rescan, Duration::ZERO);
     if !pending.is_empty() {
-        reconcile(&live, &std::mem::take(&mut pending), &excludes);
+        reconcile(&live, &std::mem::take(&mut pending), &excludes, &stop);
     }
     let save = |ix: &Index| {
         if let Some(path) = &store {
             if let Err(e) = ix.save(path) {
-                eprintln!("ferrule: couldn't save the search index: {e}");
+                eprintln!("folio: couldn't save the search index: {e}");
             }
         }
     };
-    {
-        let ix = live.read().unwrap();
+    let maybe_compact = |ix: &mut Index| {
+        if ix.deleted > 50_000 && ix.deleted * 4 > ix.nodes.len() {
+            ix.compact();
+        }
+    };
+    let roots: Vec<(PathBuf, u32)> = {
+        let mut ix = live.write().unwrap();
+        maybe_compact(&mut ix);
         save(&ix);
         set_status(Phase::Ready, ix.len());
-    }
+        scope.roots.iter().filter_map(|p| ix.root_of(p).map(|r| (p.clone(), r))).collect()
+    };
 
-    // 4. Follow changes: batch them for a second, then reconcile the touched folders.
+    // 4. Follow changes: batch them for a second, then reconcile the touched folders. The
+    //    journal position saved with the index lags a cycle behind, so every change before it
+    //    has certainly been applied.
     let mut dirty_since_save = false;
     let mut last_save = Instant::now();
+    let mut prev_marks = live.read().unwrap().marks.clone();
     while !stop.load(Ordering::Relaxed) {
+        let marks_now = journal_marks(&roots);
         drain(&mut pending, &mut rescan, Duration::from_secs(1));
         if rescan {
-            // The change buffer overflowed: some events were lost.
+            // The change buffer overflowed: some events were lost. The journal says which
+            // folders changed; without one, every folder is checked.
             rescan = false;
             pending.clear();
             set_status(Phase::Scanning { root: String::new() }, live.read().unwrap().len());
-            reconcile_tree(&live, &excludes, &stop);
+            let committed = live.read().unwrap().marks.clone();
+            for (path, root) in &roots {
+                let caught = committed.iter().find(|m| m.root == *root).and_then(|m| catch_up(&live, *root, path, *m, &excludes, &stop));
+                if caught.is_none() && !stop.load(Ordering::Relaxed) {
+                    reconcile_subtree(&live, *root, &excludes, &stop);
+                }
+            }
             set_status(Phase::Ready, live.read().unwrap().len());
             dirty_since_save = true;
         }
         if !pending.is_empty() {
-            reconcile(&live, &std::mem::take(&mut pending), &excludes);
-            {
-                let mut ix = live.write().unwrap();
-                if ix.deleted > 50_000 && ix.deleted * 4 > ix.nodes.len() {
-                    ix.compact();
-                }
-            }
+            reconcile(&live, &std::mem::take(&mut pending), &excludes, &stop);
+            maybe_compact(&mut live.write().unwrap());
             generation.fetch_add(1, Ordering::Relaxed);
             changed();
             dirty_since_save = true;
         }
+        {
+            let mut ix = live.write().unwrap();
+            for m in &prev_marks {
+                ix.marks.retain(|x| x.root != m.root);
+                ix.marks.push(*m);
+            }
+        }
+        prev_marks = marks_now;
         if dirty_since_save && last_save.elapsed() > Duration::from_secs(600) {
             save(&live.read().unwrap());
             dirty_since_save = false;
@@ -794,24 +1179,26 @@ fn run(
     drop(watchers);
 }
 
-/// Reconciles every indexed folder (after lost change events).
-fn reconcile_tree(index: &RwLock<Index>, excludes: &Excludes, stop: &AtomicBool) {
+/// Reconciles every folder under one root.
+fn reconcile_subtree(index: &RwLock<Index>, root: u32, excludes: &Excludes, stop: &AtomicBool) {
     let dirs: Vec<PathBuf> = {
         let ix = index.read().unwrap();
-        let mut v = Vec::new();
-        for i in 0..ix.nodes.len() as u32 {
-            let n = ix.nodes[i as usize];
-            if n.is_dir() && !n.is_deleted() && n.flags & F_LINK == 0 {
-                v.push(ix.path(i));
-            }
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            out.push(ix.path(d));
+            stack.extend(ix.children(d).filter(|&c| {
+                let n = ix.nodes[c as usize];
+                n.is_dir() && n.flags & F_LINK == 0
+            }));
         }
-        v
+        out
     };
     for chunk in dirs.chunks(500) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        reconcile(index, &chunk.iter().cloned().collect(), excludes);
+        reconcile(index, &chunk.iter().cloned().collect(), excludes, stop);
     }
 }
 
@@ -823,7 +1210,7 @@ mod tests {
     fn crawl_dir(root: &Path) -> RwLock<Index> {
         let index = RwLock::new(Index::default());
         let r = index.write().unwrap().add_root(root);
-        crawl(&index, r, root, &Excludes::default(), &AtomicBool::new(false), &AtomicUsize::new(0));
+        crawl(&index, r, r, root, &Excludes::default(), &AtomicBool::new(false), &AtomicUsize::new(0));
         index
     }
 
@@ -834,6 +1221,10 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    fn no_cancel() -> AtomicBool {
+        AtomicBool::new(false)
     }
 
     #[test]
@@ -853,6 +1244,22 @@ mod tests {
         assert_eq!(ix.path(b), t.0.as_path().join(r"a\b"));
         let cafe = (0..ix.nodes.len() as u32).find(|&i| ix.name(i) == "café.txt").unwrap();
         assert!(ix.nodes[cafe as usize].flags & F_NON_ASCII != 0);
+        assert_eq!(ix.names.folded(ix.nodes[cafe as usize].name), Some("café.txt"));
+    }
+
+    #[test]
+    fn names_are_stored_once() {
+        let mut ix = Index::default();
+        let r = ix.add_root(Path::new(r"C:\"));
+        let a = ix.add(r, "a", F_DIR, 0);
+        let b = ix.add(r, "b", F_DIR, 0);
+        let x = ix.add(a, "index.js", 0, 0);
+        let y = ix.add(b, "index.js", 0, 0);
+        assert_eq!(ix.nodes[x as usize].name, ix.nodes[y as usize].name);
+        assert_eq!(ix.names.len(), 4);
+        assert_eq!(ix.children(r).collect::<Vec<_>>(), vec![a, b]);
+        let nm = ix.names.intern("node_modules");
+        assert_eq!(ix.names.noise(nm), 300);
     }
 
     #[test]
@@ -874,7 +1281,7 @@ mod tests {
         // Change events name the touched paths; a brand-new nested folder resolves upwards.
         let changed: HashSet<PathBuf> =
             [t.0.as_path().to_path_buf(), t.0.as_path().join(r"fresh\sub"), t.0.as_path().join("keep")].into_iter().collect();
-        reconcile(&index, &changed, &Excludes::default());
+        reconcile(&index, &changed, &Excludes::default(), &no_cancel());
 
         let ix = index.read().unwrap();
         let root = t.0.as_path().to_string_lossy().into_owned();
@@ -890,6 +1297,25 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_folder_loses_its_old_contents() {
+        let t = TempDir::new("index-replace");
+        std::fs::create_dir_all(t.0.as_path().join(r"d\sub")).unwrap();
+        std::fs::write(t.0.as_path().join(r"d\sub\old.txt"), "x").unwrap();
+        let index = crawl_dir(t.0.as_path());
+        // Same name, different folder; only the top folder's change is seen.
+        std::fs::remove_dir_all(t.0.as_path().join("d")).unwrap();
+        std::fs::create_dir_all(t.0.as_path().join(r"d\sub")).unwrap();
+        std::fs::write(t.0.as_path().join(r"d\sub\new.txt"), "x").unwrap();
+        reconcile(&index, &[t.0.as_path().to_path_buf()].into_iter().collect(), &Excludes::default(), &no_cancel());
+        let ix = index.read().unwrap();
+        let all = names(&ix);
+        if cfg!(windows) {
+            assert!(all.iter().any(|p| p.ends_with(r"d\sub\new.txt")), "{all:?}");
+            assert!(!all.iter().any(|p| p.ends_with("old.txt")), "{all:?}");
+        }
+    }
+
+    #[test]
     fn saves_loads_and_compacts() {
         let t = TempDir::new("index-save");
         std::fs::create_dir_all(t.0.as_path().join(r"src\deep")).unwrap();
@@ -901,19 +1327,112 @@ mod tests {
             let mut ix = index.write().unwrap();
             let d = (0..ix.nodes.len() as u32).find(|&i| ix.name(i) == "delete-me.txt").unwrap();
             ix.delete(&[d]);
+            ix.scope = 42;
+            ix.marks.push(Mark { root: 0, journal: 7, next: 99 });
             ix.save(&file).unwrap();
         }
         let loaded = Index::load(&file).expect("loads");
         assert_eq!(names(&loaded), names(&index.read().unwrap()));
         assert_eq!(loaded.deleted, 1);
+        assert_eq!(loaded.scope, 42);
+        assert_eq!(loaded.marks, vec![Mark { root: 0, journal: 7, next: 99 }]);
+        let deep = loaded.lookup_dir(&t.0.as_path().join(r"src\deep")).unwrap();
+        assert_eq!(loaded.children(deep).count(), 1);
         let mut compacted = loaded;
         compacted.compact();
         assert_eq!(compacted.deleted, 0);
         assert_eq!(names(&compacted), names(&index.read().unwrap()));
         assert!(compacted.lookup_dir(&t.0.as_path().join(r"src\deep")).is_some(), "folder lookup rebuilt");
+        assert_eq!(compacted.marks.len(), 1);
         // Corrupt files are refused, not trusted.
-        std::fs::write(&file, b"FRIX\x01\x00\x00\x00\xff\xff\xff\xff").unwrap();
+        std::fs::write(&file, b"FRIX\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff").unwrap();
         assert!(Index::load(&file).is_none());
+    }
+
+    #[test]
+    fn catches_up_from_the_change_journal() {
+        let t = TempDir::new("index-journal");
+        std::fs::create_dir_all(t.0.as_path().join("a").join("b")).unwrap();
+        std::fs::write(t.0.as_path().join(r"a\b\keep.txt"), "x").unwrap();
+        std::fs::write(t.0.as_path().join("gone.txt"), "x").unwrap();
+        let Some(j) = volume::journal(t.0.as_path()) else {
+            eprintln!("no change journal on this volume; skipped");
+            return;
+        };
+        let index = RwLock::new(Index::default());
+        let r = index.write().unwrap().add_root(t.0.as_path());
+        index.write().unwrap().set_id(r, volume::file_id(t.0.as_path()).unwrap(), r);
+        crawl(&index, r, r, t.0.as_path(), &Excludes::default(), &no_cancel(), &AtomicUsize::new(0));
+        let mark = Mark { root: r, journal: j.id, next: j.next };
+        // Changes while "not running": deep, shallow, and a new folder tree.
+        std::fs::write(t.0.as_path().join(r"a\b\new.txt"), "x").unwrap();
+        std::fs::remove_file(t.0.as_path().join("gone.txt")).unwrap();
+        std::fs::create_dir_all(t.0.as_path().join(r"c\d")).unwrap();
+        std::fs::write(t.0.as_path().join(r"c\d\deep.txt"), "x").unwrap();
+        let next = catch_up(&index, r, t.0.as_path(), mark, &Excludes::default(), &no_cancel()).expect("journal readable");
+        assert!(next >= j.next);
+        let root = t.0.as_path().to_string_lossy().into_owned();
+        assert_eq!(
+            names(&index.read().unwrap()),
+            [r"a", r"a\b", r"a\b\keep.txt", r"a\b\new.txt", r"c", r"c\d", r"c\d\deep.txt"]
+                .iter()
+                .map(|s| format!(r"{root}\{s}"))
+                .collect::<Vec<_>>()
+        );
+        // A position from another journal can't be used.
+        assert!(catch_up(&index, r, t.0.as_path(), Mark { journal: j.id ^ 1, ..mark }, &Excludes::default(), &no_cancel()).is_none());
+    }
+
+    #[test]
+    fn service_saves_then_catches_up_on_the_next_start() {
+        let t = TempDir::new("index-service");
+        let data = t.0.as_path().join("data");
+        std::fs::create_dir_all(data.join("docs")).unwrap();
+        std::fs::write(data.join(r"docs\first.txt"), "x").unwrap();
+        let store = t.0.as_path().join("index.bin");
+        let scope = Scope { roots: vec![data.clone()], excludes: vec![] };
+        let wait_ready = |svc: &IndexService| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while svc.status().phase != Phase::Ready {
+                assert!(Instant::now() < until, "index never became ready");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let svc = IndexService::start(scope.clone(), Some(store.clone()), false, || {});
+        wait_ready(&svc);
+        svc.stop();
+        assert!(store.exists(), "saved once ready");
+        std::thread::sleep(Duration::from_millis(1500));
+
+        std::fs::write(data.join(r"docs\second.txt"), "x").unwrap();
+        let svc = IndexService::start(scope, Some(store.clone()), false, || {});
+        wait_ready(&svc);
+        let has = |name: &str| {
+            let ix = svc.index.read().unwrap();
+            (0..ix.nodes.len() as u32).any(|i| !ix.nodes[i as usize].is_deleted() && ix.name(i) == name)
+        };
+        assert!(has("first.txt") && has("second.txt"));
+        if volume::journal(&data).is_some() {
+            assert!(!svc.index.read().unwrap().marks.is_empty(), "journal position kept");
+        }
+        svc.stop();
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn replace_subtree_swaps_contents() {
+        let mut live = Index::default();
+        let r = live.add_root(Path::new(r"C:\"));
+        let a = live.add(r, "old", F_DIR, 0);
+        live.add(a, "x.txt", 0, 0);
+        let mut fresh = Index::default();
+        let fr = fresh.add_root(Path::new(r"C:\"));
+        let b = fresh.add(fr, "new", F_DIR, 0);
+        fresh.add(b, "y.txt", 0, 0);
+        live.replace_subtree(r, &fresh, fr);
+        assert_eq!(names(&live), vec![r"C:\new".to_string(), r"C:\new\y.txt".to_string()]);
+        assert!(live.lookup_dir(Path::new(r"C:\new")).is_some());
+        assert!(live.lookup_dir(Path::new(r"C:\old")).is_none());
     }
 
     #[test]
@@ -924,5 +1443,14 @@ mod tests {
         assert!(!e.excluded(Path::new(r"C:\Windows\System32")));
         assert!(e.excluded(Path::new(r"d:\games\cache\x")));
         assert!(!e.excluded(Path::new(r"D:\Games\Cached")));
+    }
+
+    #[test]
+    fn scope_fingerprint_tracks_exclusions() {
+        let a = Scope { roots: vec![PathBuf::from(r"C:\")], excludes: vec![] };
+        let b = Scope { roots: vec![PathBuf::from(r"c:\")], excludes: vec![] };
+        let c = Scope { roots: vec![PathBuf::from(r"C:\")], excludes: vec![PathBuf::from(r"C:\x")] };
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_ne!(a.fingerprint(), c.fingerprint());
     }
 }

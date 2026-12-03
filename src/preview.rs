@@ -13,10 +13,10 @@ use std::time::Instant;
 
 fn trace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FERRULE_TRACE").is_some())
+    *ON.get_or_init(|| std::env::var_os("FOLIO_TRACE").is_some())
 }
 
-/// Opt-in timing for one preview (`FERRULE_TRACE=1`): open → thumbnail → first content →
+/// Opt-in timing for one preview (`FOLIO_TRACE=1`): open → thumbnail → first content →
 /// detail. Prints to stderr; costs nothing when disabled.
 #[derive(Clone)]
 pub struct Trace {

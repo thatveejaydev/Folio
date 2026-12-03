@@ -1624,23 +1624,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrule"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "chrono",
- "dirs 6.0.0",
- "gpui-kit",
- "image",
- "notify",
- "raw-window-handle",
- "serde",
- "serde_json",
- "windows 0.62.2",
- "windows-core 0.62.2",
-]
-
-[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1711,6 +1694,23 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "folio"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "chrono",
+ "dirs 6.0.0",
+ "gpui-kit",
+ "image",
+ "notify",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
 
 [[package]]
 name = "font-types"

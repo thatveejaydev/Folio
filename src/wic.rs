@@ -110,7 +110,7 @@ mod tests {
     fn decodes_with_windows_codecs_and_scales() {
         use image::ImageEncoder;
         // BMP is always installed; a red 40 × 20 image scaled to fit 10 × 10.
-        let path = std::env::temp_dir().join(format!("ferrule-wic-{}.bmp", std::process::id()));
+        let path = std::env::temp_dir().join(format!("folio-wic-{}.bmp", std::process::id()));
         let mut bytes = Vec::new();
         image::codecs::bmp::BmpEncoder::new(&mut bytes).write_image(&[255, 0, 0].repeat(40 * 20), 40, 20, image::ExtendedColorType::Rgb8).unwrap();
         std::fs::write(&path, bytes).unwrap();

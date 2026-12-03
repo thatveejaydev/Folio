@@ -420,15 +420,15 @@ impl Explorer {
 
         // ---- General
         let mut cards = Vec::new();
-        if hit(&["Open Ferrule to", "startup start in home this pc last location folder"]) {
+        if hit(&["Open Folio to", "startup start in home this pc last location folder"]) {
             let value = match &startup {
                 Startup::Home => "Home",
                 Startup::ThisPc => "This PC",
                 Startup::LastLocation => "Last location",
                 Startup::Folder(_) => "A specific folder…",
             };
-            let first = row("icons/folder-open.svg", "Open Ferrule to", "Where a new window starts when no tabs are restored")
-                .control(self.combo("startup", "Open Ferrule to", value.into(), true, c, cx));
+            let first = row("icons/folder-open.svg", "Open Folio to", "Where a new window starts when no tabs are restored")
+                .control(self.combo("startup", "Open Folio to", value.into(), true, c, cx));
             let nested = match &startup {
                 Startup::Folder(f) => vec![self.folder_row("startup-browse", f, FolderSetting::Startup, c, cx)],
                 _ => Vec::new(),
@@ -582,10 +582,10 @@ impl Explorer {
         let quickdraw_words = ["Quickdraw", "search palette index shortcut hotkey drives excluded folders re-index"];
         if hit(&quickdraw_words) {
             if !primary {
-                cards.push(info_bar(c, false, "These settings are managed by the Ferrule that's already running.", None).into_any_element());
+                cards.push(info_bar(c, false, "These settings are managed by the Folio that's already running.", None).into_any_element());
             } else if !background {
                 let turn_on = self.settings_button("quickdraw-turn-on", "Turn on", true, c, cx, |this, _, cx| this.set_run_in_background(true, cx));
-                cards.push(info_bar(c, false, "Quickdraw needs Ferrule running in the background.", Some(turn_on.into_any_element())).into_any_element());
+                cards.push(info_bar(c, false, "Quickdraw needs Folio running in the background.", Some(turn_on.into_any_element())).into_any_element());
             }
         }
         if hit(&["Shortcut", "Quickdraw hotkey keyboard Alt+Space"]) {
@@ -697,13 +697,13 @@ impl Explorer {
 
         // ---- Background
         let mut cards = Vec::new();
-        if hit(&["Keep Ferrule running in the notification area", "Start with Windows", "background tray autostart sign in"]) {
+        if hit(&["Keep Folio running in the notification area", "Start with Windows", "background tray autostart sign in"]) {
             if !primary {
-                cards.push(info_bar(c, false, "These settings are managed by the Ferrule that's already running.", None).into_any_element());
+                cards.push(info_bar(c, false, "These settings are managed by the Folio that's already running.", None).into_any_element());
             }
-            let first = row("icons/app-window.svg", "Keep Ferrule running in the notification area", "Closing the last window keeps Ferrule in the tray. Needed for Quickdraw.")
+            let first = row("icons/app-window.svg", "Keep Folio running in the notification area", "Closing the last window keeps Folio in the tray. Needed for Quickdraw.")
                 .enabled(primary)
-                .control(self.switch("run-background", "Keep Ferrule running in the notification area", background, primary, c, cx, |this, on, _, cx| {
+                .control(self.switch("run-background", "Keep Folio running in the notification area", background, primary, c, cx, |this, on, _, cx| {
                     this.set_run_in_background(on, cx)
                 }));
             let nested = vec![

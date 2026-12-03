@@ -287,7 +287,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn opens_and_renders_with_windows_pdf() {
-        let path = std::env::temp_dir().join(format!("ferrule-pdf-{}.pdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("folio-pdf-{}.pdf", std::process::id()));
         tiny_pdf(&path);
         let doc = native::open(&path).unwrap();
         assert_eq!(native::page_count(&doc), 1);
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!((size.width.0, size.height.0), (400, 200));
         drop(doc);
         let _ = std::fs::remove_file(&path);
-        let bad = std::env::temp_dir().join(format!("ferrule-pdf-bad-{}.pdf", std::process::id()));
+        let bad = std::env::temp_dir().join(format!("folio-pdf-bad-{}.pdf", std::process::id()));
         std::fs::write(&bad, b"%PDF-1.4 broken").unwrap();
         assert!(native::open(&bad).is_err());
         let _ = std::fs::remove_file(&bad);

@@ -80,7 +80,7 @@ impl Hotkey {
                 "shift" => modifiers |= MOD_SHIFT,
                 "win" | "windows" | "super" => modifiers |= MOD_WIN,
                 _ if vk.is_some() => return Err(format!("\"{text}\" has more than one key.")),
-                _ => vk = Some(key_from_name(part).ok_or_else(|| format!("\"{part}\" isn't a key Ferrule knows."))?),
+                _ => vk = Some(key_from_name(part).ok_or_else(|| format!("\"{part}\" isn't a key Folio knows."))?),
             }
         }
         let vk = vk.ok_or("Add a key after the modifiers, like Alt+Space.")?;

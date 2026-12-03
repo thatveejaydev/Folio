@@ -2,7 +2,7 @@
 
 This file provides guidance to AI coding agents when working with code in this repository.
 
-Ferrule is a Windows-only file explorer (plus a "Quickdraw" search palette) written in Rust on GPUI via
+Folio is a Windows-only file explorer (plus a "Quickdraw" search palette) written in Rust on GPUI via
 `gpui-kit` 0.12 (`gpui-pre` + gpui-component). README.md is the authoritative feature/behaviour spec; keep it
 in sync when behaviour changes.
 
@@ -10,8 +10,7 @@ in sync when behaviour changes.
 
 - Rustup override in this folder: `1.100.1-x86_64-pc-windows-gnu` (GPUI needs Rust >= 1.100; no MSVC Build
   Tools are installed — don't switch to an MSVC target).
-- Build output goes to `C:/Users/omiso/.cargo-targets/ferrule` (`.cargo/config.toml`), not `./target`, to keep
-  it out of the OneDrive-synced Desktop.
+- Build output goes to `C:/Users/omiso/.cargo-targets/folio` (`.cargo/config.toml`), not `./target`, to keep it outside the source tree.
 - Dependencies build at `opt-level = 2` even in dev; the first build is slow.
 
 ```
@@ -24,10 +23,10 @@ cargo test <name>                 # single test (substring match), e.g. cargo te
 cargo test -- --ignored           # also runs tests that touch the real Recycle Bin
 ```
 
-Env vars: `FERRULE_CONFIG_DIR` overrides the settings folder (default `%APPDATA%\Ferrule`, holds
-`settings.json`, history, index); `FERRULE_DEBUG=1` logs drag-and-drop and palette diagnostics to stderr.
+Env vars: `FOLIO_CONFIG_DIR` overrides the settings folder (default `%APPDATA%\Folio`, holds
+`settings.json`, history, index); `FOLIO_DEBUG=1` logs drag-and-drop and palette diagnostics to stderr.
 
-A running primary instance receives launches from later `ferrule.exe` invocations, so when testing a
+A running primary instance receives launches from later `folio.exe` invocations, so when testing a
 change, quit the tray-resident instance first (or use `--standalone`).
 
 ## Architecture

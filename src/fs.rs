@@ -1153,7 +1153,7 @@ pub mod tests {
     impl TempDir {
         pub fn new(tag: &str) -> Self {
             let p = std::env::temp_dir().join(format!(
-                "ferrule-test-{tag}-{}-{}",
+                "folio-test-{tag}-{}-{}",
                 std::process::id(),
                 SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
             ));
@@ -1227,8 +1227,8 @@ pub mod tests {
     #[test]
     fn env_and_resolution() {
         // SAFETY: tests in this module don't read this variable concurrently.
-        unsafe { std::env::set_var("FERRULE_TEST_VAR", r"C:\Data") };
-        assert_eq!(expand_env(r"%FERRULE_TEST_VAR%\x"), r"C:\Data\x");
+        unsafe { std::env::set_var("FOLIO_TEST_VAR", r"C:\Data") };
+        assert_eq!(expand_env(r"%FOLIO_TEST_VAR%\x"), r"C:\Data\x");
         assert_eq!(expand_env("100% sure"), "100% sure");
         assert_eq!(expand_env("%NOPE_NOT_SET_123%"), "%NOPE_NOT_SET_123%");
         let cur = Path::new(r"C:\Users\me\Docs");
@@ -1236,7 +1236,7 @@ pub mod tests {
         assert_eq!(resolve_input(r"sub\.\deeper", Some(cur)), PathBuf::from(r"C:\Users\me\Docs\sub\deeper"));
         assert_eq!(resolve_input("d:", Some(cur)), PathBuf::from(r"d:\"));
         assert_eq!(resolve_input(r"\Windows", Some(cur)), PathBuf::from(r"C:\Windows"));
-        assert_eq!(resolve_input(r#""%FERRULE_TEST_VAR%\..\x""#, None), PathBuf::from(r"C:\x"));
+        assert_eq!(resolve_input(r#""%FOLIO_TEST_VAR%\..\x""#, None), PathBuf::from(r"C:\x"));
     }
 
     #[test]

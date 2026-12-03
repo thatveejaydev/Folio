@@ -1,4 +1,4 @@
-//! Single instance. The first Ferrule process in a session owns a named mutex and listens on
+//! Single instance. The first Folio process in a session owns a named mutex and listens on
 //! a named pipe; later launches send their command line (and working directory) through the
 //! pipe, let the first process take the foreground, and exit.
 //!
@@ -37,11 +37,11 @@ const MAX_REQUEST: u64 = 64 * 1024;
 pub enum Claim {
     /// This process is the first one; it should listen for forwarded launches.
     Primary(Listener),
-    /// Another Ferrule is running.
+    /// Another Folio is running.
     Secondary,
 }
 
-/// Mutex and pipe names: per user, and separated by `FERRULE_CONFIG_DIR` so a test
+/// Mutex and pipe names: per user, and separated by `FOLIO_CONFIG_DIR` so a test
 /// configuration never talks to the everyday instance.
 fn names() -> (String, String) {
     use std::hash::{Hash, Hasher};
@@ -51,12 +51,12 @@ fn names() -> (String, String) {
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
     let mut suffix = String::new();
-    if let Some(dir) = std::env::var_os("FERRULE_CONFIG_DIR") {
+    if let Some(dir) = std::env::var_os("FOLIO_CONFIG_DIR") {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         dir.to_string_lossy().to_lowercase().hash(&mut h);
         suffix = format!("-{:x}", h.finish());
     }
-    (format!(r"Local\Ferrule-{user}{suffix}"), format!(r"\\.\pipe\Ferrule-{user}{suffix}"))
+    (format!(r"Local\Folio-{user}{suffix}"), format!(r"\\.\pipe\Folio-{user}{suffix}"))
 }
 
 pub fn decode(bytes: &[u8]) -> Option<Request> {
@@ -106,7 +106,7 @@ mod imp {
         /// Accepts forwarded launches on a background thread for the life of the process.
         pub fn start(self, on_request: impl Fn(Request) + Send + 'static) {
             std::thread::Builder::new()
-                .name("ferrule-instance".into())
+                .name("folio-instance".into())
                 .spawn(move || {
                     let name = wide(&self.pipe);
                     let mut first = true;
@@ -132,7 +132,7 @@ mod imp {
                         if h.is_invalid() {
                             failures += 1;
                             if failures > 5 {
-                                eprintln!("ferrule: couldn't listen for other launches");
+                                eprintln!("folio: couldn't listen for other launches");
                                 return;
                             }
                             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -220,9 +220,9 @@ mod tests {
 
     #[test]
     fn forwarded_launch_reaches_the_listener() {
-        // Private names so the test never talks to a real Ferrule.
+        // Private names so the test never talks to a real Folio.
         let id = std::process::id();
-        let (mutex, pipe) = (format!(r"Local\FerruleTest-{id}"), format!(r"\\.\pipe\FerruleTest-{id}"));
+        let (mutex, pipe) = (format!(r"Local\FolioTest-{id}"), format!(r"\\.\pipe\FolioTest-{id}"));
         let Claim::Primary(listener) = claim_named(&mutex, pipe.clone()) else { panic!("test instance already running") };
         assert!(matches!(claim_named(&mutex, pipe.clone()), Claim::Secondary), "same mutex name");
         let (tx, rx) = std::sync::mpsc::channel();

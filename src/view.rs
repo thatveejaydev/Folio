@@ -340,7 +340,7 @@ impl Explorer {
             }))
     }
 
-    /// Makes an element accept dropped items (from Ferrule or other apps) into `dest`.
+    /// Makes an element accept dropped items (from Folio or other apps) into `dest`.
     fn drop_target(&self, el: Stateful<Div>, dest: PathBuf, cx: &mut Context<Self>) -> Stateful<Div> {
         self.drop_target_styled(el, dest, true, cx)
     }
@@ -3108,7 +3108,7 @@ impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, fg, primary, danger, popover) = (theme.background, theme.foreground, theme.primary, theme.danger, theme.popover);
-        window.set_window_title(&format!("{} — Ferrule", self.tab().location.title()));
+        window.set_window_title(&format!("{} — Folio", self.tab().location.title()));
         self.scale.set(window.scale_factor());
         self.sync_preview(window, cx);
 
@@ -3255,7 +3255,7 @@ impl Render for Explorer {
                 this.commit_drop_hint(cx);
                 let p = ev.event.position;
                 let size = window.viewport_size();
-                if std::env::var_os("FERRULE_DEBUG").is_some() {
+                if std::env::var_os("FOLIO_DEBUG").is_some() {
                     eprintln!("drag move {p:?} viewport {size:?}");
                 }
                 if p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height {

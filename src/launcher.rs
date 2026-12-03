@@ -59,7 +59,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 fn debug(msg: impl FnOnce() -> String) {
-    if std::env::var_os("FERRULE_DEBUG").is_some() {
+    if std::env::var_os("FOLIO_DEBUG").is_some() {
         eprintln!("palette: {}", msg());
     }
 }
@@ -98,6 +98,10 @@ fn with_palette(cx: &mut App, f: impl FnOnce(&mut Palette, &mut Window, &mut Con
 
 /// Starts indexing and the search thread (background mode on).
 pub fn start(cx: &mut App) {
+    start_engine(cx, false);
+}
+
+fn start_engine(cx: &mut App, rescan: bool) {
     if launcher(cx).engine.is_some() {
         return;
     }
@@ -105,7 +109,7 @@ pub fn start(cx: &mut App) {
     let (changed_tx, changed_rx) = async_channel::bounded::<()>(1);
     let scope = index::Scope::from_prefs(cx.global::<Prefs>());
     debug(|| format!("indexing {:?}", scope.roots));
-    let service = IndexService::start(scope, index::index_path(), move || {
+    let service = IndexService::start(scope, index::index_path(), rescan, move || {
         let _ = changed_tx.try_send(());
     });
     let apps_list = Arc::new(Mutex::new(Vec::new()));
@@ -137,11 +141,21 @@ pub fn stop(cx: &mut App) {
     }
 }
 
-/// Restarts indexing with the current settings (drives / exclusions changed).
+/// Restarts indexing with the current settings (drives / exclusions changed). The saved
+/// index is reused when it still fits.
 pub fn restart(cx: &mut App) {
+    restart_engine(cx, false);
+}
+
+/// "Re-index now": walks every drive again (searches use the saved index meanwhile).
+pub fn reindex(cx: &mut App) {
+    restart_engine(cx, true);
+}
+
+fn restart_engine(cx: &mut App, rescan: bool) {
     if launcher(cx).engine.is_some() {
         stop(cx);
-        start(cx);
+        start_engine(cx, rescan);
         with_palette(cx, |p, _, cx| p.on_index_changed(cx));
     }
 }
@@ -294,7 +308,7 @@ pub fn ensure_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Palette>, 
             Some(w)
         }
         Err(e) => {
-            eprintln!("ferrule: couldn't open the search window: {e}");
+            eprintln!("folio: couldn't open the search window: {e}");
             None
         }
     }
@@ -332,6 +346,10 @@ pub struct Palette {
     /// Height last given to the window (logical pixels).
     shown_height: f32,
     searched_at: Instant,
+    /// Palette usage for ranking (rebuilt after each launch).
+    usage: Option<Arc<search::Usage>>,
+    /// An action asked for before the current query's results arrived (run when they do).
+    pending: Option<How>,
     _subscriptions: Vec<Subscription>,
     _ticker: Task<()>,
 }
@@ -382,6 +400,8 @@ impl Palette {
             press: None,
             shown_height: INPUT_HEIGHT + STATUS_HEIGHT,
             searched_at: Instant::now(),
+            usage: None,
+            pending: None,
             _subscriptions: vec![input_events, activation],
             _ticker: ticker,
         }
@@ -451,14 +471,24 @@ impl Palette {
         });
     }
 
-    fn search_context(cx: &App) -> search::Context {
+    fn search_context(&mut self, cx: &App) -> search::Context {
         let p = cx.global::<Prefs>();
-        search::Context { visibility: p.visibility(), home: dirs::home_dir(), counts: p.launch_counts.clone() }
+        let usage = self
+            .usage
+            .get_or_insert_with(|| Arc::new(search::Usage { launches: p.launches.clone(), picks: p.picks.clone() }))
+            .clone();
+        search::Context { visibility: p.visibility(), home: dirs::home_dir(), usage }
+    }
+
+    /// Whether the results on screen are for an older query (or still the recent list).
+    fn results_stale(&self) -> bool {
+        !self.query.trim().is_empty() && (self.recent || self.results.query != self.query)
     }
 
     fn on_query_changed(&mut self, cx: &mut Context<Self>) {
         self.query = self.input.read(cx).value().to_string();
         self.message = None;
+        self.pending = None;
         if self.query.trim().is_empty() {
             self.show_recent(cx);
         } else {
@@ -472,7 +502,7 @@ impl Palette {
         if self.query.trim().is_empty() {
             return;
         }
-        let ctx = Self::search_context(cx);
+        let ctx = self.search_context(cx);
         if let Some(engine) = cx.try_global::<Launcher>().and_then(|l| l.engine.as_ref()) {
             engine.searcher.search(self.query.clone(), ctx);
             self.searched_at = Instant::now();
@@ -519,6 +549,9 @@ impl Palette {
             self.scroll.scroll_to_item(0);
         }
         cx.notify();
+        if let Some(how) = self.pending.take() {
+            self.act(self.selected, how, cx);
+        }
     }
 
     fn on_index_changed(&mut self, cx: &mut Context<Self>) {
@@ -569,23 +602,23 @@ impl Palette {
     }
 
     fn open(&mut self, _: &PaletteOpen, _: &mut Window, cx: &mut Context<Self>) {
-        self.act(self.selected, How::Open, cx);
+        self.act_when_ready(How::Open, cx);
     }
 
     fn open_location(&mut self, _: &PaletteOpenLocation, _: &mut Window, cx: &mut Context<Self>) {
-        self.act(self.selected, How::Location, cx);
+        self.act_when_ready(How::Location, cx);
     }
 
     fn run_as_admin(&mut self, _: &PaletteRunAsAdmin, _: &mut Window, cx: &mut Context<Self>) {
-        self.act(self.selected, How::Admin, cx);
+        self.act_when_ready(How::Admin, cx);
     }
 
     fn open_with(&mut self, _: &PaletteOpenWith, _: &mut Window, cx: &mut Context<Self>) {
-        self.act(self.selected, How::OpenWith, cx);
+        self.act_when_ready(How::OpenWith, cx);
     }
 
     fn properties(&mut self, _: &PaletteProperties, _: &mut Window, cx: &mut Context<Self>) {
-        self.act(self.selected, How::Properties, cx);
+        self.act_when_ready(How::Properties, cx);
     }
 
     fn copy_path(&mut self, _: &PaletteCopyPath, _: &mut Window, cx: &mut Context<Self>) {
@@ -614,12 +647,23 @@ impl Palette {
         shell::show_shell_menu(shell::MenuTarget::Items(vec![path]), x, y, false, |_| {});
     }
 
+    /// Keyboard actions wait for the current query's results, so Enter never opens a result
+    /// of what was typed before.
+    fn act_when_ready(&mut self, how: How, cx: &mut Context<Self>) {
+        let engine_on = cx.try_global::<Launcher>().is_some_and(|l| l.engine.is_some());
+        if engine_on && self.results_stale() {
+            self.pending = Some(how);
+            return;
+        }
+        self.act(self.selected, how, cx);
+    }
+
     fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.message = Some(message.into());
         cx.notify();
     }
 
-    fn record(hit: &Hit, cx: &mut App) {
+    fn record(&mut self, hit: &Hit, cx: &mut App) {
         let launch = RecentLaunch {
             key: hit.key(),
             name: hit.name.clone(),
@@ -630,8 +674,10 @@ impl Palette {
             },
             is_dir: matches!(hit.kind, HitKind::File { is_dir: true }),
         };
-        cx.update_global::<Prefs, _>(|p, _| p.record_launch(launch));
+        let query = if self.recent { String::new() } else { self.results.query.clone() };
+        cx.update_global::<Prefs, _>(|p, _| p.record_launch(launch, &query, search::now_secs()));
         cx.global::<Prefs>().save();
+        self.usage = None;
     }
 
     /// Runs an action on result `i`.
@@ -646,7 +692,7 @@ impl Palette {
         match how {
             How::Open if is_dir => {
                 if let Some(p) = hit.path.clone() {
-                    Self::record(&hit, cx);
+                    self.record(&hit, cx);
                     cx.defer(move |cx| {
                         hide(cx);
                         crate::open_window(Location::Dir(p), None, cx);
@@ -660,7 +706,7 @@ impl Palette {
                     return;
                 };
                 let Some(parent) = p.parent().map(Path::to_path_buf) else { return };
-                Self::record(&hit, cx);
+                self.record(&hit, cx);
                 cx.defer(move |cx| {
                     hide(cx);
                     crate::open_window(Location::Dir(parent), Some(p), cx);
@@ -705,7 +751,7 @@ impl Palette {
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else { return };
             let _ = this.update(cx, |p, cx| match result {
-                Ok(()) => Self::record(&hit, cx),
+                Ok(()) => p.record(&hit, cx),
                 Err(e) if e == "Cancelled." => {}
                 Err(e) => {
                     p.message = Some(format!("Couldn't open {}: {e}", hit.name));
@@ -756,8 +802,8 @@ impl Palette {
     fn hints(&self) -> &'static str {
         match self.hit(self.selected).map(|h| &h.kind) {
             Some(HitKind::App(_)) => "Enter open · Ctrl+Shift+Enter as admin · Ctrl+Enter file location",
-            Some(HitKind::File { is_dir: true }) => "Enter open in Ferrule · Ctrl+Enter show in parent · Ctrl+Shift+C copy path",
-            Some(HitKind::File { .. }) => "Enter open · Ctrl+Enter show in Ferrule · Shift+Enter open with",
+            Some(HitKind::File { is_dir: true }) => "Enter open in Folio · Ctrl+Enter show in parent · Ctrl+Shift+C copy path",
+            Some(HitKind::File { .. }) => "Enter open · Ctrl+Enter show in Folio · Shift+Enter open with",
             None => "Esc close",
         }
     }
