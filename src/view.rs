@@ -477,7 +477,7 @@ impl Explorer {
                         }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(ix, window, cx)))
-                    .on_drag(drag, |d: &DraggedTab, _, _, cx: &mut App| cx.new(|_| DragChip { text: format!("Move tab “{}”", d.title) }))
+                    .on_drag(drag, |d: &DraggedTab, _, _, cx: &mut App| cx.new(|_| DragChip { offset: Default::default(), text: format!("Move tab “{}”", d.title) }))
                     .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| this.move_tab(d.ix, ix, cx)))
                     .child(tab_icon)
@@ -1242,7 +1242,7 @@ impl Explorer {
                 let (title, collection_id) = (t.label.clone(), t.collection);
                 row = row
                     .on_drag(DraggedPin { ix: pin, title, collection: collection_id, path: path.clone() }, |d: &DraggedPin, _, _, cx: &mut App| {
-                        cx.new(|_| DragChip { text: format!("Move “{}”", d.title) })
+                        cx.new(|_| DragChip { offset: Default::default(), text: format!("Move “{}”", d.title) })
                     })
                     .drag_over::<DraggedPin>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drop(cx.listener(move |this, d: &DraggedPin, window, cx| {
@@ -1256,7 +1256,7 @@ impl Explorer {
             } else if matches!(t.kind, SidebarKind::Tree | SidebarKind::Drive) && drive.as_ref().is_none_or(|d| d.connected) {
                 if let Location::Dir(p) = &t.location {
                     let folder = DraggedFolder { path: p.clone(), title: t.label.clone() };
-                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { text: d.title.clone() }));
+                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { offset: Default::default(), text: d.title.clone() }));
                 }
             }
             let row = match t.location.dir() {
@@ -1396,7 +1396,7 @@ impl Explorer {
             )
             // Drag the heading onto another one to reorder the collections.
             .on_drag(DraggedCollection { id, name: name.clone() }, |d: &DraggedCollection, _, _, cx: &mut App| {
-                cx.new(|_| DragChip { text: format!("Move “{}”", d.name) })
+                cx.new(|_| DragChip { offset: Default::default(), text: format!("Move “{}”", d.name) })
             })
             .drag_over::<DraggedCollection>(move |s, d: &DraggedCollection, _, _| if d.id != id { s.bg(drop_bg).border_color(ring) } else { s })
             .on_drop(cx.listener(move |this, d: &DraggedCollection, _, cx| {
@@ -1613,15 +1613,18 @@ impl Explorer {
         })
     }
 
-    /// Makes the name part of an item draggable (the rest of a row starts box selection).
+    /// Makes an item draggable: a whole Details row, a List line's icon + name, or an icon cell.
     fn drag_source(&self, el: Stateful<Div>, entry: &Entry, selected: bool, selection: &[PathBuf], renaming: bool) -> Stateful<Div> {
+        // Runs before the list's own mouse-down (children first), telling it not to start box selection.
+        let pressed = self.press_on_item.clone();
+        let el = el.on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true));
         if !entry.is_real() || renaming {
             return el;
         }
         let paths = if selected { selection.to_vec() } else { vec![entry.path.clone()] };
         let n = paths.len();
         let chip = if n == 1 { entry.name.clone() } else { format!("{n} items") };
-        el.on_drag(DraggedItems { paths }, move |_, _, _, cx: &mut App| cx.new(|_| DragChip { text: chip.clone() }))
+        el.on_drag(DraggedItems { paths }, move |_, offset, _, cx: &mut App| cx.new(|_| DragChip { offset, text: chip.clone() }))
     }
 
     fn rename_box(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1711,14 +1714,14 @@ impl Explorer {
         let name_cell: AnyElement = if renaming {
             self.rename_box(cx)
         } else {
-            let el = h_flex()
+            h_flex()
                 .id(("name", ix))
                 .min_w_0()
                 .flex_shrink(1.)
                 .gap_2()
                 .child(self.entry_image(&entry, 16., false, muted))
-                .child(div().min_w_0().truncate().child(entry.display_name(show_ext).to_string()));
-            self.drag_source(el, &entry, selected, &selection, renaming).into_any_element()
+                .child(div().min_w_0().truncate().child(entry.display_name(show_ext).to_string()))
+                .into_any_element()
         };
         let accepts_drop = entry.is_dir && !selected && entry.drive.as_ref().is_none_or(|d| d.connected) && entry.original.is_none();
         let content = h_flex()
@@ -1749,6 +1752,8 @@ impl Explorer {
             .when_some(cols.kind, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_color(muted).child(entry.kind.clone())))
             .when_some(cols.size, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_right().text_color(muted).child(entry.size_text())))
             .child(div().flex_1());
+        // The whole row drags; box selection starts only from the space between / below rows.
+        let content = self.drag_source(content, &entry, selected, &selection, renaming);
         let row = h_flex()
             .id(("row", ix))
             .group(ROW_GROUP)
@@ -2051,7 +2056,7 @@ impl Explorer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    if this.renaming.is_none() && this.marquee_allowed(ev.position) {
+                    if this.marquee_allowed() && this.renaming.is_none() {
                         window.focus(&this.list_focus, cx);
                         this.begin_marquee(ev.position, ev.modifiers.control || ev.modifiers.shift);
                     }
@@ -3725,7 +3730,8 @@ impl Render for Explorer {
                         div()
                             .absolute()
                             .left(h.position.x + px(20.))
-                            .top(h.position.y + px(30.))
+                            // Below the drag chip (DragChip::render).
+                            .top(h.position.y + px(38.))
                             .px_2()
                             .py_1()
                             .rounded_md()

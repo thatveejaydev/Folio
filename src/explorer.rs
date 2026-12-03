@@ -876,6 +876,9 @@ pub struct DraggedItems {
 }
 
 pub struct DragChip {
+    /// Where the press was inside the drag source. GPUI keeps the preview at that same offset
+    /// from the cursor, so the chip is shifted by it to sit next to the cursor instead.
+    pub offset: Point<Pixels>,
     pub text: String,
 }
 
@@ -887,7 +890,7 @@ pub fn folder_label(p: &Path) -> String {
 impl Render for DragChip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::ActiveTheme;
-        div()
+        let chip = div()
             .px_2()
             .py_1()
             .rounded_md()
@@ -896,7 +899,12 @@ impl Render for DragChip {
             .border_1()
             .border_color(cx.theme().border)
             .text_color(cx.theme().foreground)
-            .child(self.text.clone())
+            .child(self.text.clone());
+        if self.offset == Point::default() {
+            return chip;
+        }
+        // Just below-right of the cursor, above the drop hint (view.rs, `left`/`top` of the hint).
+        div().pl(self.offset.x + px(20.)).pt(self.offset.y + px(6.)).child(chip)
     }
 }
 
@@ -973,6 +981,8 @@ pub struct Explorer {
     pub name_end: Cell<f32>,
     /// Where name text starts in a Details / List row (content x).
     pub name_start: Cell<f32>,
+    /// Set by an item's icon + name on left mouse-down; consumed by the list's mouse-down.
+    pub press_on_item: std::rc::Rc<Cell<bool>>,
     /// The file list has keyboard focus (cursor ring shown).
     pub list_focus_visible: Cell<bool>,
     pub tab_scroll: ScrollHandle,
@@ -1218,6 +1228,7 @@ impl Explorer {
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             name_end: Cell::new(400.),
             name_start: Cell::new(16.),
+            press_on_item: Default::default(),
             list_focus_visible: Cell::new(false),
             tab_scroll: ScrollHandle::new(),
             dragging_out: None,
@@ -2723,22 +2734,10 @@ impl Explorer {
         self.grid().item_at(self.to_content(position), self.tab().entries.len())
     }
 
-    /// Whether a press here may start box selection: empty space, or the non-name columns
-    /// of a Details row / the margin of an icon cell.
-    pub fn marquee_allowed(&self, position: Point<Pixels>) -> bool {
-        let Some(ix) = self.item_at(position) else { return true };
-        let g = self.grid();
-        let c = self.to_content(position);
-        let cell = g.cell(ix);
-        if g.is_grid() {
-            let inset = px(6.);
-            return c.x < cell.left() + inset || c.x > cell.right() - inset || c.y < cell.top() + px(3.) || c.y > cell.bottom() - px(3.);
-        }
-        // Past the end of the name text (estimated), or past the Name column.
-        let show_ext = true;
-        let chars = self.tab().entries[ix].display_name(show_ext).chars().count() as f32;
-        let text_end = self.name_start.get() + 24. + chars * 7.2 + 10.;
-        c.x > px(text_end.min(self.name_end.get()))
+    /// Whether a press may start box selection: anywhere except an item's icon + name, which
+    /// is a drag source and flags `press_on_item` before the list sees the press.
+    pub fn marquee_allowed(&self) -> bool {
+        !self.press_on_item.replace(false)
     }
 
     /// The ⌄ after a breadcrumb: that folder's subfolders.

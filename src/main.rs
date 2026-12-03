@@ -44,6 +44,11 @@ pub fn apply_theme(t: ThemePref, window: Option<&mut Window>, cx: &mut App) {
     if cx.global::<Theme>().mode.is_dark() {
         Theme::update(cx, explorer_dark);
     }
+    // Text on red surfaces (danger buttons, the title bar's close button): white, not a red tint.
+    Theme::update(cx, |t| {
+        t.danger_foreground = gpui::white();
+        t.button_danger_foreground = gpui::white();
+    });
 }
 
 /// Windows 11 File Explorer's dark palette (sampled from Explorer itself): a #202020 tab
