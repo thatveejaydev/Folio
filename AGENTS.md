@@ -32,8 +32,7 @@ in them, so `cargo run` never forwards to or alters the installed Folio. Release
 target folder share the installed copy's identity: quit it first or use `--standalone`.
 
 Releases: `.\release.ps1` packages with Velopack into `dist\releases`; `-Publish` publishes a GitHub release
-in this repo (`thatveejaydev/folio`, tag `v<version>`; bump Cargo.toml, commit and push master first), mirrored
-to the old `folio-releases` repo while `$BridgeRepo` is set. See README
+in this repo (`thatveejaydev/folio`, tag `v<version>`; bump Cargo.toml, commit and push master first). See README
 "Install and update".
 
 ## Architecture

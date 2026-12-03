@@ -15,9 +15,9 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
 $Repo = 'https://github.com/thatveejaydev/folio'
-# Folio 0.1.0-0.1.2 look for updates here. Releases are mirrored to it until one built with
-# $Repo above has gone out; then set this to $null and archive that repo.
-$BridgeRepo = 'https://github.com/thatveejaydev/folio-releases'
+# A second repo to mirror releases to (was folio-releases, used by 0.1.0-0.1.2; 0.1.3 bridged
+# them to $Repo). Unused now.
+$BridgeRepo = $null
 # Velopack installs to %LOCALAPPDATA%\<PackId>. Not "Folio": that folder holds the search index.
 $PackId = 'FolioApp'
 $Out = 'dist\releases'

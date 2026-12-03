@@ -25,9 +25,8 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 ## Install and update
 
 Folio is installed and updated with [Velopack](https://velopack.io). Releases are published to this
-repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 check the old
-`thatveejaydev/folio-releases` repository, so `release.ps1` mirrors releases there until one built
-against this repository has shipped; after that it can be archived.
+repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used the old
+`thatveejaydev/folio-releases` repository; 0.1.3 was published to both to move them over.
 
     .\release.ps1             # build and package into dist\releases (nothing uploaded)
     .\release.ps1 -Publish    # also publish to GitHub and tag the commit
