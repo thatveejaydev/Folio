@@ -408,7 +408,7 @@ impl Palette {
     }
 
     fn hits(&self) -> impl Iterator<Item = &Hit> {
-        self.results.apps.iter().chain(&self.results.files).chain(&self.results.more_apps)
+        self.results.workspaces.iter().chain(&self.results.apps).chain(&self.results.files).chain(&self.results.more_apps)
     }
 
     fn hit(&self, i: usize) -> Option<&Hit> {
@@ -416,7 +416,7 @@ impl Palette {
     }
 
     fn hit_count(&self) -> usize {
-        self.results.apps.len() + self.results.files.len() + self.results.more_apps.len()
+        self.results.workspaces.len() + self.results.apps.len() + self.results.files.len() + self.results.more_apps.len()
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -432,6 +432,7 @@ impl Palette {
         if self.recent {
             section(&mut rows, "Recent", self.hit_count());
         } else {
+            section(&mut rows, "Workspaces", self.results.workspaces.len());
             section(&mut rows, "Apps", self.results.apps.len());
             section(&mut rows, "Files and folders", self.results.files.len());
             section(&mut rows, "More apps", self.results.more_apps.len());
@@ -477,7 +478,13 @@ impl Palette {
             .usage
             .get_or_insert_with(|| Arc::new(search::Usage { launches: p.launches.clone(), picks: p.picks.clone() }))
             .clone();
-        search::Context { visibility: p.visibility(), home: dirs::home_dir(), usage }
+        let workspaces = Arc::new(
+            p.workspaces
+                .iter()
+                .map(|w| search::WorkspaceInfo { id: w.id, name: w.name.clone(), folders: w.folders.len(), icon: w.icon_path(), color: w.rgb() })
+                .collect(),
+        );
+        search::Context { visibility: p.visibility(), home: dirs::home_dir(), usage, workspaces }
     }
 
     /// Whether the results on screen are for an older query (or still the recent list).
@@ -530,7 +537,7 @@ impl Palette {
                 score: 0,
             })
             .collect();
-        self.results = Results { query: String::new(), apps: Vec::new(), files: recent, more_apps: Vec::new() };
+        self.results = Results { query: String::new(), files: recent, ..Default::default() };
         self.recent = true;
         self.selected = 0;
         self.scroll.scroll_to_item(0);
@@ -623,6 +630,10 @@ impl Palette {
 
     fn copy_path(&mut self, _: &PaletteCopyPath, _: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.hit(self.selected).cloned() else { return };
+        if matches!(hit.kind, HitKind::Workspace { .. }) {
+            self.fail("A workspace has no single path to copy.", cx);
+            return;
+        }
         match &hit.path {
             Some(p) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
@@ -638,6 +649,9 @@ impl Palette {
     }
 
     fn context_menu(&mut self, i: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hit(i).is_some_and(|h| matches!(h.kind, HitKind::Workspace { .. })) {
+            return;
+        }
         let Some(path) = self.hit(i).and_then(|h| h.path.clone()) else {
             self.fail("This app has no file to show a menu for.", cx);
             return;
@@ -670,7 +684,7 @@ impl Palette {
             path: hit.path.clone(),
             app_id: match &hit.kind {
                 HitKind::App(a) => Some(a.id.clone()),
-                HitKind::File { .. } => None,
+                HitKind::File { .. } | HitKind::Workspace { .. } => None,
             },
             is_dir: matches!(hit.kind, HitKind::File { is_dir: true }),
         };
@@ -683,9 +697,46 @@ impl Palette {
     /// Runs an action on result `i`.
     fn act(&mut self, i: usize, how: How, cx: &mut Context<Self>) {
         let Some(hit) = self.hit(i).cloned() else { return };
+        // Workspaces: Enter shows the workspace (its window, or a new one); Ctrl+Enter
+        // switches the most recent window to it. Not added to the recent list (that holds
+        // files and apps), but the pick still ranks it higher next time.
+        if let HitKind::Workspace { id, .. } = hit.kind {
+            let new_window = match how {
+                How::Open => true,
+                How::Location => false,
+                _ => {
+                    self.fail("That works on files and apps, not workspaces.", cx);
+                    return;
+                }
+            };
+            let query = self.results.query.clone();
+            cx.update_global::<Prefs, _>(|p, _| {
+                let q = search::pick_query(&query);
+                let now = search::now_secs();
+                let stat = p.launches.entry(hit.key()).or_default();
+                stat.count += 1;
+                stat.last = now;
+                if !q.is_empty() {
+                    match p.picks.iter_mut().find(|x| x.query == q && x.key == hit.key()) {
+                        Some(x) => {
+                            x.count += 1;
+                            x.last = now;
+                        }
+                        None => p.picks.push(crate::prefs::Pick { query: q, key: hit.key(), count: 1, last: now }),
+                    }
+                }
+            });
+            cx.global::<Prefs>().save();
+            self.usage = None;
+            cx.defer(move |cx| {
+                hide(cx);
+                crate::show_workspace(id, new_window, cx);
+            });
+            return;
+        }
         let app = match &hit.kind {
             HitKind::App(a) => Some(a.clone()),
-            HitKind::File { .. } => None,
+            HitKind::File { .. } | HitKind::Workspace { .. } => None,
         };
         let is_dir = matches!(hit.kind, HitKind::File { is_dir: true });
         // In-process actions.
@@ -775,6 +826,17 @@ impl Palette {
     }
 
     fn icon_for(&mut self, hit: &Hit, scale: f32, muted: Hsla) -> AnyElement {
+        if let HitKind::Workspace { icon, color, .. } = hit.kind {
+            let tint: Hsla = color.map_or(muted, |c| rgb(c).into());
+            return div()
+                .size(px(ICON_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(Icon::new(IconName::File).path(icon).text_color(tint))
+                .into_any_element();
+        }
         let source = match (&hit.kind, &hit.path) {
             (HitKind::App(a), _) => Some(Source::Item { path: PathBuf::from(a.launch_path()), mode: ImageMode::Icon, modified: None }),
             (HitKind::File { is_dir }, Some(p)) => Some(icons::path_source(p, *is_dir)),
@@ -787,7 +849,7 @@ impl Palette {
         let name = match hit.kind {
             HitKind::App(_) => IconName::LayoutDashboard,
             HitKind::File { is_dir: true } => IconName::Folder,
-            HitKind::File { is_dir: false } => IconName::File,
+            HitKind::File { is_dir: false } | HitKind::Workspace { .. } => IconName::File,
         };
         div()
             .size(px(ICON_SIZE))
@@ -802,6 +864,7 @@ impl Palette {
     fn hints(&self) -> &'static str {
         match self.hit(self.selected).map(|h| &h.kind) {
             Some(HitKind::App(_)) => "Enter open · Ctrl+Shift+Enter as admin · Ctrl+Enter file location",
+            Some(HitKind::Workspace { .. }) => "Enter show in a window · Ctrl+Enter switch the current window",
             Some(HitKind::File { is_dir: true }) => "Enter open in Folio · Ctrl+Enter show in parent · Ctrl+Shift+C copy path",
             Some(HitKind::File { .. }) => "Enter open · Ctrl+Enter show in Folio · Shift+Enter open with",
             None => "Esc close",
@@ -851,6 +914,7 @@ impl Render for Palette {
                         HitKind::App(_) => "App",
                         HitKind::File { is_dir: true } => "Folder",
                         HitKind::File { is_dir: false } => "",
+                        HitKind::Workspace { .. } => "Workspace",
                     };
                     let draggable = matches!(hit.kind, HitKind::File { .. }) && hit.path.is_some();
                     list = list.child(

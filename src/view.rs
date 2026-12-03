@@ -225,10 +225,18 @@ pub struct DraggedTab {
     pub title: String,
 }
 
-/// A pinned folder being dragged to a new position.
+/// A workspace folder being dragged to a new position (only within the same workspace).
 #[derive(Clone)]
 pub struct DraggedPin {
     pub ix: usize,
+    pub title: String,
+    pub workspace: u64,
+}
+
+/// A sidebar tree / drive folder being dragged (only the workspace header accepts it).
+#[derive(Clone)]
+pub struct DraggedFolder {
+    pub path: PathBuf,
     pub title: String,
 }
 
@@ -647,6 +655,7 @@ impl Explorer {
                     .border_color(border)
                     .rounded_md()
                     .shadow_lg()
+                    .occlude()
                     .children(self.completions.iter().enumerate().map(|(i, c)| {
                         h_flex()
                             .id(("completion", i))
@@ -974,8 +983,53 @@ impl Explorer {
             theme.drop_target,
         );
         let width = cx.global::<Prefs>().sidebar_width;
-        let has_pins = !cx.global::<Prefs>().pins.is_empty();
+        let has_pins = !self.workspace_folders(cx).is_empty();
+        let workspace_id = self.current_workspace(cx).id;
         let heading = |text: &'static str| div().px_3().pt_3().pb_1().text_xs().text_color(muted).child(text);
+        let (quick_open, drives_open) = (cx.global::<Prefs>().sidebar_quick_open, cx.global::<Prefs>().sidebar_drives_open);
+        // A section heading that collapses / expands its section.
+        let toggle_heading = |id: &'static str, text: &'static str, open: bool, quick: bool, cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("{text}, {}", if open { "expanded" } else { "collapsed" })))
+                .aria_expanded(open)
+                .tab_stop(true)
+                .mx_1()
+                .mt_2()
+                .px_1()
+                .h(px(22.))
+                .gap_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(muted)
+                .border_1()
+                .border_color(transparent_black())
+                .focus_visible(move |s| s.border_color(ring))
+                .hover(move |d| d.bg(hover))
+                .tooltip(tip(if open { format!("Hide {text}") } else { format!("Show {text}") }))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_sidebar_section(quick, cx)))
+                .child(icon(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).xsmall())
+                .child(text)
+                .into_any_element()
+        };
+        let empty_hint = || {
+            div()
+                .id("workspace-empty")
+                .mx_1()
+                .px_2()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_dashed()
+                .border_color(border)
+                .text_xs()
+                .text_color(muted)
+                .whitespace_normal()
+                .child("Drag folders here, or right-click a folder → Add to workspace…")
+                .into_any_element()
+        };
         let focused = window.last_input_was_keyboard() && self.sidebar_focus.is_focused(window);
         let current = self.tab().location.clone();
         let targets = self.sidebar_targets(cx);
@@ -1000,22 +1054,31 @@ impl Explorer {
             .on_action(cx.listener(Self::pin_up))
             .on_action(cx.listener(Self::pin_down));
 
-        let mut pinned_heading = false;
-        for (i, t) in targets.into_iter().enumerate() {
-            match t.kind {
-                SidebarKind::Pin if !pinned_heading => {
-                    col = col.child(heading("Pinned"));
-                    pinned_heading = true;
-                }
-                SidebarKind::RecycleBin => {
-                    if !has_pins {
-                        col = col.child(heading("Pinned")).child(div().px_3().text_xs().text_color(muted).child("Right-click a folder → Pin to sidebar"));
+        // Sections in order: Quick access, Workspaces, Drives. Each heading is drawn before
+        // its first row (or where the section would be, when it's collapsed or empty).
+        let section_of = |k: SidebarKind| match k {
+            SidebarKind::Home | SidebarKind::Quick | SidebarKind::RecycleBin => 0,
+            SidebarKind::Pin => 1,
+            SidebarKind::ThisPc | SidebarKind::Drive | SidebarKind::Tree => 2,
+        };
+        let mut next_section = 0;
+        let mut open_sections = |upto: usize, col: Stateful<Div>, cx: &mut Context<Self>| -> Stateful<Div> {
+            let mut col = col;
+            while next_section <= upto {
+                col = match next_section {
+                    0 => col.child(toggle_heading("section-quick", "Quick access", quick_open, true, cx)),
+                    1 => {
+                        let col = col.child(heading("Workspaces")).child(self.render_workspace_header(cx));
+                        if has_pins { col } else { col.child(empty_hint()) }
                     }
-                    col = col.child(div().h(px(6.)));
-                }
-                SidebarKind::ThisPc => col = col.child(heading("Drives")),
-                _ => {}
+                    _ => col.child(toggle_heading("section-drives", "Drives", drives_open, false, cx)),
+                };
+                next_section += 1;
             }
+            col
+        };
+        for (i, t) in targets.into_iter().enumerate() {
+            col = open_sections(section_of(t.kind), col, cx);
             let is_current = t.location == current;
             let is_cursor = focused && i == self.sidebar_cursor;
             let expanded = match &t.location {
@@ -1043,7 +1106,10 @@ impl Explorer {
                 (Location::Dir(p), _) => p.display().to_string(),
                 (l, _) => l.title(),
             };
-            let missing = matches!(t.kind, SidebarKind::Pin) && matches!(&t.location, Location::Dir(p) if fs::unc_server(p).is_none() && !p.exists());
+            // Checked on a worker thread (never here: a sleeping drive would stall drawing).
+            let missing = matches!(t.kind, SidebarKind::Pin) && matches!(&t.location, Location::Dir(p) if self.folder_missing(p));
+            let tooltip = if missing { format!("{tooltip}
+Not available") } else { tooltip };
             let loc = t.location.clone();
             let chevron: AnyElement = if t.tree {
                 let p = t.location.dir().map(Path::to_path_buf);
@@ -1117,9 +1183,20 @@ impl Explorer {
             if let Some(pin) = t.pin {
                 let title = t.label.clone();
                 row = row
-                    .on_drag(DraggedPin { ix: pin, title }, |d: &DraggedPin, _, _, cx: &mut App| cx.new(|_| DragChip { text: format!("Move “{}”", d.title) }))
-                    .drag_over::<DraggedPin>(move |s, _, _, _| s.bg(drop_bg))
-                    .on_drop(cx.listener(move |this, d: &DraggedPin, _, cx| this.move_pin(d.ix, pin, cx)));
+                    .on_drag(DraggedPin { ix: pin, title, workspace: workspace_id }, |d: &DraggedPin, _, _, cx: &mut App| {
+                        cx.new(|_| DragChip { text: format!("Move “{}”", d.title) })
+                    })
+                    .drag_over::<DraggedPin>(move |s, d: &DraggedPin, _, _| if d.workspace == workspace_id { s.bg(drop_bg) } else { s })
+                    .on_drop(cx.listener(move |this, d: &DraggedPin, _, cx| {
+                        if d.workspace == this.current_workspace(cx).id {
+                            this.move_pin(d.ix, pin, cx)
+                        }
+                    }));
+            } else if matches!(t.kind, SidebarKind::Tree | SidebarKind::Drive) && drive.as_ref().is_none_or(|d| d.connected) {
+                if let Location::Dir(p) = &t.location {
+                    let folder = DraggedFolder { path: p.clone(), title: t.label.clone() };
+                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { text: d.title.clone() }));
+                }
             }
             let row = match t.location.dir() {
                 Some(d) if drive.as_ref().is_none_or(|d| d.connected) => self.drop_target(row, d.to_path_buf(), cx),
@@ -1133,6 +1210,8 @@ impl Explorer {
             }
             col = col.child(item);
         }
+        // Headings of sections with no rows after the last one (collapsed Drives, empty workspace).
+        col = open_sections(2, col, cx);
         if self.prefs(cx).show_network {
             col = col.child(heading("Network"));
             col = col.child(
@@ -1177,6 +1256,124 @@ impl Explorer {
                     }),
                 ),
         )
+    }
+
+    /// The sidebar's first section header: this window's workspace with its switcher, and
+    /// "Open all in tabs". Dropping folders here adds them to the workspace.
+    fn render_workspace_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, hover, drop_bg, ring, fg) = (theme.muted_foreground, theme.list_hover, theme.drop_target, theme.ring, theme.foreground);
+        let w = self.current_workspace(cx);
+        let (name, count) = (w.name.clone(), w.folders.len());
+        let (ws_icon, ws_tint) = (w.icon_path(), Self::workspace_tint(w).unwrap_or(muted));
+        let anchor = self.workspace_anchor.clone();
+        // Folders dragged from the file list (all selected items must be folders).
+        let folders_of = |this: &Explorer, paths: &[PathBuf]| -> Option<Vec<PathBuf>> {
+            let entries = &this.tab().entries;
+            let all = !paths.is_empty()
+                && paths.iter().all(|p| entries.iter().any(|e| e.path == *p && e.is_dir && e.is_real()));
+            all.then(|| paths.to_vec())
+        };
+        let cue = format!("Add to {name}");
+        let (cue1, cue2) = (cue.clone(), cue.clone());
+        let switcher = h_flex()
+            .id("workspace-switcher")
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("Workspace: {name}, {count} folders. Switch workspace (Ctrl+Alt+W)")))
+            .tab_stop(true)
+            .flex_1()
+            .min_w_0()
+            .h(px(24.))
+            .px_1()
+            .gap_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |d| d.bg(hover))
+            .tooltip(tip("Switch workspace (Ctrl+Alt+W)".to_string()))
+            .on_click(cx.listener(|this, _, w, cx| this.open_workspace_menu(w, cx)))
+            .child(icon(ws_icon).xsmall().text_color(ws_tint).flex_shrink_0())
+            .child(div().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(name.clone()))
+            .child(icon("icons/chevron-down.svg").xsmall().text_color(muted).flex_shrink_0())
+            .child(canvas(move |bounds, _, _| anchor.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0());
+        let open_all = self
+            .button("workspace-open-all", Some("icons/panel-top.svg"), None, "Open all in tabs", count > 0, cx, |this, _, w, cx| {
+                this.open_workspace_tabs(w, cx)
+            })
+            .text_color(muted);
+        h_flex()
+            .id("workspace-header")
+            .relative()
+            .px_1()
+            .pt_2()
+            .pb_1()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(transparent_black())
+            .drag_over::<DraggedFolder>(move |s, _, _, _| s.bg(drop_bg).border_color(ring))
+            .drag_over::<DraggedItems>(move |s, _, _, _| s.bg(drop_bg).border_color(ring))
+            .on_drag_move::<DraggedItems>(cx.listener(move |this, ev: &DragMoveEvent<DraggedItems>, _, cx| {
+                if ev.bounds.contains(&ev.event.position) {
+                    let ok = folders_of(this, &ev.drag(cx).paths).is_some();
+                    let text = if ok { cue1.clone() } else { "Only folders can be added to a workspace".into() };
+                    this.show_drop_hint(PathBuf::new(), text, ok, ev.event.position);
+                }
+            }))
+            .on_drag_move::<DraggedFolder>(cx.listener(move |this, ev: &DragMoveEvent<DraggedFolder>, _, _| {
+                if ev.bounds.contains(&ev.event.position) {
+                    this.show_drop_hint(PathBuf::new(), cue2.clone(), true, ev.event.position);
+                }
+            }))
+            .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| {
+                this.clear_drop_hint();
+                match folders_of(this, &d.paths) {
+                    Some(paths) => this.add_to_current_workspace(paths, cx),
+                    None => this.announce("Only folders can be added to a workspace"),
+                }
+            }))
+            .on_drop(cx.listener(|this, d: &DraggedFolder, _, cx| {
+                this.clear_drop_hint();
+                this.add_to_current_workspace(vec![d.path.clone()], cx)
+            }))
+            .child(switcher)
+            .child(open_all)
+    }
+
+    /// The workspace name in the title bar (opens the switcher).
+    fn render_workspace_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, hover, border) = (theme.muted_foreground, theme.list_hover, theme.border);
+        let w = self.current_workspace(cx);
+        let (name, ws_icon, tint) = (w.name.clone(), w.icon_path(), Self::workspace_tint(w));
+        h_flex()
+            .id("workspace-pill")
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("Workspace: {name}. Switch workspace")))
+            .flex_shrink_0()
+            .max_w(px(180.))
+            .h(px(24.))
+            .mr_2()
+            .px_2()
+            .gap_1()
+            .rounded_full()
+            .border_1()
+            .border_color(tint.map_or(border, |t| t.opacity(0.6)))
+            .when_some(tint, |d, t| d.bg(t.opacity(0.12)))
+            .text_xs()
+            .text_color(muted)
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
+                let items = this.workspace_menu(cx);
+                let pos = ev.position();
+                this.open_menu("Workspaces", point(pos.x, pos.y + px(12.)), items, w, cx);
+            }))
+            .child(icon(ws_icon).xsmall().flex_shrink_0().when_some(tint, |i, t| i.text_color(t)))
+            .child(div().min_w_0().truncate().child(name))
     }
 
     // ---- file list ---------------------------------------------------------------------------------
@@ -2704,12 +2901,12 @@ impl Explorer {
                 .text_color(muted)
                 .child(*text)
                 .into_any_element(),
-            MenuItem::Action { label, shortcut, enabled, checked, danger: is_danger, icon: item_icon, bold, .. } => {
+            MenuItem::Action { label, shortcut, enabled, checked, danger: is_danger, icon: item_icon, bold, tint, .. } => {
                 let enabled = *enabled;
                 let lead: AnyElement = if checked == &Some(true) {
                     icon("icons/check.svg").small().into_any_element()
                 } else if let Some(path) = item_icon {
-                    icon(*path).small().text_color(if *is_danger { danger } else { muted }).into_any_element()
+                    icon(*path).small().text_color(if *is_danger { danger } else { tint.unwrap_or(muted) }).into_any_element()
                 } else {
                     div().into_any_element()
                 };
@@ -2737,7 +2934,10 @@ impl Explorer {
                             }
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.menu_activate(i, window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.menu_activate(i, window, cx);
+                    }))
                     .child(h_flex().w(px(16.)).flex_shrink_0().justify_center().child(lead))
                     .child(div().flex_1().whitespace_nowrap().child(label.clone()))
                     .when_some(*shortcut, |d, k| d.child(div().pl_6().text_xs().text_color(muted).child(k)))
@@ -2761,6 +2961,7 @@ impl Explorer {
                         .border_color(outline)
                         .rounded_lg()
                         .shadow_lg()
+                        .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
                         .children(items),
                 ),
@@ -3016,6 +3217,40 @@ impl Explorer {
                     .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
                     .into_any_element(),
             ),
+            Modal::WorkspaceName { target, error, .. } => {
+                let creating = target.is_none();
+                let empty = self.workspace_input.read(cx).value().trim().is_empty();
+                let ok = error.is_none() && !empty;
+                (
+                    if creating { "New workspace".into() } else { "Rename workspace".into() },
+                    v_flex()
+                        .gap_1p5()
+                        .text_sm()
+                        .child(div().text_xs().text_color(muted).child("Name"))
+                        .child(div().key_context("WorkspaceName").child(Input::new(&self.workspace_input)))
+                        .child(
+                            div()
+                                .id("workspace-name-error")
+                                .role(Role::Alert)
+                                .min_h(px(16.))
+                                .text_xs()
+                                .text_color(danger)
+                                .children(error.clone()),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            self.dialog_button("dlg-ws-ok", if creating { "Create" } else { "Rename" }, true, false, false, cx, |this, _, w, cx| {
+                                this.submit_workspace_name(w, cx)
+                            })
+                            .when(!ok, |d| d.opacity(0.5)),
+                        )
+                        .child(self.dialog_button("dlg-cancel", "Cancel", false, false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .into_any_element(),
+                )
+            }
         };
 
         let alert = matches!(modal, Modal::Confirm { .. } | Modal::Conflict { .. });
@@ -3278,6 +3513,17 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::tab8))
             .on_action(cx.listener(Self::tab_last))
             .on_action(cx.listener(Self::duplicate_tab_action))
+            .on_action(cx.listener(Self::workspace_menu_key))
+            .on_action(cx.listener(Self::workspace_1))
+            .on_action(cx.listener(Self::workspace_2))
+            .on_action(cx.listener(Self::workspace_3))
+            .on_action(cx.listener(Self::workspace_4))
+            .on_action(cx.listener(Self::workspace_5))
+            .on_action(cx.listener(Self::workspace_6))
+            .on_action(cx.listener(Self::workspace_7))
+            .on_action(cx.listener(Self::workspace_8))
+            .on_action(cx.listener(Self::workspace_9))
+            .on_action(cx.listener(Self::cancel_workspace_name))
             .on_action(cx.listener(Self::focus_next_pane))
             .on_action(cx.listener(Self::focus_prev_pane))
             .on_action(cx.listener(Self::toggle_preview))
@@ -3336,7 +3582,8 @@ impl Render for Explorer {
                     this.drag_out(paths, window, cx);
                 }
             }))
-            .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.commit_drop_hint(cx)));
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.commit_drop_hint(cx)))
+            .on_drag_move::<DraggedFolder>(cx.listener(|this, _: &DragMoveEvent<DraggedFolder>, _, cx| this.commit_drop_hint(cx)));
 
         let is_settings = self.tab().location == Location::Settings;
         let header = (!is_settings && !self.grid().tiles && self.tab().mode == ViewMode::Details).then(|| self.render_header(cx).into_any_element());
@@ -3347,7 +3594,7 @@ impl Render for Explorer {
             self.render_list(window, cx).into_any_element()
         };
         // No title bar bottom border: it would draw a line between the active tab and the toolbar.
-        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tabs(cx)))
+        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_workspace_pill(cx)).child(self.render_tabs(cx)))
             .child(self.render_toolbar(cx))
             .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
             .when(!is_settings, |d| d.child(self.render_banners(cx)))

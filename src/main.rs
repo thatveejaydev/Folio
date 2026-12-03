@@ -166,6 +166,39 @@ pub fn open_in_tab(location: Location, select: Option<PathBuf>, cx: &mut App) {
     });
 }
 
+/// Shows a workspace (from Quickdraw). `new_window`: bring forward a window already showing
+/// it, otherwise open a new one at the startup location; else switch the most recent window.
+pub fn show_workspace(id: u64, new_window: bool, cx: &mut App) {
+    if cx.global::<Prefs>().workspace(id).is_none() {
+        return;
+    }
+    let windows = explorer_windows(cx);
+    let target = if new_window {
+        windows.iter().rev().find(|(_, e)| e.read(cx).workspace == id).cloned()
+    } else {
+        windows.last().cloned()
+    };
+    let (handle, entity) = match target {
+        Some(t) => t,
+        None => {
+            let location = cx.global::<Prefs>().startup_location();
+            open_window(location, None, cx);
+            match explorer_windows(cx).last().cloned() {
+                Some(t) => t,
+                None => return,
+            }
+        }
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        entity.update(cx, |e, cx| {
+            if e.workspace != id {
+                e.switch_workspace(id, cx);
+            }
+        });
+    });
+}
+
 /// Opens a window with several tabs (restored session).
 pub fn open_window_tabs(locations: Vec<Location>, active: usize, cx: &mut App) {
     let options = window_options(cx);

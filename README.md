@@ -168,15 +168,46 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 - Sidebar and This PC show volume labels, drive type and disconnected network drives (free space appears in
   the sidebar drive's tooltip). This PC always shows drives as tiles (icon, name, usage bar, "free of total"; red above 90% full).
   Drive arrival / removal is detected within about 1.5 s.
-- `\\server` lists its shared folders; pin shares or folders to the sidebar. The sidebar's Network section
+- `\\server` lists its shared folders; add shares or folders to a workspace. The sidebar's Network section
   ("Open a server…") can be hidden in Settings → Files and folders (typing `\\server` still works).
 
 **Preferences**
 - Clipboard: a pasted cut removes only the entries that actually moved,
   and leaves the clipboard alone if another app changed it meanwhile.
-- Pin / unpin folders; reorder pins by dragging, Alt+Shift+Up/Down in the navigation pane, or the pin's menu.
-  Drives expand into a lazily loaded folder tree (optional "Expand tree to current folder"); pins don't
-  expand.
+- The sidebar has three sections, in order: **Quick access** (Desktop, Downloads, Documents, Pictures, Videos,
+  Music and the Recycle Bin), **Workspaces**, and **Drives** (This PC and every drive). Click the Quick access
+  or Drives heading to collapse or expand it; collapsed sections keep only their heading, are skipped by the
+  keyboard, and stay collapsed across restarts.
+- Drives expand into a lazily loaded folder tree (optional "Expand tree to current folder"); Quick access and
+  workspace folders don't expand.
+
+**Workspaces**
+- A workspace is a named, ordered group of folders. The sidebar's Workspaces section shows the window's
+  workspace; its header is the switcher (click, or Ctrl+Alt+W) and Ctrl+Alt+1…9 switch directly to the
+  first nine. The workspace's name also shows in the title bar.
+- Switching changes only that window's sidebar folders: tabs, history, selection and running operations stay.
+  Each window has its own workspace; new windows and the restored session start with the one used last.
+- Add folders with "Add to workspace…" (folder, background and sidebar menus): a picker with checkmarks where
+  picking a checked workspace removes the folders again, and "New workspace…" creates one containing them.
+  Or drag folders from the file list, the drive tree or the drives onto the workspace header (other drops
+  still copy / move). Only selections made entirely of folders can be added. A folder can be in several
+  workspaces, once in each.
+- Reorder a workspace's folders by dragging, Alt+Shift+Up/Down in the navigation pane, or the folder's menu,
+  which also has "Remove from <workspace>". "Open all in tabs" (header button or switcher) adds a tab per
+  folder after the existing ones.
+- Settings → Workspaces creates, renames, reorders and deletes workspaces and edits any workspace's folders.
+  Deleting asks first, only forgets the list (folders aren't touched), and moves windows using it to the first
+  remaining workspace; the last workspace can't be deleted. Names are trimmed, up to 60 characters, and unique
+  ignoring case.
+- Each workspace can have a colour and an icon ("Colour and icon…" in the switcher, or the palette button in
+  Settings → Workspaces), shown in the sidebar header, the title bar, the switcher and pickers, and Quickdraw.
+- Folders on unplugged drives or unreachable shares are kept. Local workspace folders are checked on a worker
+  thread (when the lists change and when drives come or go) and missing ones are dimmed ("Not available");
+  drawing never touches the disk, and shares aren't checked. Pinned folders from older versions become the
+  "General" workspace, minus the Quick access folders (moved out once; new installs start with an empty General).
+- Quickdraw lists workspaces whose names match (above apps): Enter brings forward a window showing it, or opens
+  a new one; Ctrl+Enter switches the most recent window to it. Workspaces aren't added to the recent list, but
+  picking one ranks it higher for that query.
 - Startup location: Home, This PC, last location or a fixed folder (View menu). Hidden / protected-file
   visibility, sidebar width and column widths apply to every tab and window.
 - "Show hidden items" (Ctrl+H) and "Show protected operating system files" (Hidden + System) are separate.

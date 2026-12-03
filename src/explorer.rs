@@ -33,7 +33,8 @@ actions!(
         ViewSmallIcons, ViewMediumIcons, ViewLargeIcons, ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4,
         ActivateTab5, ActivateTab6, ActivateTab7, ActivateTab8, ActivateLastTab, DuplicateTab, FocusNextPane,
         FocusPrevPane, TogglePreview, ToggleDetailsPane, ToggleCommandBar, SidebarNext, SidebarPrev, SidebarOpen, SidebarExpand,
-        SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl
+        SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl, WorkspaceMenu, Workspace1, Workspace2,
+        Workspace3, Workspace4, Workspace5, Workspace6, Workspace7, Workspace8, Workspace9, CancelWorkspaceName
     ]
 );
 
@@ -352,6 +353,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-8", ActivateTab8, nav),
         KeyBinding::new("ctrl-9", ActivateLastTab, nav),
         KeyBinding::new("ctrl-shift-k", DuplicateTab, e),
+        KeyBinding::new("ctrl-alt-w", WorkspaceMenu, e),
+        KeyBinding::new("ctrl-alt-1", Workspace1, e),
+        KeyBinding::new("ctrl-alt-2", Workspace2, e),
+        KeyBinding::new("ctrl-alt-3", Workspace3, e),
+        KeyBinding::new("ctrl-alt-4", Workspace4, e),
+        KeyBinding::new("ctrl-alt-5", Workspace5, e),
+        KeyBinding::new("ctrl-alt-6", Workspace6, e),
+        KeyBinding::new("ctrl-alt-7", Workspace7, e),
+        KeyBinding::new("ctrl-alt-8", Workspace8, e),
+        KeyBinding::new("ctrl-alt-9", Workspace9, e),
         KeyBinding::new("f6", FocusNextPane, e),
         KeyBinding::new("shift-f6", FocusPrevPane, e),
         KeyBinding::new("alt-p", TogglePreview, e),
@@ -417,6 +428,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", ClearFilter, Some("FilterBox > Input")),
         KeyBinding::new("down", FocusList, Some("FilterBox > Input")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox > Input")),
+        KeyBinding::new("escape", CancelWorkspaceName, Some("WorkspaceName > Input")),
         KeyBinding::new("down", MenuNext, Some("Menu")),
         KeyBinding::new("up", MenuPrev, Some("Menu")),
         KeyBinding::new("enter", MenuConfirm, Some("Menu")),
@@ -642,6 +654,8 @@ pub enum MenuItem {
         icon: Option<&'static str>,
         /// The default action (bold, like Windows' menus).
         bold: bool,
+        /// Colour of the icon (a workspace's colour), instead of the muted default.
+        tint: Option<Hsla>,
         handler: Handler,
     },
     Separator,
@@ -658,6 +672,7 @@ pub fn item(label: impl Into<String>, handler: impl Fn(&mut Explorer, &mut Windo
         danger: false,
         icon: None,
         bold: false,
+        tint: None,
         handler: Rc::new(handler),
     }
 }
@@ -666,6 +681,12 @@ impl MenuItem {
     fn icon(mut self, path: &'static str) -> Self {
         if let MenuItem::Action { icon, .. } = &mut self {
             *icon = Some(path);
+        }
+        self
+    }
+    fn tint(mut self, color: Option<Hsla>) -> Self {
+        if let MenuItem::Action { tint, .. } = &mut self {
+            *tint = color;
         }
         self
     }
@@ -740,6 +761,12 @@ pub enum Modal {
     Results {
         title: String,
         results: Vec<ops::ItemResult>,
+    },
+    /// Name a new workspace (`target: None`, then add `add` to it) or rename one.
+    WorkspaceName {
+        target: Option<u64>,
+        add: Vec<PathBuf>,
+        error: Option<String>,
     },
 }
 
@@ -851,6 +878,11 @@ pub struct DragChip {
     pub text: String,
 }
 
+/// A folder's name for messages (the whole path for a drive root or share).
+pub fn folder_label(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
 impl Render for DragChip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::ActiveTheme;
@@ -885,6 +917,8 @@ enum Msg {
     Completions { generation: u64, list: Vec<String> },
     TypedPath { generation: u64, raw: String, path: PathBuf, result: Result<bool, String> },
     Drives(Vec<DriveInfo>),
+    /// Whether workspace folders exist (checked off the UI thread).
+    FolderStatus(Vec<(PathBuf, bool)>),
     FsChanged(Vec<PathBuf>),
     /// Text for the screen-reader live region, from a worker thread.
     Announce(String),
@@ -1030,6 +1064,19 @@ pub struct Explorer {
     pub settings_scroll: ScrollHandle,
     /// The Settings category shown (its section id).
     pub settings_page: &'static str,
+    /// This window's workspace (its folders are the sidebar's first section).
+    pub workspace: u64,
+    pub workspace_input: Entity<InputState>,
+    /// Where the workspace switcher was drawn (Ctrl+Alt+W opens its menu there).
+    pub workspace_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The workspace whose folders Settings is editing (0 = this window's).
+    pub settings_workspace: u64,
+    /// Whether each local workspace folder exists (missing = not checked yet; shares aren't checked).
+    pub folder_available: HashMap<PathBuf, bool>,
+    /// The folders last checked, so unrelated settings changes don't check again.
+    checked_folders: Vec<PathBuf>,
+    /// Where the last menu opened (a picker opened from a menu item appears there too).
+    menu_anchor: Point<Pixels>,
     _subscriptions: Vec<Subscription>,
     _ticker: Task<()>,
     _listing_receiver: Task<()>,
@@ -1052,6 +1099,7 @@ impl Explorer {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name or a pattern like *.pdf; Enter looks in subfolders too"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
+        let workspace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
                                handler: fn(&mut Self, &Entity<InputState>, &InputEvent, &mut Window, &mut Context<Self>),
@@ -1072,6 +1120,7 @@ impl Explorer {
             subscribe_input(&filter_input, Self::on_filter_input_event, cx),
             subscribe_input(&rename_input, Self::on_rename_input_event, cx),
             subscribe_input(&settings_filter, Self::on_settings_filter_event, cx),
+            subscribe_input(&workspace_input, Self::on_workspace_input_event, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -1236,11 +1285,22 @@ impl Explorer {
             settings_index: None,
             settings_scroll: ScrollHandle::new(),
             settings_page: "general",
+            workspace: {
+                let p = cx.global::<Prefs>();
+                p.resolve_workspace(p.active_workspace)
+            },
+            workspace_input,
+            workspace_anchor: Rc::new(Cell::new(None)),
+            settings_workspace: 0,
+            folder_available: HashMap::new(),
+            checked_folders: Vec::new(),
+            menu_anchor: Point::default(),
             _subscriptions: subscriptions,
             _ticker: ticker,
             _listing_receiver: listing_receiver,
         };
         this.refresh_drives();
+        this.check_workspace_folders(false, cx);
         let active = active.min(locations.len().saturating_sub(1));
         for (i, loc) in locations.into_iter().enumerate() {
             this.open_tab(loc, if i == active { select.clone() } else { None }, cx);
@@ -1323,12 +1383,20 @@ impl Explorer {
         let locations: Vec<Location> = self.tabs.iter().map(|t| t.location.clone()).collect();
         let mut probe = cx.global::<Prefs>().clone();
         probe.set_session(&locations, self.active);
-        if probe.session == cx.global::<Prefs>().session && probe.session_active == cx.global::<Prefs>().session_active
-            && cx.global::<Prefs>().session_tabs.is_empty()
+        let prefs = cx.global::<Prefs>();
+        if probe.session == prefs.session && probe.session_active == prefs.session_active && prefs.session_tabs.is_empty()
+            && prefs.active_workspace == self.workspace
         {
             return;
         }
-        cx.update_global::<Prefs, _>(|p, _| p.set_session(&locations, self.active));
+        let (workspace, active) = (self.workspace, self.active);
+        cx.update_global::<Prefs, _>(|p, _| {
+            p.set_session(&locations, active);
+            // The restored tabs come back with this window's workspace.
+            if p.workspace(workspace).is_some() {
+                p.active_workspace = workspace;
+            }
+        });
         cx.global::<Prefs>().save();
     }
 
@@ -1761,6 +1829,12 @@ impl Explorer {
                     self.tabs[ix].generation += 1;
                     self.apply_listing(ix, entries, false, false, cx);
                 }
+                // A drive came or went: workspace folders on it may have too.
+                self.check_workspace_folders(true, cx);
+            }
+            Msg::FolderStatus(list) => {
+                self.folder_available.extend(list);
+                cx.notify();
             }
             Msg::FsChanged(dirs) => {
                 let now = Instant::now();
@@ -1971,6 +2045,13 @@ impl Explorer {
 
     fn on_prefs_changed(&mut self, cx: &mut Context<Self>) {
         self.peek_bar_grace = peek_bar_grace(self.prefs(cx));
+        // This window's workspace was deleted (here or in another window): use a survivor.
+        let workspace = self.prefs(cx).resolve_workspace(self.workspace);
+        if workspace != self.workspace {
+            self.workspace = workspace;
+            self.sidebar_cursor = 0;
+        }
+        self.check_workspace_folders(false, cx);
         let now = self.prefs(cx).visibility();
         if now != self.applied {
             self.applied = now;
@@ -2711,10 +2792,9 @@ impl Explorer {
         match loc {
             Location::Dir(p) => {
                 let (c, d, e) = (p.clone(), p.clone(), p.clone());
-                let pinned = cx.global::<Prefs>().is_pinned(p);
                 items.push(item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(c.clone()), None, cx)));
                 items.push(MenuItem::Separator);
-                items.push(item(if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, move |this: &mut Explorer, _, cx| this.toggle_pin(d.clone(), cx)));
+                items.push(item("Add to workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![d.clone()], w, cx)).icon("icons/layers.svg"));
                 items.push(item("Properties", move |this: &mut Explorer, w, cx| this.show_properties(vec![e.clone()], w, cx)));
             }
             Location::RecycleBin => {
@@ -3495,7 +3575,7 @@ impl Explorer {
             return;
         }
         let roots: Vec<PathBuf> =
-            self.prefs(cx).pins.iter().cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
+            fs::quick_access_folders().iter().chain(self.workspace_folders(cx)).cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
         let Some(root) = roots.into_iter().filter(|r| fs::is_within(&cur, r)).max_by_key(|r| r.components().count()) else { return };
         let mut chain: Vec<PathBuf> = cur.ancestors().skip(1).take_while(|a| fs::is_within(a, &root)).map(Path::to_path_buf).collect();
         chain.reverse();
@@ -3509,18 +3589,37 @@ impl Explorer {
     pub fn sidebar_targets(&self, cx: &App) -> Vec<SidebarTarget> {
         let prefs = cx.global::<Prefs>();
         let mut out = Vec::new();
-        for (i, pin) in prefs.pins.iter().enumerate() {
+        // Quick access (collapsed: only its heading shows, and the keyboard skips it).
+        if prefs.sidebar_quick_open {
+            for f in fs::quick_access_folders() {
+                let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
+                out.push(SidebarTarget { location: Location::Dir(f.clone()), label, depth: 0, pin: None, tree: false, kind: SidebarKind::Quick });
+            }
+            out.push(SidebarTarget { location: Location::RecycleBin, label: "Recycle Bin".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::RecycleBin });
+        }
+        for (i, pin) in self.workspace_folders(cx).iter().enumerate() {
             let label = pin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pin.display().to_string());
             // Pins are shortcuts: they open the folder but don't expand into a tree.
             out.push(SidebarTarget { location: Location::Dir(pin.clone()), label, depth: 0, pin: Some(i), tree: false, kind: SidebarKind::Pin });
         }
-        out.push(SidebarTarget { location: Location::RecycleBin, label: "Recycle Bin".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::RecycleBin });
-        out.push(SidebarTarget { location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::ThisPc });
-        for d in &self.drives {
-            out.push(SidebarTarget { location: Location::Dir(d.root.clone()), label: d.display_name(), depth: 0, pin: None, tree: d.connected, kind: SidebarKind::Drive });
-            self.tree_children(&d.root, 1, &mut out);
+        if prefs.sidebar_drives_open {
+            out.push(SidebarTarget { location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::ThisPc });
+            for d in &self.drives {
+                out.push(SidebarTarget { location: Location::Dir(d.root.clone()), label: d.display_name(), depth: 0, pin: None, tree: d.connected, kind: SidebarKind::Drive });
+                self.tree_children(&d.root, 1, &mut out);
+            }
         }
         out
+    }
+
+    /// Expands or collapses the Quick access (`quick`) or Drives section of the sidebar.
+    pub fn toggle_sidebar_section(&mut self, quick: bool, cx: &mut Context<Self>) {
+        let now = !if quick { self.prefs(cx).sidebar_quick_open } else { self.prefs(cx).sidebar_drives_open };
+        self.update_prefs(cx, |p| if quick { p.sidebar_quick_open = now } else { p.sidebar_drives_open = now });
+        let max = self.sidebar_targets(cx).len().saturating_sub(1);
+        self.sidebar_cursor = self.sidebar_cursor.min(max);
+        let name = if quick { "Quick access" } else { "Drives" };
+        self.announce(format!("{name} {}", if now { "expanded" } else { "collapsed" }));
     }
 
     fn tree_children(&self, dir: &Path, depth: usize, out: &mut Vec<SidebarTarget>) {
@@ -3589,16 +3688,17 @@ impl Explorer {
         }
     }
 
+    /// Moves a folder within this window's workspace.
     pub fn move_pin(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        let n = self.prefs(cx).pins.len();
+        let n = self.workspace_folders(cx).len();
         if from >= n || to >= n || from == to {
             return;
         }
+        let id = self.current_workspace(cx).id;
         self.update_prefs(cx, |p| {
-            let pin = p.pins.remove(from);
-            p.pins.insert(to, pin);
+            p.move_in_workspace(id, from, to);
         });
-        let name = self.prefs(cx).pins[to].file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = folder_label(&self.workspace_folders(cx)[to]);
         self.announce(format!("Moved {name} to position {} of {n}", to + 1));
     }
 
@@ -5304,6 +5404,16 @@ impl Explorer {
         self.hint_next = Some(DropHint { target: dest.to_path_buf(), text, ok, position });
     }
 
+    /// A drop hint with fixed text (targets that aren't folders, like the workspace header).
+    pub fn show_drop_hint(&mut self, target: PathBuf, text: String, ok: bool, position: Point<Pixels>) {
+        self.hint_next = Some(DropHint { target, text, ok, position });
+    }
+
+    pub fn clear_drop_hint(&mut self) {
+        self.hint_next = None;
+        self.drop_hint = None;
+    }
+
     /// Root-level drag-move handler: commits the hint chosen by targets this frame.
     pub fn commit_drop_hint(&mut self, cx: &mut Context<Self>) {
         let next = self.hint_next.take();
@@ -5377,6 +5487,7 @@ impl Explorer {
 
     pub fn open_menu(&mut self, label: &str, position: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut Context<Self>) {
         let highlighted = items.iter().position(MenuItem::is_enabled);
+        self.menu_anchor = position;
         self.menu = Some(Menu { label: label.into(), position, items, highlighted });
         window.focus(&self.menu_focus, cx);
         self.announce(format!("{label} menu"));
@@ -5438,7 +5549,7 @@ impl Explorer {
         }
     }
 
-    pub fn item_menu(&self, cx: &App) -> Vec<MenuItem> {
+    pub fn item_menu(&self, _cx: &App) -> Vec<MenuItem> {
         let entries = self.selected_entries();
         if self.tab().location == Location::RecycleBin {
             let any = !entries.is_empty();
@@ -5480,13 +5591,10 @@ impl Explorer {
         }
         items.push(MenuItem::Separator);
         items.push(item("Copy as path", |this: &mut Explorer, w, cx| this.copy_path(&CopyPath, w, cx)).key("Ctrl+Shift+C").icon("icons/link.svg"));
-        if let Some(d) = single_dir.clone() {
-            let p = d.path.clone();
-            let pinned = cx.global::<Prefs>().is_pinned(&p);
-            items.push(
-                item(if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, move |this: &mut Explorer, _, cx| this.toggle_pin(p.clone(), cx))
-                    .icon(if pinned { "icons/pin-off.svg" } else { "icons/pin.svg" }),
-            );
+        // Only when every selected item is a real folder (never silently add part of a selection).
+        if !entries.is_empty() && entries.iter().all(|e| e.is_dir && e.is_real()) {
+            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+            items.push(item("Add to workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(paths.clone(), w, cx)).icon("icons/layers.svg"));
         }
         items.push(MenuItem::Separator);
         items.push(item("Cut", |this: &mut Explorer, w, cx| this.cut(&Cut, w, cx)).key("Ctrl+X").enabled(any_real).icon("icons/scissors.svg"));
@@ -5560,10 +5668,7 @@ impl Explorer {
         );
         if let Some(d) = dir {
             let p = d.clone();
-            let pinned = cx.global::<Prefs>().is_pinned(&p);
-            items.push(item(if pinned { "Unpin this folder" } else { "Pin this folder" }, move |this: &mut Explorer, _, cx| {
-                this.toggle_pin(p.clone(), cx)
-            }));
+            items.push(item("Add this folder to workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![p.clone()], w, cx)));
             let p = d.clone();
             let excluded = cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &p));
             items.push(item(if excluded { "Include in Quickdraw again" } else { "Exclude from Quickdraw" }, move |this: &mut Explorer, _, cx| {
@@ -6005,9 +6110,10 @@ impl Explorer {
         self.announce(format!("Theme: {t:?}"));
     }
 
+    /// Right-click on a workspace folder in the sidebar.
     pub fn pin_menu(&self, path: PathBuf, cx: &App) -> Vec<MenuItem> {
         let (a, b, c, d, e) = (path.clone(), path.clone(), path.clone(), path.clone(), path.clone());
-        let pins = &cx.global::<Prefs>().pins;
+        let pins = self.workspace_folders(cx);
         let i = pins.iter().position(|p| *p == path);
         let n = pins.len();
         let mut items = vec![
@@ -6021,8 +6127,12 @@ impl Explorer {
             items.push(item("Move down", move |this: &mut Explorer, _, cx| this.move_pin(i, i + 1, cx)).key("Alt+Shift+Down").enabled(i + 1 < n));
             items.push(MenuItem::Separator);
         }
+        let (f, id) = (path.clone(), self.current_workspace(cx).id);
+        let name = self.current_workspace(cx).name.clone();
+        items.push(item("Add to another workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![f.clone()], w, cx)).icon("icons/layers.svg"));
+        items.push(item(format!("Remove from {name}"), move |this: &mut Explorer, _, cx| this.remove_from_workspace(id, d.clone(), cx)));
+        items.push(MenuItem::Separator);
         items.push(item("Properties", move |this: &mut Explorer, w, cx| this.show_properties(vec![e.clone()], w, cx)));
-        items.push(item("Unpin from sidebar", move |this: &mut Explorer, _, cx| this.toggle_pin(d.clone(), cx)));
         items
     }
 
@@ -6064,17 +6174,468 @@ impl Explorer {
         self.open_menu("Context", pos, items, window, cx);
     }
 
-    pub fn toggle_pin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let pinned = self.prefs(cx).is_pinned(&path);
+    // ---- workspaces --------------------------------------------------------------------------------
+
+    /// This window's workspace (the first one if it no longer exists).
+    pub fn current_workspace<'a>(&self, cx: &'a App) -> &'a crate::prefs::Workspace {
+        let p = cx.global::<Prefs>();
+        p.workspace(self.workspace).or_else(|| p.workspaces.first()).expect("there is always a workspace")
+    }
+
+    /// The folders of this window's workspace, in order.
+    pub fn workspace_folders<'a>(&self, cx: &'a App) -> &'a [PathBuf] {
+        &self.current_workspace(cx).folders
+    }
+
+    /// The workspace's colour for the UI, if it has one.
+    pub fn workspace_tint(w: &crate::prefs::Workspace) -> Option<Hsla> {
+        w.rgb().map(|c| rgb(c).into())
+    }
+
+    /// Checks on a worker thread whether every workspace's local folders exist, so the
+    /// sidebar can dim missing ones without touching the disk while drawing. Shares aren't
+    /// checked (a dead server can take many seconds to answer). `force`: check even if the
+    /// folders didn't change (a drive came or went).
+    pub fn check_workspace_folders(&mut self, force: bool, cx: &App) {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for w in &cx.global::<Prefs>().workspaces {
+            for f in &w.folders {
+                if fs::unc_server(f).is_none() && !folders.contains(f) {
+                    folders.push(f.clone());
+                }
+            }
+        }
+        if !force && folders == self.checked_folders {
+            return;
+        }
+        self.checked_folders = folders.clone();
+        if folders.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let status = folders.into_iter().map(|f| {
+                let ok = f.is_dir();
+                (f, ok)
+            }).collect();
+            let _ = tx.send(Msg::FolderStatus(status));
+        });
+    }
+
+    /// False only for a local folder known to be missing (unknown and shares count as available).
+    pub fn folder_missing(&self, p: &Path) -> bool {
+        self.folder_available.get(p) == Some(&false)
+    }
+
+    /// Colour and icon choices for a workspace.
+    pub fn workspace_look_menu(&self, id: u64, cx: &App) -> Vec<MenuItem> {
+        let Some(w) = cx.global::<Prefs>().workspace(id) else { return Vec::new() };
+        let mut items = vec![MenuItem::Heading("Colour")];
+        items.push(item("No colour", move |this: &mut Explorer, _, cx| this.set_workspace_look(id, Some(None), None, cx)).checked(w.rgb().is_none()));
+        for (name, c) in crate::prefs::WORKSPACE_COLORS {
+            let chosen = w.color.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(name));
+            items.push(
+                item(name, move |this: &mut Explorer, _, cx| this.set_workspace_look(id, Some(Some(name.to_string())), None, cx))
+                    .icon("icons/circle.svg")
+                    .tint(Some(rgb(c).into()))
+                    .checked(chosen),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::Heading("Icon"));
+        let current = w.icon_path();
+        let tint = Self::workspace_tint(w);
+        for (name, path, label) in crate::prefs::WORKSPACE_ICONS {
+            items.push(
+                item(label, move |this: &mut Explorer, _, cx| this.set_workspace_look(id, None, Some(Some(name.to_string())), cx))
+                    .icon(path)
+                    .tint(tint)
+                    .checked(path == current),
+            );
+        }
+        items
+    }
+
+    pub fn open_workspace_look_menu(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.workspace_look_menu(id, cx);
+        self.open_menu("Workspace colour and icon", position, items, window, cx);
+    }
+
+    pub fn set_workspace_look(&mut self, id: u64, color: Option<Option<String>>, icon: Option<Option<String>>, cx: &mut Context<Self>) {
+        let mut ok = false;
+        self.update_prefs(cx, |p| ok = p.set_workspace_look(id, color.clone(), icon.clone()));
+        if ok {
+            let what = match (&color, &icon) {
+                (Some(Some(c)), _) => format!("Colour: {c}"),
+                (Some(None), _) => "No colour".to_string(),
+                (_, Some(Some(i))) => format!("Icon: {i}"),
+                _ => "Default icon".to_string(),
+            };
+            self.announce(what);
+        }
+    }
+
+    /// Shows another workspace's folders in this window's sidebar (tabs stay as they are).
+    pub fn switch_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(w) = self.prefs(cx).workspace(id) else {
+            self.announce("That workspace no longer exists");
+            return;
+        };
+        let (name, n) = (w.name.clone(), w.folders.len());
+        self.workspace = id;
+        self.sidebar_cursor = 0;
+        // New windows (and the next start) begin with the workspace used last.
+        if self.prefs(cx).active_workspace != id {
+            self.update_prefs(cx, |p| p.active_workspace = id);
+        }
+        // The drive tree is left exactly as it was: switching only swaps the folders above it.
+        self.announce(format!("Workspace {name}, {n} folder{}", if n == 1 { "" } else { "s" }));
+        cx.notify();
+    }
+
+    fn switch_to_nth_workspace(&mut self, n: usize, cx: &mut Context<Self>) {
+        if self.ui_blocked() {
+            return;
+        }
+        match self.prefs(cx).workspaces.get(n).map(|w| w.id) {
+            Some(id) => self.switch_workspace(id, cx),
+            None => self.announce(format!("There's no workspace {}", n + 1)),
+        }
+    }
+
+    pub fn workspace_1(&mut self, _: &Workspace1, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(0, cx);
+    }
+    pub fn workspace_2(&mut self, _: &Workspace2, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(1, cx);
+    }
+    pub fn workspace_3(&mut self, _: &Workspace3, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(2, cx);
+    }
+    pub fn workspace_4(&mut self, _: &Workspace4, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(3, cx);
+    }
+    pub fn workspace_5(&mut self, _: &Workspace5, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(4, cx);
+    }
+    pub fn workspace_6(&mut self, _: &Workspace6, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(5, cx);
+    }
+    pub fn workspace_7(&mut self, _: &Workspace7, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(6, cx);
+    }
+    pub fn workspace_8(&mut self, _: &Workspace8, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(7, cx);
+    }
+    pub fn workspace_9(&mut self, _: &Workspace9, _: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_nth_workspace(8, cx);
+    }
+
+    /// The workspace switcher: every workspace (this window's checked), then actions.
+    pub fn workspace_menu(&self, cx: &App) -> Vec<MenuItem> {
+        const KEYS: [&str; 9] = ["Ctrl+Alt+1", "Ctrl+Alt+2", "Ctrl+Alt+3", "Ctrl+Alt+4", "Ctrl+Alt+5", "Ctrl+Alt+6", "Ctrl+Alt+7", "Ctrl+Alt+8", "Ctrl+Alt+9"];
+        let p = cx.global::<Prefs>();
+        let current = self.current_workspace(cx).id;
+        let mut items = vec![MenuItem::Heading("Workspaces")];
+        for (i, w) in p.workspaces.iter().enumerate() {
+            let id = w.id;
+            let mut it = item(w.name.clone(), move |this: &mut Explorer, _, cx| this.switch_workspace(id, cx))
+                .icon(w.icon_path())
+                .tint(Self::workspace_tint(w))
+                .checked(id == current);
+            if let Some(k) = KEYS.get(i) {
+                it = it.key(k);
+            }
+            items.push(it);
+        }
+        let has_folders = !self.workspace_folders(cx).is_empty();
+        items.push(MenuItem::Separator);
+        items.push(item("Open all in tabs", |this: &mut Explorer, w, cx| this.open_workspace_tabs(w, cx)).icon("icons/panel-top.svg").enabled(has_folders));
+        items.push(item("New workspace…", |this: &mut Explorer, w, cx| this.prompt_new_workspace(Vec::new(), w, cx)).icon("icons/plus.svg"));
+        items.push(item("Rename workspace…", move |this: &mut Explorer, w, cx| this.prompt_rename_workspace(current, w, cx)).icon("icons/pencil.svg"));
+        items.push(
+            item("Colour and icon…", move |this: &mut Explorer, w, cx| {
+                let at = this.menu_anchor;
+                this.open_workspace_look_menu(current, at, w, cx)
+            })
+            .icon("icons/palette.svg"),
+        );
+        items.push(item("Manage workspaces…", |this: &mut Explorer, w, cx| this.manage_workspaces(w, cx)).icon("icons/settings.svg"));
+        items
+    }
+
+    /// Opens the switcher under the sidebar's workspace header.
+    pub fn open_workspace_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let position = match self.workspace_anchor.get() {
+            Some(b) => point(b.left(), b.bottom() + px(2.)),
+            None => self.cursor_menu_position(),
+        };
+        let items = self.workspace_menu(cx);
+        self.open_menu("Workspaces", position, items, window, cx);
+    }
+
+    pub fn workspace_menu_key(&mut self, _: &WorkspaceMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ui_blocked() {
+            self.open_workspace_menu(window, cx);
+        }
+    }
+
+    /// The "Add to workspace" picker: checked where every path is already in; picking toggles.
+    pub fn add_to_workspace_menu(&self, paths: Vec<PathBuf>, cx: &App) -> Vec<MenuItem> {
+        let p = cx.global::<Prefs>();
+        let mut items = vec![MenuItem::Heading("Add to workspace")];
+        for w in &p.workspaces {
+            let id = w.id;
+            let all_in = paths.iter().all(|x| p.in_workspace(id, x));
+            let paths = paths.clone();
+            items.push(
+                item(w.name.clone(), move |this: &mut Explorer, _, cx| this.toggle_in_workspace(id, paths.clone(), cx))
+                    .icon(w.icon_path())
+                    .tint(Self::workspace_tint(w))
+                    .checked(all_in),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(item("New workspace…", move |this: &mut Explorer, w, cx| this.prompt_new_workspace(paths.clone(), w, cx)).icon("icons/plus.svg"));
+        items
+    }
+
+    /// Opens the picker where the menu that offered it was.
+    pub fn open_add_picker(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.add_to_workspace_menu(paths, cx);
+        let position = self.menu_anchor;
+        self.open_menu("Add to workspace", position, items, window, cx);
+    }
+
+    /// Adds `paths` to a workspace, or removes them if they're all in it already.
+    pub fn toggle_in_workspace(&mut self, id: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let p = self.prefs(cx);
+        let Some(name) = p.workspace(id).map(|w| w.name.clone()) else {
+            self.announce("That workspace no longer exists");
+            return;
+        };
+        let all_in = paths.iter().all(|x| p.in_workspace(id, x));
         self.update_prefs(cx, |p| {
-            if pinned {
-                p.pins.retain(|x| !fs::same_path(x, &path));
-            } else {
-                p.pins.push(path.clone());
+            for x in &paths {
+                if all_in {
+                    p.remove_from_workspace(id, x);
+                } else {
+                    p.add_to_workspace(id, x);
+                }
             }
         });
-        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        self.announce(if pinned { format!("Unpinned {name}") } else { format!("Pinned {name}") });
+        let what = match paths.as_slice() {
+            [one] => folder_label(one),
+            many => format!("{} folders", many.len()),
+        };
+        self.announce(if all_in { format!("Removed {what} from {name}") } else { format!("Added {what} to {name}") });
+    }
+
+    /// Adds folders to this window's workspace (dropped on its header). Already-there ones are skipped.
+    pub fn add_to_current_workspace(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let id = self.current_workspace(cx).id;
+        let name = self.current_workspace(cx).name.clone();
+        let mut added = 0;
+        self.update_prefs(cx, |p| {
+            for x in &paths {
+                if p.add_to_workspace(id, x) {
+                    added += 1;
+                }
+            }
+        });
+        self.announce(match added {
+            0 => format!("Already in {name}"),
+            1 => format!("Added 1 folder to {name}"),
+            n => format!("Added {n} folders to {name}"),
+        });
+    }
+
+    pub fn remove_from_workspace(&mut self, id: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).workspace(id).map(|w| w.name.clone()) else { return };
+        self.update_prefs(cx, |p| {
+            p.remove_from_workspace(id, &path);
+        });
+        let max = self.sidebar_targets(cx).len().saturating_sub(1);
+        self.sidebar_cursor = self.sidebar_cursor.min(max);
+        self.announce(format!("Removed {} from {name}", folder_label(&path)));
+    }
+
+    /// Opens every folder of this window's workspace in new tabs (after the existing ones),
+    /// then shows the first. Paths aren't probed: a tab that can't load says so.
+    pub fn open_workspace_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.workspace_folders(cx).to_vec();
+        if folders.is_empty() {
+            self.announce("This workspace has no folders yet");
+            return;
+        }
+        let first = self.tabs.len();
+        for f in &folders {
+            self.open_tab_background(Location::Dir(f.clone()), cx);
+        }
+        self.activate_tab(first, window, cx);
+        let n = folders.len();
+        self.announce(format!("Opened {n} tab{}", if n == 1 { "" } else { "s" }));
+    }
+
+    pub fn manage_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        self.open_settings_page("workspaces", window, cx);
+    }
+
+    pub fn move_workspace(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let mut moved = false;
+        self.update_prefs(cx, |p| moved = p.move_workspace(from, to));
+        if moved {
+            let p = self.prefs(cx);
+            let name = p.workspaces[to].name.clone();
+            let n = p.workspaces.len();
+            self.announce(format!("Moved {name} to position {} of {n}", to + 1));
+        }
+    }
+
+    /// Moves a folder within any workspace (from Settings).
+    pub fn move_workspace_folder(&mut self, id: u64, from: usize, to: usize, cx: &mut Context<Self>) {
+        let mut moved = false;
+        self.update_prefs(cx, |p| moved = p.move_in_workspace(id, from, to));
+        if moved {
+            if let Some(f) = self.prefs(cx).workspace(id).and_then(|w| w.folders.get(to)) {
+                let name = folder_label(f);
+                self.announce(format!("Moved {name} to position {}", to + 1));
+            }
+        }
+    }
+
+    /// Asks before deleting a workspace (never the last one; folders on disk aren't touched).
+    pub fn confirm_delete_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let p = self.prefs(cx);
+        if p.workspaces.len() <= 1 {
+            self.announce("The last workspace can't be deleted");
+            return;
+        }
+        let Some(w) = p.workspace(id) else { return };
+        let (name, n) = (w.name.clone(), w.folders.len());
+        let gone = name.clone();
+        let on_confirm: Handler = Rc::new(move |this: &mut Explorer, _w: &mut Window, cx: &mut Context<Explorer>| {
+            let mut deleted = false;
+            this.update_prefs(cx, |p| deleted = p.delete_workspace(id));
+            if deleted {
+                let now = this.prefs(cx).resolve_workspace(this.workspace);
+                if now != this.workspace {
+                    this.switch_workspace(now, cx);
+                }
+                this.announce(format!("Deleted workspace {gone}"));
+            }
+        });
+        self.open_modal(
+            Modal::Confirm {
+                title: format!("Delete workspace “{name}”?"),
+                message: format!(
+                    "Its {n} folder{} will no longer be listed in it. The folders themselves aren't changed, and other workspaces keep theirs.",
+                    if n == 1 { "" } else { "s" }
+                ),
+                confirm: "Delete workspace".into(),
+                danger: true,
+                on_confirm,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Adds a folder chosen in Windows' folder picker to a workspace (from Settings).
+    pub fn pick_workspace_folder(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = win::native_window_id(window);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(win::pick_folder(owner, "Choose a folder to add to the workspace", None));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(dir)) = rx.recv().await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.prefs(cx).workspace(id).is_some_and(|_| !this.prefs(cx).in_workspace(id, &dir)) {
+                    this.toggle_in_workspace(id, vec![dir], cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn prompt_new_workspace(&mut self, add: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_workspace_name(None, add, String::new(), window, cx);
+    }
+
+    pub fn prompt_rename_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).workspace(id).map(|w| w.name.clone()) else { return };
+        self.open_workspace_name(Some(id), Vec::new(), name, window, cx);
+    }
+
+    fn open_workspace_name(&mut self, target: Option<u64>, add: Vec<PathBuf>, initial: String, window: &mut Window, cx: &mut Context<Self>) {
+        let len = initial.len();
+        self.workspace_input.update(cx, |s, cx| {
+            s.set_value(initial, window, cx);
+            s.set_selected_range(0..len, cx);
+        });
+        self.open_modal(Modal::WorkspaceName { target, add, error: None }, window, cx);
+        self.workspace_input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn on_workspace_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::PressEnter { .. } => self.submit_workspace_name(window, cx),
+            InputEvent::Change => {
+                let value = self.workspace_input.read(cx).value().to_string();
+                if let Some(Modal::WorkspaceName { target, error, .. }) = &self.modal {
+                    // An empty box isn't an error until the user tries to submit it.
+                    let now = if value.trim().is_empty() { None } else { cx.global::<Prefs>().validate_workspace_name(&value, *target).err() };
+                    if now != *error {
+                        if let Some(Modal::WorkspaceName { error, .. }) = &mut self.modal {
+                            *error = now;
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cancel_workspace_name(&mut self, _: &CancelWorkspaceName, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_modal(window, cx);
+    }
+
+    /// Creates or renames the workspace named in the dialog (keeps it open on a bad name).
+    pub fn submit_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::WorkspaceName { target, add, .. }) = &self.modal else { return };
+        let (target, add) = (*target, add.clone());
+        let value = self.workspace_input.read(cx).value().to_string();
+        let name = match self.prefs(cx).validate_workspace_name(&value, target) {
+            Ok(name) => name,
+            Err(e) => {
+                if let Some(Modal::WorkspaceName { error, .. }) = &mut self.modal {
+                    *error = Some(e.clone());
+                }
+                self.announce(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.modal = None;
+        window.focus(&self.list_focus, cx);
+        match target {
+            None => {
+                let mut id = 0;
+                let n = add.len();
+                self.update_prefs(cx, |p| id = p.create_workspace(&name, add));
+                self.switch_workspace(id, cx);
+                self.announce(if n == 0 { format!("Created workspace {name}") } else { format!("Created workspace {name} with {n} folder{}", if n == 1 { "" } else { "s" }) });
+            }
+            Some(id) => {
+                let mut ok = false;
+                self.update_prefs(cx, |p| ok = p.rename_workspace(id, &name));
+                self.announce(if ok { format!("Renamed workspace to {name}") } else { "That workspace no longer exists".into() });
+            }
+        }
+        cx.notify();
     }
 
     // ---- dialogs -----------------------------------------------------------------------------------
@@ -6086,6 +6647,8 @@ impl Explorer {
             Modal::Properties(p) => format!("Properties: {}", p.title),
             Modal::History => format!("Operation history, {} entries", self.history.len()),
             Modal::Results { title, .. } => title.clone(),
+            Modal::WorkspaceName { target: None, .. } => "New workspace. Type a name and press Enter.".into(),
+            Modal::WorkspaceName { .. } => "Rename workspace. Type a name and press Enter.".into(),
         };
         self.menu = None;
         self.modal = Some(modal);
@@ -6310,6 +6873,8 @@ fn save_history(records: &[HistoryRecord]) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarKind {
     Home,
+    /// A Quick access folder (Desktop, Downloads, …).
+    Quick,
     Pin,
     Tree,
     RecycleBin,

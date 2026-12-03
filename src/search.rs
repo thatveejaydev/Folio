@@ -38,6 +38,8 @@ const SIZE_CANDIDATES: usize = 3000;
 pub enum HitKind {
     App(App),
     File { is_dir: bool },
+    /// A Folio workspace (opens a window showing it).
+    Workspace { id: u64, icon: &'static str, color: Option<u32> },
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +61,7 @@ impl Hit {
         match &self.kind {
             HitKind::App(a) => a.key(),
             HitKind::File { .. } => file_key(self.path.as_deref().unwrap_or(Path::new(""))),
+            HitKind::Workspace { id, .. } => format!("workspace:{id}"),
         }
     }
 }
@@ -408,6 +411,46 @@ pub fn search_apps(list: &[App], plan: &Plan, points: &HashMap<String, i32>) -> 
     (strong, weak)
 }
 
+// ---- workspaces -----------------------------------------------------------------------
+
+/// A workspace as Quickdraw sees it (a snapshot taken on the UI thread).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    pub id: u64,
+    pub name: String,
+    pub folders: usize,
+    pub icon: &'static str,
+    pub color: Option<u32>,
+}
+
+/// Workspaces whose names match a plain name search (no fuzzy matches: they'd be noise).
+pub fn search_workspaces(list: &[WorkspaceInfo], plan: &Plan, points: &HashMap<String, i32>) -> Vec<Hit> {
+    if plan.words.is_empty()
+        || plan.words.iter().any(|w| w.wildcard || !w.folders.is_empty())
+        || !plan.filter.exts().is_empty()
+        || plan.filter.kind().is_some()
+        || plan.filter.has_size()
+    {
+        return Vec::new();
+    }
+    let mut hits: Vec<Hit> = list
+        .iter()
+        .filter_map(|w| {
+            let (strength, mut score, highlight) = match_text(&w.name, &plan.words, false, None)?;
+            if strength == Strength::Fuzzy {
+                return None;
+            }
+            let kind = HitKind::Workspace { id: w.id, icon: w.icon, color: w.color };
+            score += points.get(&format!("workspace:{}", w.id)).copied().unwrap_or(0);
+            let detail = format!("Workspace · {} folder{}", w.folders, if w.folders == 1 { "" } else { "s" });
+            Some(Hit { kind, name: w.name.clone(), path: None, detail, highlight, score })
+        })
+        .collect();
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    hits.truncate(MAX_APPS);
+    hits
+}
+
 // ---- files ----------------------------------------------------------------------------
 
 /// What ranking needs to know about the user.
@@ -416,6 +459,7 @@ pub struct Context {
     pub visibility: Visibility,
     pub home: Option<PathBuf>,
     pub usage: Arc<Usage>,
+    pub workspaces: Arc<Vec<WorkspaceInfo>>,
 }
 
 fn attrs_of(flags: u16) -> u32 {
@@ -710,6 +754,8 @@ pub fn filter_sizes(hits: Vec<Hit>, plan: &Plan, cancelled: &dyn Fn() -> bool) -
 #[derive(Clone, Debug, Default)]
 pub struct Results {
     pub query: String,
+    /// Matching workspaces, listed first.
+    pub workspaces: Vec<Hit>,
     pub apps: Vec<Hit>,
     pub files: Vec<Hit>,
     /// Weak (fuzzy) app matches, listed after the files.
@@ -739,6 +785,7 @@ impl Searcher {
                     let cancelled = || current.load(Ordering::Relaxed) != id;
                     let plan = Plan::parse(&query);
                     let points = ctx.usage.points(&query, now_secs());
+                    let workspaces = search_workspaces(&ctx.workspaces, &plan, &points);
                     let (mut app_hits, mut more_apps) = search_apps(&apps.lock().unwrap(), &plan, &points);
                     app_hits.truncate(MAX_APPS);
                     more_apps.truncate(MAX_APPS);
@@ -750,7 +797,7 @@ impl Searcher {
                     if cancelled() {
                         continue;
                     }
-                    done(Results { query, apps: app_hits, files, more_apps });
+                    done(Results { query, workspaces, apps: app_hits, files, more_apps });
                 }
             })
             .expect("spawn search thread");
@@ -802,6 +849,22 @@ mod tests {
 
     fn names(ix: &Index, q: &str) -> Vec<String> {
         search(ix, q, &ctx()).into_iter().map(|h| h.path.unwrap().display().to_string()).collect()
+    }
+
+    #[test]
+    fn workspaces_match_by_name_only() {
+        let list = vec![
+            WorkspaceInfo { id: 1, name: "Client – Acme".into(), folders: 3, icon: "icons/layers.svg", color: None },
+            WorkspaceInfo { id: 2, name: "Folio dev".into(), folders: 1, icon: "icons/code.svg", color: Some(0x3b82f6) },
+        ];
+        let find = |q: &str| search_workspaces(&list, &Plan::parse(q), &HashMap::new()).into_iter().map(|h| h.name).collect::<Vec<_>>();
+        assert_eq!(find("acme"), vec!["Client – Acme"]);
+        assert_eq!(find("fol"), vec!["Folio dev"]);
+        assert!(find("ext:md").is_empty(), "filters are for files");
+        assert!(find("xyz").is_empty());
+        let hit = &search_workspaces(&list, &Plan::parse("folio"), &HashMap::new())[0];
+        assert_eq!(hit.key(), "workspace:2");
+        assert_eq!(hit.detail, "Workspace · 1 folder");
     }
 
     #[test]

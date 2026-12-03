@@ -1122,6 +1122,13 @@ pub fn default_pins() -> Vec<PathBuf> {
     .collect()
 }
 
+/// The Quick access folders (Desktop, Downloads, Documents, Pictures, Videos, Music) that
+/// exist, looked up once per run so drawing the sidebar never touches the disk.
+pub fn quick_access_folders() -> &'static [PathBuf] {
+    static FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    FOLDERS.get_or_init(default_pins)
+}
+
 /// Sidebar icon for a pinned folder.
 pub fn pin_icon(p: &Path) -> &'static str {
     let is = |d: Option<PathBuf>| d.is_some_and(|d| same_path(&d, p));
