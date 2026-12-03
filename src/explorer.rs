@@ -33,8 +33,7 @@ actions!(
         ViewSmallIcons, ViewMediumIcons, ViewLargeIcons, ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4,
         ActivateTab5, ActivateTab6, ActivateTab7, ActivateTab8, ActivateLastTab, DuplicateTab, FocusNextPane,
         FocusPrevPane, TogglePreview, ToggleDetailsPane, ToggleCommandBar, SidebarNext, SidebarPrev, SidebarOpen, SidebarExpand,
-        SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl, WorkspaceMenu, Workspace1, Workspace2,
-        Workspace3, Workspace4, Workspace5, Workspace6, Workspace7, Workspace8, Workspace9, CancelWorkspaceName
+        SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl, CancelCollectionName
     ]
 );
 
@@ -353,16 +352,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-8", ActivateTab8, nav),
         KeyBinding::new("ctrl-9", ActivateLastTab, nav),
         KeyBinding::new("ctrl-shift-k", DuplicateTab, e),
-        KeyBinding::new("ctrl-alt-w", WorkspaceMenu, e),
-        KeyBinding::new("ctrl-alt-1", Workspace1, e),
-        KeyBinding::new("ctrl-alt-2", Workspace2, e),
-        KeyBinding::new("ctrl-alt-3", Workspace3, e),
-        KeyBinding::new("ctrl-alt-4", Workspace4, e),
-        KeyBinding::new("ctrl-alt-5", Workspace5, e),
-        KeyBinding::new("ctrl-alt-6", Workspace6, e),
-        KeyBinding::new("ctrl-alt-7", Workspace7, e),
-        KeyBinding::new("ctrl-alt-8", Workspace8, e),
-        KeyBinding::new("ctrl-alt-9", Workspace9, e),
         KeyBinding::new("f6", FocusNextPane, e),
         KeyBinding::new("shift-f6", FocusPrevPane, e),
         KeyBinding::new("alt-p", TogglePreview, e),
@@ -428,7 +417,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", ClearFilter, Some("FilterBox > Input")),
         KeyBinding::new("down", FocusList, Some("FilterBox > Input")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox > Input")),
-        KeyBinding::new("escape", CancelWorkspaceName, Some("WorkspaceName > Input")),
+        KeyBinding::new("escape", CancelCollectionName, Some("CollectionName > Input")),
         KeyBinding::new("down", MenuNext, Some("Menu")),
         KeyBinding::new("up", MenuPrev, Some("Menu")),
         KeyBinding::new("enter", MenuConfirm, Some("Menu")),
@@ -654,7 +643,7 @@ pub enum MenuItem {
         icon: Option<&'static str>,
         /// The default action (bold, like Windows' menus).
         bold: bool,
-        /// Colour of the icon (a workspace's colour), instead of the muted default.
+        /// Colour of the icon (a collection's colour), instead of the muted default.
         tint: Option<Hsla>,
         handler: Handler,
     },
@@ -730,6 +719,8 @@ pub struct Menu {
     pub position: Point<Pixels>,
     pub items: Vec<MenuItem>,
     pub highlighted: Option<usize>,
+    /// Scroll beyond this height (always within the window).
+    pub max_height: Option<Pixels>,
 }
 
 pub struct PropsInfo {
@@ -764,12 +755,20 @@ pub enum Modal {
         /// The History record shown (title, when), so Retry finds it even if newer ones arrived.
         record: Option<(String, String)>,
     },
-    /// Name a new workspace (`target: None`, then add `add` to it) or rename one.
-    WorkspaceName {
+    /// Name a new collection (`target: None`, then add `add` to it) or rename one.
+    CollectionName {
         target: Option<u64>,
-        add: Vec<PathBuf>,
+        add: AddItems,
         error: Option<String>,
     },
+}
+
+/// Paths to add to a collection, each with whether it's a file (false: a folder).
+pub type AddItems = Vec<(PathBuf, bool)>;
+
+/// "1 item" / "3 items".
+pub fn items_text(n: usize) -> String {
+    format!("{n} item{}", if n == 1 { "" } else { "s" })
 }
 
 pub struct OpEntry {
@@ -919,7 +918,7 @@ enum Msg {
     Completions { generation: u64, list: Vec<String> },
     TypedPath { generation: u64, raw: String, path: PathBuf, result: Result<bool, String> },
     Drives(Vec<DriveInfo>),
-    /// Whether workspace folders exist (checked off the UI thread).
+    /// Whether collection folders exist (checked off the UI thread).
     FolderStatus(Vec<(PathBuf, bool)>),
     FsChanged(Vec<PathBuf>),
     /// Text for the screen-reader live region, from a worker thread.
@@ -937,6 +936,8 @@ pub struct Explorer {
     pub focus: FocusHandle,
     pub list_focus: FocusHandle,
     pub menu_focus: FocusHandle,
+    /// Scroll position of the open menu (long ones scroll; the keyboard keeps its item in view).
+    pub menu_scroll: ScrollHandle,
     pub dialog_focus: FocusHandle,
     pub path_input: Entity<InputState>,
     pub editing_path: bool,
@@ -1066,16 +1067,15 @@ pub struct Explorer {
     pub settings_scroll: ScrollHandle,
     /// The Settings category shown (its section id).
     pub settings_page: &'static str,
-    /// This window's workspace (its folders are the sidebar's first section).
-    pub workspace: u64,
-    pub workspace_input: Entity<InputState>,
+    pub collection_input: Entity<InputState>,
     /// Settings › Quickdraw › Excluded file types: extensions to add.
     pub exclude_ext_input: Entity<InputState>,
-    /// Where the workspace switcher was drawn (Ctrl+Alt+W opens its menu there).
-    pub workspace_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The workspace whose folders Settings is editing (0 = this window's).
-    pub settings_workspace: u64,
-    /// Whether each local workspace folder exists (missing = not checked yet; shares aren't checked).
+    /// The collection whose folders Settings is editing (0 or a deleted one = the first).
+    pub settings_collection: u64,
+    pub sidebar_scroll: ScrollHandle,
+    /// A collection to scroll into view on the next draw (shown from Quickdraw).
+    pub sidebar_reveal: Cell<Option<u64>>,
+    /// Whether each local collection folder exists (missing = not checked yet; shares aren't checked).
     pub folder_available: HashMap<PathBuf, bool>,
     /// The folders last checked, so unrelated settings changes don't check again.
     checked_folders: Vec<PathBuf>,
@@ -1103,7 +1103,7 @@ impl Explorer {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name or a pattern like *.pdf; Enter looks in subfolders too"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
-        let workspace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name"));
+        let collection_input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let exclude_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".pek, .cfa, …"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
@@ -1125,7 +1125,7 @@ impl Explorer {
             subscribe_input(&filter_input, Self::on_filter_input_event, cx),
             subscribe_input(&rename_input, Self::on_rename_input_event, cx),
             subscribe_input(&settings_filter, Self::on_settings_filter_event, cx),
-            subscribe_input(&workspace_input, Self::on_workspace_input_event, cx),
+            subscribe_input(&collection_input, Self::on_collection_input_event, cx),
             subscribe_input(&exclude_ext_input, Self::on_exclude_ext_input_event, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
@@ -1186,6 +1186,7 @@ impl Explorer {
             focus: cx.focus_handle(),
             list_focus,
             menu_focus: cx.focus_handle(),
+            menu_scroll: ScrollHandle::new(),
             dialog_focus: cx.focus_handle(),
             path_input,
             editing_path: false,
@@ -1291,14 +1292,11 @@ impl Explorer {
             settings_index: None,
             settings_scroll: ScrollHandle::new(),
             settings_page: "general",
-            workspace: {
-                let p = cx.global::<Prefs>();
-                p.resolve_workspace(p.active_workspace)
-            },
-            workspace_input,
+            collection_input,
             exclude_ext_input,
-            workspace_anchor: Rc::new(Cell::new(None)),
-            settings_workspace: 0,
+            settings_collection: 0,
+            sidebar_scroll: ScrollHandle::new(),
+            sidebar_reveal: Cell::new(None),
             folder_available: HashMap::new(),
             checked_folders: Vec::new(),
             menu_anchor: Point::default(),
@@ -1307,7 +1305,7 @@ impl Explorer {
             _listing_receiver: listing_receiver,
         };
         this.refresh_drives();
-        this.check_workspace_folders(false, cx);
+        this.check_collection_folders(false, cx);
         let active = active.min(locations.len().saturating_sub(1));
         for (i, loc) in locations.into_iter().enumerate() {
             this.open_tab(loc, if i == active { select.clone() } else { None }, cx);
@@ -1399,19 +1397,11 @@ impl Explorer {
         let mut probe = cx.global::<Prefs>().clone();
         probe.set_session(&locations, self.active);
         let prefs = cx.global::<Prefs>();
-        if probe.session == prefs.session && probe.session_active == prefs.session_active && prefs.session_tabs.is_empty()
-            && prefs.active_workspace == self.workspace
-        {
+        if probe.session == prefs.session && probe.session_active == prefs.session_active && prefs.session_tabs.is_empty() {
             return;
         }
-        let (workspace, active) = (self.workspace, self.active);
-        cx.update_global::<Prefs, _>(|p, _| {
-            p.set_session(&locations, active);
-            // The restored tabs come back with this window's workspace.
-            if p.workspace(workspace).is_some() {
-                p.active_workspace = workspace;
-            }
-        });
+        let active = self.active;
+        cx.update_global::<Prefs, _>(|p, _| p.set_session(&locations, active));
         cx.global::<Prefs>().save();
     }
 
@@ -1844,8 +1834,8 @@ impl Explorer {
                     self.tabs[ix].generation += 1;
                     self.apply_listing(ix, entries, false, false, cx);
                 }
-                // A drive came or went: workspace folders on it may have too.
-                self.check_workspace_folders(true, cx);
+                // A drive came or went: collection folders on it may have too.
+                self.check_collection_folders(true, cx);
             }
             Msg::FolderStatus(list) => {
                 self.folder_available.extend(list);
@@ -2060,13 +2050,10 @@ impl Explorer {
 
     fn on_prefs_changed(&mut self, cx: &mut Context<Self>) {
         self.peek_bar_grace = peek_bar_grace(self.prefs(cx));
-        // This window's workspace was deleted (here or in another window): use a survivor.
-        let workspace = self.prefs(cx).resolve_workspace(self.workspace);
-        if workspace != self.workspace {
-            self.workspace = workspace;
-            self.sidebar_cursor = 0;
-        }
-        self.check_workspace_folders(false, cx);
+        // Collections may have been collapsed, hidden or deleted (here or in another window).
+        let max = self.sidebar_targets(cx).len().saturating_sub(1);
+        self.sidebar_cursor = self.sidebar_cursor.min(max);
+        self.check_collection_folders(false, cx);
         let now = self.prefs(cx).visibility();
         if now != self.applied {
             self.applied = now;
@@ -2793,10 +2780,10 @@ impl Explorer {
     }
 
     /// Right-click on a sidebar item.
-    pub fn sidebar_menu(&self, loc: &Location, kind: SidebarKind, cx: &App) -> Vec<MenuItem> {
+    pub fn sidebar_menu(&self, loc: &Location, kind: SidebarKind, collection: u64, cx: &App) -> Vec<MenuItem> {
         if kind == SidebarKind::Pin {
             if let Location::Dir(p) = loc {
-                return self.pin_menu(p.clone(), cx);
+                return self.pin_menu(p.clone(), collection, cx);
             }
         }
         let (a, b) = (loc.clone(), loc.clone());
@@ -2809,7 +2796,7 @@ impl Explorer {
                 let (c, d, e) = (p.clone(), p.clone(), p.clone());
                 items.push(item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(c.clone()), None, cx)));
                 items.push(MenuItem::Separator);
-                items.push(item("Add to workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![d.clone()], w, cx)).icon("icons/layers.svg"));
+                items.push(item("Add to collection…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![(d.clone(), false)], w, cx)).icon("icons/layers.svg"));
                 items.push(item("Properties", move |this: &mut Explorer, w, cx| this.show_properties(vec![e.clone()], w, cx)));
             }
             Location::RecycleBin => {
@@ -3590,7 +3577,7 @@ impl Explorer {
             return;
         }
         let roots: Vec<PathBuf> =
-            fs::quick_access_folders().iter().chain(self.workspace_folders(cx)).cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
+            fs::quick_access_folders().iter().chain(self.prefs(cx).collections.iter().flat_map(|w| &w.folders)).cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
         let Some(root) = roots.into_iter().filter(|r| fs::is_within(&cur, r)).max_by_key(|r| r.components().count()) else { return };
         let mut chain: Vec<PathBuf> = cur.ancestors().skip(1).take_while(|a| fs::is_within(a, &root)).map(Path::to_path_buf).collect();
         chain.reverse();
@@ -3608,20 +3595,25 @@ impl Explorer {
         if prefs.sidebar_quick_open {
             for f in fs::quick_access_folders() {
                 let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
-                out.push(SidebarTarget { location: Location::Dir(f.clone()), label, depth: 0, pin: None, tree: false, kind: SidebarKind::Quick });
+                out.push(SidebarTarget { location: Location::Dir(f.clone()), label, depth: 0, pin: None, collection: 0, file: false, hint: None, tree: false, kind: SidebarKind::Quick });
             }
-            out.push(SidebarTarget { location: Location::RecycleBin, label: "Recycle Bin".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::RecycleBin });
-        }
-        for (i, pin) in self.workspace_folders(cx).iter().enumerate() {
-            let label = pin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pin.display().to_string());
-            // Pins are shortcuts: they open the folder but don't expand into a tree.
-            out.push(SidebarTarget { location: Location::Dir(pin.clone()), label, depth: 0, pin: Some(i), tree: false, kind: SidebarKind::Pin });
+            out.push(SidebarTarget { location: Location::RecycleBin, label: "Recycle Bin".into(), depth: 0, pin: None, collection: 0, file: false, hint: None, tree: false, kind: SidebarKind::RecycleBin });
         }
         if prefs.sidebar_drives_open {
-            out.push(SidebarTarget { location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, tree: false, kind: SidebarKind::ThisPc });
+            out.push(SidebarTarget { location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, collection: 0, file: false, hint: None, tree: false, kind: SidebarKind::ThisPc });
             for d in &self.drives {
-                out.push(SidebarTarget { location: Location::Dir(d.root.clone()), label: d.display_name(), depth: 0, pin: None, tree: d.connected, kind: SidebarKind::Drive });
+                out.push(SidebarTarget { location: Location::Dir(d.root.clone()), label: d.display_name(), depth: 0, pin: None, collection: 0, file: false, hint: None, tree: d.connected, kind: SidebarKind::Drive });
                 self.tree_children(&d.root, 1, &mut out);
+            }
+        }
+        // Each shown collection is its own section (collapsed: only its heading).
+        for w in prefs.collections.iter().filter(|w| !w.hidden && !w.collapsed) {
+            let hints = name_hints(&w.folders);
+            for (i, (pin, hint)) in w.folders.iter().zip(hints).enumerate() {
+                let label = pin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pin.display().to_string());
+                // Pins are shortcuts: they open the folder but don't expand into a tree.
+                let file = w.is_file(pin);
+                out.push(SidebarTarget { location: Location::Dir(pin.clone()), label, depth: 0, pin: Some(i), collection: w.id, file, hint, tree: false, kind: SidebarKind::Pin });
             }
         }
         out
@@ -3645,7 +3637,7 @@ impl Explorer {
         if let Some(Ok(children)) = &node.children {
             for c in children.iter().take(500) {
                 let label = c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                out.push(SidebarTarget { location: Location::Dir(c.clone()), label, depth, pin: None, tree: true, kind: SidebarKind::Tree });
+                out.push(SidebarTarget { location: Location::Dir(c.clone()), label, depth, pin: None, collection: 0, file: false, hint: None, tree: true, kind: SidebarKind::Tree });
                 self.tree_children(c, depth + 1, out);
             }
         }
@@ -3672,7 +3664,10 @@ impl Explorer {
     }
     pub fn sidebar_open(&mut self, _: &SidebarOpen, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.sidebar_targets(cx).get(self.sidebar_cursor).cloned() {
-            self.navigate(t.location, window, cx);
+            match (&t.location, t.file) {
+                (Location::Dir(p), true) => self.launch(p.clone()),
+                _ => self.navigate(t.location, window, cx),
+            }
             window.focus(&self.sidebar_focus, cx);
         }
     }
@@ -3703,27 +3698,52 @@ impl Explorer {
         }
     }
 
-    /// Moves a folder within this window's workspace.
-    pub fn move_pin(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        let n = self.workspace_folders(cx).len();
+    /// Moves (`copy`: copies) a collection item into another collection, at `at` or the end.
+    pub fn transfer_pin(&mut self, from: u64, to: u64, path: PathBuf, at: Option<usize>, copy: bool, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).collection(to).map(|w| w.name.clone()) else { return };
+        let already = self.prefs(cx).in_collection(to, &path);
+        let mut changed = false;
+        self.update_prefs(cx, |p| changed = p.transfer_item(from, to, &path, at, copy));
+        let max = self.sidebar_targets(cx).len().saturating_sub(1);
+        self.sidebar_cursor = self.sidebar_cursor.min(max);
+        let what = folder_label(&path);
+        self.announce(match (changed, already, copy) {
+            (false, _, _) => format!("{what} is already in {name}"),
+            (true, true, _) => format!("Removed {what}; it was already in {name}"),
+            (true, false, true) => format!("Copied {what} to {name}"),
+            (true, false, false) => format!("Moved {what} to {name}"),
+        });
+    }
+
+    /// Moves collection `dragged` to where collection `onto` is (sidebar heading drag).
+    pub fn move_collection_onto(&mut self, dragged: u64, onto: u64, cx: &mut Context<Self>) {
+        let list = &self.prefs(cx).collections;
+        let (Some(from), Some(to)) = (list.iter().position(|w| w.id == dragged), list.iter().position(|w| w.id == onto)) else { return };
+        self.move_collection(from, to, cx);
+    }
+
+    /// Moves a folder within a collection (sidebar drag or Alt+Shift+Up / Down).
+    pub fn move_pin(&mut self, id: u64, from: usize, to: usize, cx: &mut Context<Self>) {
+        let n = self.prefs(cx).collection(id).map_or(0, |w| w.folders.len());
         if from >= n || to >= n || from == to {
             return;
         }
-        let id = self.current_workspace(cx).id;
         self.update_prefs(cx, |p| {
-            p.move_in_workspace(id, from, to);
+            p.move_in_collection(id, from, to);
         });
-        let name = folder_label(&self.workspace_folders(cx)[to]);
-        self.announce(format!("Moved {name} to position {} of {n}", to + 1));
+        if let Some(f) = self.prefs(cx).collection(id).and_then(|w| w.folders.get(to)) {
+            let name = folder_label(f);
+            self.announce(format!("Moved {name} to position {} of {n}", to + 1));
+        }
     }
 
     fn pin_key_move(&mut self, up: bool, cx: &mut Context<Self>) {
         let targets = self.sidebar_targets(cx);
-        let Some(Some(i)) = targets.get(self.sidebar_cursor).map(|t| t.pin) else { return };
+        let Some((Some(i), id)) = targets.get(self.sidebar_cursor).map(|t| (t.pin, t.collection)) else { return };
         let to = if up { i.checked_sub(1) } else { Some(i + 1) };
         if let Some(to) = to {
-            self.move_pin(i, to, cx);
-            if let Some(pos) = self.sidebar_targets(cx).iter().position(|t| t.pin == Some(to)) {
+            self.move_pin(id, i, to, cx);
+            if let Some(pos) = self.sidebar_targets(cx).iter().position(|t| t.collection == id && t.pin == Some(to)) {
                 self.sidebar_cursor = pos;
             }
         }
@@ -4868,6 +4888,7 @@ impl Explorer {
             Ok(new_path) => {
                 self.renaming = None;
                 self.undo_stack.push(UndoStep::Rename { from: r.path.clone(), to: new_path.clone() });
+                self.follow_moves(&[(r.path.clone(), new_path.clone())], cx);
                 let t = self.tab_mut();
                 t.selected.clear();
                 t.selected.insert(new_path.clone());
@@ -5228,6 +5249,16 @@ impl Explorer {
         self.history.extend(saved);
         self.history.truncate(50);
         save_history(&self.history);
+        // Collections follow what was moved (undo reports current → original location).
+        if matches!(kind, Kind::Move | Kind::Undo) {
+            let moves: Vec<(PathBuf, PathBuf)> = status
+                .results
+                .iter()
+                .filter(|r| r.outcome == Outcome::Done)
+                .filter_map(|r| Some((r.source.clone(), r.target.clone()?)))
+                .collect();
+            self.follow_moves(&moves, cx);
+        }
         if record_undo && kind == Kind::Recycle {
             let originals: Vec<PathBuf> = status.results.iter().filter(|r| r.outcome == Outcome::Done).map(|r| r.source.clone()).collect();
             if !originals.is_empty() {
@@ -5297,6 +5328,7 @@ impl Explorer {
                 let name = from.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 match ops::rename(&to, &name) {
                     Ok(p) => {
+                        self.follow_moves(&[(to.clone(), p.clone())], cx);
                         if let Some(ix) = self.tabs.iter().position(|t| t.location.dir().is_some_and(|d| p.parent() == Some(d))) {
                             self.tabs[ix].pending_view = Some(ViewState { selected: vec![p.clone()], cursor: Some(p), scroll: None });
                             self.reload_tab(ix, true, cx);
@@ -5445,7 +5477,7 @@ impl Explorer {
         self.hint_next = Some(DropHint { target: dest.to_path_buf(), text, ok, position });
     }
 
-    /// A drop hint with fixed text (targets that aren't folders, like the workspace header).
+    /// A drop hint with fixed text (targets that aren't folders, like the collection header).
     pub fn show_drop_hint(&mut self, target: PathBuf, text: String, ok: bool, position: Point<Pixels>) {
         self.hint_next = Some(DropHint { target, text, ok, position });
     }
@@ -5529,7 +5561,8 @@ impl Explorer {
     pub fn open_menu(&mut self, label: &str, position: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut Context<Self>) {
         let highlighted = items.iter().position(MenuItem::is_enabled);
         self.menu_anchor = position;
-        self.menu = Some(Menu { label: label.into(), position, items, highlighted });
+        self.menu = Some(Menu { label: label.into(), position, items, highlighted, max_height: None });
+        self.menu_scroll.set_offset(point(px(0.), px(0.)));
         window.focus(&self.menu_focus, cx);
         self.announce(format!("{label} menu"));
         cx.notify();
@@ -5557,6 +5590,7 @@ impl Explorer {
             i = if forward { (i + 1) % n } else { (i + n - 1) % n };
             if menu.items[i].is_enabled() {
                 menu.highlighted = Some(i);
+                self.menu_scroll.scroll_to_item(i);
                 if let MenuItem::Action { label, .. } = &menu.items[i] {
                     self.announcement = label.clone();
                 }
@@ -5632,10 +5666,10 @@ impl Explorer {
         }
         items.push(MenuItem::Separator);
         items.push(item("Copy as path", |this: &mut Explorer, w, cx| this.copy_path(&CopyPath, w, cx)).key("Ctrl+Shift+C").icon("icons/link.svg"));
-        // Only when every selected item is a real folder (never silently add part of a selection).
-        if !entries.is_empty() && entries.iter().all(|e| e.is_dir && e.is_real()) {
-            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-            items.push(item("Add to workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(paths.clone(), w, cx)).icon("icons/layers.svg"));
+        // Only when every selected item is a real file or folder (never silently add part of a selection).
+        if !entries.is_empty() && entries.iter().all(|e| e.is_real()) {
+            let paths: AddItems = entries.iter().map(|e| (e.path.clone(), !e.is_dir)).collect();
+            items.push(item("Add to collection…", move |this: &mut Explorer, w, cx| this.open_add_picker(paths.clone(), w, cx)).icon("icons/layers.svg"));
         }
         items.push(MenuItem::Separator);
         items.push(item("Cut", |this: &mut Explorer, w, cx| this.cut(&Cut, w, cx)).key("Ctrl+X").enabled(any_real).icon("icons/scissors.svg"));
@@ -5709,7 +5743,7 @@ impl Explorer {
         );
         if let Some(d) = dir {
             let p = d.clone();
-            items.push(item("Add this folder to workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![p.clone()], w, cx)));
+            items.push(item("Add this folder to collection…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![(p.clone(), false)], w, cx)));
             let p = d.clone();
             let excluded = cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &p));
             items.push(item(if excluded { "Include in Quickdraw again" } else { "Exclude from Quickdraw" }, move |this: &mut Explorer, _, cx| {
@@ -6181,27 +6215,39 @@ impl Explorer {
         self.announce(format!("Theme: {t:?}"));
     }
 
-    /// Right-click on a workspace folder in the sidebar.
-    pub fn pin_menu(&self, path: PathBuf, cx: &App) -> Vec<MenuItem> {
+    /// Right-click on a collection folder in the sidebar.
+    pub fn pin_menu(&self, path: PathBuf, id: u64, cx: &App) -> Vec<MenuItem> {
         let (a, b, c, d, e) = (path.clone(), path.clone(), path.clone(), path.clone(), path.clone());
-        let pins = self.workspace_folders(cx);
+        let Some(w) = self.prefs(cx).collection(id) else { return Vec::new() };
+        let pins = &w.folders;
         let i = pins.iter().position(|p| *p == path);
         let n = pins.len();
-        let mut items = vec![
-            item("Open", move |this: &mut Explorer, w, cx| this.navigate(Location::Dir(a.clone()), w, cx)),
-            item("Open in new tab", move |this: &mut Explorer, w, cx| this.open_tab_at(Location::Dir(b.clone()), w, cx)).key("Middle-click"),
-            item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(c.clone()), None, cx)),
-            MenuItem::Separator,
-        ];
+        let file = w.is_file(&path);
+        let mut items = if file {
+            vec![
+                item("Open", move |this: &mut Explorer, _, _| this.launch(a.clone())).bold(),
+                item("Open with…", move |this: &mut Explorer, _, _| this.open_with(b.clone())).icon("icons/external-link.svg"),
+                item("Open file location", move |this: &mut Explorer, w, cx| this.open_containing_folder(c.clone(), w, cx))
+                    .icon("icons/folder-open.svg")
+                    .key("Middle-click"),
+                MenuItem::Separator,
+            ]
+        } else {
+            vec![
+                item("Open", move |this: &mut Explorer, w, cx| this.navigate(Location::Dir(a.clone()), w, cx)),
+                item("Open in new tab", move |this: &mut Explorer, w, cx| this.open_tab_at(Location::Dir(b.clone()), w, cx)).key("Middle-click"),
+                item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(c.clone()), None, cx)),
+                MenuItem::Separator,
+            ]
+        };
         if let Some(i) = i {
-            items.push(item("Move up", move |this: &mut Explorer, _, cx| this.move_pin(i, i.saturating_sub(1), cx)).key("Alt+Shift+Up").enabled(i > 0));
-            items.push(item("Move down", move |this: &mut Explorer, _, cx| this.move_pin(i, i + 1, cx)).key("Alt+Shift+Down").enabled(i + 1 < n));
+            items.push(item("Move up", move |this: &mut Explorer, _, cx| this.move_pin(id, i, i.saturating_sub(1), cx)).key("Alt+Shift+Up").enabled(i > 0));
+            items.push(item("Move down", move |this: &mut Explorer, _, cx| this.move_pin(id, i, i + 1, cx)).key("Alt+Shift+Down").enabled(i + 1 < n));
             items.push(MenuItem::Separator);
         }
-        let (f, id) = (path.clone(), self.current_workspace(cx).id);
-        let name = self.current_workspace(cx).name.clone();
-        items.push(item("Add to another workspace…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![f.clone()], w, cx)).icon("icons/layers.svg"));
-        items.push(item(format!("Remove from {name}"), move |this: &mut Explorer, _, cx| this.remove_from_workspace(id, d.clone(), cx)));
+        let (f, name) = (path.clone(), w.name.clone());
+        items.push(item("Add to another collection…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![(f.clone(), file)], w, cx)).icon("icons/layers.svg"));
+        items.push(item(format!("Remove from {name}"), move |this: &mut Explorer, _, cx| this.remove_from_collection(id, d.clone(), cx)));
         items.push(MenuItem::Separator);
         items.push(item("Properties", move |this: &mut Explorer, w, cx| this.show_properties(vec![e.clone()], w, cx)));
         items
@@ -6245,31 +6291,39 @@ impl Explorer {
         self.open_menu("Context", pos, items, window, cx);
     }
 
-    // ---- workspaces --------------------------------------------------------------------------------
+    // ---- collections --------------------------------------------------------------------------------
 
-    /// This window's workspace (the first one if it no longer exists).
-    pub fn current_workspace<'a>(&self, cx: &'a App) -> &'a crate::prefs::Workspace {
-        let p = cx.global::<Prefs>();
-        p.workspace(self.workspace).or_else(|| p.workspaces.first()).expect("there is always a workspace")
+    /// Points collection items at their new paths after Folio renamed or moved them (`(from, to)`
+    /// pairs; items inside a moved folder follow too). Settings are only written if something changed.
+    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+        let moves: Vec<(PathBuf, PathBuf)> = moves.iter().filter(|(from, _)| self.prefs(cx).collections_under(from)).cloned().collect();
+        if moves.is_empty() {
+            return;
+        }
+        self.update_prefs(cx, |p| {
+            for (from, to) in &moves {
+                p.retarget_collections(from, to);
+            }
+        });
     }
 
-    /// The folders of this window's workspace, in order.
-    pub fn workspace_folders<'a>(&self, cx: &'a App) -> &'a [PathBuf] {
-        &self.current_workspace(cx).folders
+    /// The collections shown in the sidebar, in order.
+    pub fn shown_collections<'a>(&self, cx: &'a App) -> impl Iterator<Item = &'a crate::prefs::Collection> {
+        cx.global::<Prefs>().collections.iter().filter(|w| !w.hidden)
     }
 
-    /// The workspace's colour for the UI, if it has one.
-    pub fn workspace_tint(w: &crate::prefs::Workspace) -> Option<Hsla> {
+    /// The collection's colour for the UI, if it has one.
+    pub fn collection_tint(w: &crate::prefs::Collection) -> Option<Hsla> {
         w.rgb().map(|c| rgb(c).into())
     }
 
-    /// Checks on a worker thread whether every workspace's local folders exist, so the
+    /// Checks on a worker thread whether every collection's local folders exist, so the
     /// sidebar can dim missing ones without touching the disk while drawing. Shares aren't
     /// checked (a dead server can take many seconds to answer). `force`: check even if the
     /// folders didn't change (a drive came or went).
-    pub fn check_workspace_folders(&mut self, force: bool, cx: &App) {
+    pub fn check_collection_folders(&mut self, force: bool, cx: &App) {
         let mut folders: Vec<PathBuf> = Vec::new();
-        for w in &cx.global::<Prefs>().workspaces {
+        for w in &cx.global::<Prefs>().collections {
             for f in &w.folders {
                 if fs::unc_server(f).is_none() && !folders.contains(f) {
                     folders.push(f.clone());
@@ -6286,7 +6340,7 @@ impl Explorer {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let status = folders.into_iter().map(|f| {
-                let ok = f.is_dir();
+                let ok = f.exists();
                 (f, ok)
             }).collect();
             let _ = tx.send(Msg::FolderStatus(status));
@@ -6298,15 +6352,15 @@ impl Explorer {
         self.folder_available.get(p) == Some(&false)
     }
 
-    /// Colour and icon choices for a workspace.
-    pub fn workspace_look_menu(&self, id: u64, cx: &App) -> Vec<MenuItem> {
-        let Some(w) = cx.global::<Prefs>().workspace(id) else { return Vec::new() };
+    /// Colour and icon choices for a collection.
+    pub fn collection_look_menu(&self, id: u64, cx: &App) -> Vec<MenuItem> {
+        let Some(w) = cx.global::<Prefs>().collection(id) else { return Vec::new() };
         let mut items = vec![MenuItem::Heading("Colour")];
-        items.push(item("No colour", move |this: &mut Explorer, _, cx| this.set_workspace_look(id, Some(None), None, cx)).checked(w.rgb().is_none()));
-        for (name, c) in crate::prefs::WORKSPACE_COLORS {
+        items.push(item("No colour", move |this: &mut Explorer, _, cx| this.set_collection_look(id, Some(None), None, cx)).checked(w.rgb().is_none()));
+        for (name, c) in crate::prefs::COLLECTION_COLORS {
             let chosen = w.color.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(name));
             items.push(
-                item(name, move |this: &mut Explorer, _, cx| this.set_workspace_look(id, Some(Some(name.to_string())), None, cx))
+                item(name, move |this: &mut Explorer, _, cx| this.set_collection_look(id, Some(Some(name.to_string())), None, cx))
                     .icon("icons/circle.svg")
                     .tint(Some(rgb(c).into()))
                     .checked(chosen),
@@ -6315,10 +6369,10 @@ impl Explorer {
         items.push(MenuItem::Separator);
         items.push(MenuItem::Heading("Icon"));
         let current = w.icon_path();
-        let tint = Self::workspace_tint(w);
-        for (name, path, label) in crate::prefs::WORKSPACE_ICONS {
+        let tint = Self::collection_tint(w);
+        for (name, path, label) in crate::prefs::COLLECTION_ICONS {
             items.push(
-                item(label, move |this: &mut Explorer, _, cx| this.set_workspace_look(id, None, Some(Some(name.to_string())), cx))
+                item(label, move |this: &mut Explorer, _, cx| this.set_collection_look(id, None, Some(Some(name.to_string())), cx))
                     .icon(path)
                     .tint(tint)
                     .checked(path == current),
@@ -6327,14 +6381,18 @@ impl Explorer {
         items
     }
 
-    pub fn open_workspace_look_menu(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.workspace_look_menu(id, cx);
-        self.open_menu("Workspace colour and icon", position, items, window, cx);
+    pub fn open_collection_look_menu(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.collection_look_menu(id, cx);
+        self.open_menu("Collection colour and icon", position, items, window, cx);
+        // 45 entries: a short scrolling list rather than one the height of the window.
+        if let Some(m) = &mut self.menu {
+            m.max_height = Some(px(420.));
+        }
     }
 
-    pub fn set_workspace_look(&mut self, id: u64, color: Option<Option<String>>, icon: Option<Option<String>>, cx: &mut Context<Self>) {
+    pub fn set_collection_look(&mut self, id: u64, color: Option<Option<String>>, icon: Option<Option<String>>, cx: &mut Context<Self>) {
         let mut ok = false;
-        self.update_prefs(cx, |p| ok = p.set_workspace_look(id, color.clone(), icon.clone()));
+        self.update_prefs(cx, |p| ok = p.set_collection_look(id, color.clone(), icon.clone()));
         if ok {
             let what = match (&color, &icon) {
                 (Some(Some(c)), _) => format!("Colour: {c}"),
@@ -6346,197 +6404,174 @@ impl Explorer {
         }
     }
 
-    /// Shows another workspace's folders in this window's sidebar (tabs stay as they are).
-    pub fn switch_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(w) = self.prefs(cx).workspace(id) else {
-            self.announce("That workspace no longer exists");
+    /// Collapses or expands a collection's sidebar section (in every window).
+    pub fn toggle_collection_collapsed(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(w) = self.prefs(cx).collection(id) else { return };
+        let (name, now) = (w.name.clone(), !w.collapsed);
+        self.update_prefs(cx, |p| {
+            if let Some(w) = p.collection_mut(id) {
+                w.collapsed = now;
+            }
+        });
+        let max = self.sidebar_targets(cx).len().saturating_sub(1);
+        self.sidebar_cursor = self.sidebar_cursor.min(max);
+        self.announce(format!("{name} {}", if now { "collapsed" } else { "expanded" }));
+    }
+
+    /// Hides a collection from the sidebar, or shows it again (in every window).
+    pub fn set_collection_hidden(&mut self, id: u64, hidden: bool, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).collection(id).map(|w| w.name.clone()) else { return };
+        self.update_prefs(cx, |p| {
+            if let Some(w) = p.collection_mut(id) {
+                w.hidden = hidden;
+            }
+        });
+        let max = self.sidebar_targets(cx).len().saturating_sub(1);
+        self.sidebar_cursor = self.sidebar_cursor.min(max);
+        self.announce(if hidden {
+            format!("{name} hidden from the sidebar. Show it again in Settings, Collections")
+        } else {
+            format!("{name} shown in the sidebar")
+        });
+    }
+
+    /// Shows a collection's folders in the sidebar (unhidden, expanded) and scrolls to it.
+    pub fn reveal_collection(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(w) = self.prefs(cx).collection(id) else {
+            self.announce("That collection no longer exists");
             return;
         };
         let (name, n) = (w.name.clone(), w.folders.len());
-        self.workspace = id;
-        self.sidebar_cursor = 0;
-        // New windows (and the next start) begin with the workspace used last.
-        if self.prefs(cx).active_workspace != id {
-            self.update_prefs(cx, |p| p.active_workspace = id);
+        if w.hidden || w.collapsed {
+            self.update_prefs(cx, |p| {
+                if let Some(w) = p.collection_mut(id) {
+                    w.hidden = false;
+                    w.collapsed = false;
+                }
+            });
         }
-        // The drive tree is left exactly as it was: switching only swaps the folders above it.
-        self.announce(format!("Workspace {name}, {n} folder{}", if n == 1 { "" } else { "s" }));
+        if let Some(pos) = self.sidebar_targets(cx).iter().position(|t| t.collection == id) {
+            self.sidebar_cursor = pos;
+        }
+        self.sidebar_reveal.set(Some(id));
+        self.announce(format!("Collection {name}, {}", items_text(n)));
         cx.notify();
     }
 
-    fn switch_to_nth_workspace(&mut self, n: usize, cx: &mut Context<Self>) {
-        if self.ui_blocked() {
-            return;
-        }
-        match self.prefs(cx).workspaces.get(n).map(|w| w.id) {
-            Some(id) => self.switch_workspace(id, cx),
-            None => self.announce(format!("There's no workspace {}", n + 1)),
-        }
-    }
-
-    pub fn workspace_1(&mut self, _: &Workspace1, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(0, cx);
-    }
-    pub fn workspace_2(&mut self, _: &Workspace2, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(1, cx);
-    }
-    pub fn workspace_3(&mut self, _: &Workspace3, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(2, cx);
-    }
-    pub fn workspace_4(&mut self, _: &Workspace4, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(3, cx);
-    }
-    pub fn workspace_5(&mut self, _: &Workspace5, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(4, cx);
-    }
-    pub fn workspace_6(&mut self, _: &Workspace6, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(5, cx);
-    }
-    pub fn workspace_7(&mut self, _: &Workspace7, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(6, cx);
-    }
-    pub fn workspace_8(&mut self, _: &Workspace8, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(7, cx);
-    }
-    pub fn workspace_9(&mut self, _: &Workspace9, _: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_nth_workspace(8, cx);
-    }
-
-    /// The workspace switcher: every workspace (this window's checked), then actions.
-    pub fn workspace_menu(&self, cx: &App) -> Vec<MenuItem> {
-        const KEYS: [&str; 9] = ["Ctrl+Alt+1", "Ctrl+Alt+2", "Ctrl+Alt+3", "Ctrl+Alt+4", "Ctrl+Alt+5", "Ctrl+Alt+6", "Ctrl+Alt+7", "Ctrl+Alt+8", "Ctrl+Alt+9"];
-        let p = cx.global::<Prefs>();
-        let current = self.current_workspace(cx).id;
-        let mut items = vec![MenuItem::Heading("Workspaces")];
-        for (i, w) in p.workspaces.iter().enumerate() {
-            let id = w.id;
-            let mut it = item(w.name.clone(), move |this: &mut Explorer, _, cx| this.switch_workspace(id, cx))
-                .icon(w.icon_path())
-                .tint(Self::workspace_tint(w))
-                .checked(id == current);
-            if let Some(k) = KEYS.get(i) {
-                it = it.key(k);
-            }
-            items.push(it);
-        }
-        let has_folders = !self.workspace_folders(cx).is_empty();
-        items.push(MenuItem::Separator);
-        items.push(item("Open all in tabs", |this: &mut Explorer, w, cx| this.open_workspace_tabs(w, cx)).icon("icons/panel-top.svg").enabled(has_folders));
-        items.push(item("New workspace…", |this: &mut Explorer, w, cx| this.prompt_new_workspace(Vec::new(), w, cx)).icon("icons/plus.svg"));
-        items.push(item("Rename workspace…", move |this: &mut Explorer, w, cx| this.prompt_rename_workspace(current, w, cx)).icon("icons/pencil.svg"));
-        items.push(
+    /// The menu of a collection's sidebar heading (its ⋯ button or a right-click).
+    pub fn collection_menu(&self, id: u64, cx: &App) -> Vec<MenuItem> {
+        let Some(w) = self.prefs(cx).collection(id) else { return Vec::new() };
+        let has_folders = w.folders.len() > w.files.len();
+        let mut items = vec![
+            item("Open all in tabs", move |this: &mut Explorer, w, cx| this.open_collection_tabs(id, w, cx)).icon("icons/panel-top.svg").enabled(has_folders),
+            item(if w.collapsed { "Expand" } else { "Collapse" }, move |this: &mut Explorer, _, cx| this.toggle_collection_collapsed(id, cx)),
+            item("Hide from sidebar", move |this: &mut Explorer, _, cx| this.set_collection_hidden(id, true, cx)).icon("icons/eye-off.svg"),
+            MenuItem::Separator,
+            item("Rename…", move |this: &mut Explorer, w, cx| this.prompt_rename_collection(id, w, cx)).icon("icons/pencil.svg"),
             item("Colour and icon…", move |this: &mut Explorer, w, cx| {
                 let at = this.menu_anchor;
-                this.open_workspace_look_menu(current, at, w, cx)
+                this.open_collection_look_menu(id, at, w, cx)
             })
             .icon("icons/palette.svg"),
-        );
-        items.push(item("Manage workspaces…", |this: &mut Explorer, w, cx| this.manage_workspaces(w, cx)).icon("icons/settings.svg"));
+            item("New collection…", |this: &mut Explorer, w, cx| this.prompt_new_collection(Vec::new(), w, cx)).icon("icons/plus.svg"),
+            item("Manage collections…", |this: &mut Explorer, w, cx| this.manage_collections(w, cx)).icon("icons/settings.svg"),
+        ];
+        if self.prefs(cx).collections.len() > 1 {
+            items.push(MenuItem::Separator);
+            items.push(item("Delete…", move |this: &mut Explorer, w, cx| this.confirm_delete_collection(id, w, cx)).icon("icons/trash.svg"));
+        }
         items
     }
 
-    /// Opens the switcher under the sidebar's workspace header.
-    pub fn open_workspace_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let position = match self.workspace_anchor.get() {
-            Some(b) => point(b.left(), b.bottom() + px(2.)),
-            None => self.cursor_menu_position(),
-        };
-        let items = self.workspace_menu(cx);
-        self.open_menu("Workspaces", position, items, window, cx);
+    pub fn open_collection_menu(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.collection_menu(id, cx);
+        self.open_menu("Collection", position, items, window, cx);
     }
 
-    pub fn workspace_menu_key(&mut self, _: &WorkspaceMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ui_blocked() {
-            self.open_workspace_menu(window, cx);
-        }
-    }
-
-    /// The "Add to workspace" picker: checked where every path is already in; picking toggles.
-    pub fn add_to_workspace_menu(&self, paths: Vec<PathBuf>, cx: &App) -> Vec<MenuItem> {
+    /// The "Add to collection" picker: checked where every path is already in; picking toggles.
+    pub fn add_to_collection_menu(&self, paths: AddItems, cx: &App) -> Vec<MenuItem> {
         let p = cx.global::<Prefs>();
-        let mut items = vec![MenuItem::Heading("Add to workspace")];
-        for w in &p.workspaces {
+        let mut items = vec![MenuItem::Heading("Add to collection")];
+        for w in &p.collections {
             let id = w.id;
-            let all_in = paths.iter().all(|x| p.in_workspace(id, x));
+            let all_in = paths.iter().all(|(x, _)| p.in_collection(id, x));
             let paths = paths.clone();
             items.push(
-                item(w.name.clone(), move |this: &mut Explorer, _, cx| this.toggle_in_workspace(id, paths.clone(), cx))
+                item(w.name.clone(), move |this: &mut Explorer, _, cx| this.toggle_in_collection(id, paths.clone(), cx))
                     .icon(w.icon_path())
-                    .tint(Self::workspace_tint(w))
+                    .tint(Self::collection_tint(w))
                     .checked(all_in),
             );
         }
         items.push(MenuItem::Separator);
-        items.push(item("New workspace…", move |this: &mut Explorer, w, cx| this.prompt_new_workspace(paths.clone(), w, cx)).icon("icons/plus.svg"));
+        items.push(item("New collection…", move |this: &mut Explorer, w, cx| this.prompt_new_collection(paths.clone(), w, cx)).icon("icons/plus.svg"));
         items
     }
 
     /// Opens the picker where the menu that offered it was.
-    pub fn open_add_picker(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.add_to_workspace_menu(paths, cx);
+    pub fn open_add_picker(&mut self, paths: AddItems, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.add_to_collection_menu(paths, cx);
         let position = self.menu_anchor;
-        self.open_menu("Add to workspace", position, items, window, cx);
+        self.open_menu("Add to collection", position, items, window, cx);
     }
 
-    /// Adds `paths` to a workspace, or removes them if they're all in it already.
-    pub fn toggle_in_workspace(&mut self, id: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// Adds `paths` to a collection, or removes them if they're all in it already.
+    pub fn toggle_in_collection(&mut self, id: u64, paths: AddItems, cx: &mut Context<Self>) {
         let p = self.prefs(cx);
-        let Some(name) = p.workspace(id).map(|w| w.name.clone()) else {
-            self.announce("That workspace no longer exists");
+        let Some(name) = p.collection(id).map(|w| w.name.clone()) else {
+            self.announce("That collection no longer exists");
             return;
         };
-        let all_in = paths.iter().all(|x| p.in_workspace(id, x));
+        let all_in = paths.iter().all(|(x, _)| p.in_collection(id, x));
         self.update_prefs(cx, |p| {
-            for x in &paths {
+            for (x, file) in &paths {
                 if all_in {
-                    p.remove_from_workspace(id, x);
+                    p.remove_from_collection(id, x);
                 } else {
-                    p.add_to_workspace(id, x);
+                    p.add_item(id, x, *file);
                 }
             }
         });
         let what = match paths.as_slice() {
-            [one] => folder_label(one),
-            many => format!("{} folders", many.len()),
+            [(one, _)] => folder_label(one),
+            many => items_text(many.len()),
         };
         self.announce(if all_in { format!("Removed {what} from {name}") } else { format!("Added {what} to {name}") });
     }
 
-    /// Adds folders to this window's workspace (dropped on its header). Already-there ones are skipped.
-    pub fn add_to_current_workspace(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let id = self.current_workspace(cx).id;
-        let name = self.current_workspace(cx).name.clone();
+    /// Adds files and folders to a collection (dropped on its heading). Already-there ones are skipped.
+    pub fn add_dropped_to_collection(&mut self, id: u64, paths: AddItems, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).collection(id).map(|w| w.name.clone()) else { return };
         let mut added = 0;
         self.update_prefs(cx, |p| {
-            for x in &paths {
-                if p.add_to_workspace(id, x) {
+            for (x, file) in &paths {
+                if p.add_item(id, x, *file) {
                     added += 1;
                 }
             }
         });
         self.announce(match added {
             0 => format!("Already in {name}"),
-            1 => format!("Added 1 folder to {name}"),
-            n => format!("Added {n} folders to {name}"),
+            n => format!("Added {} to {name}", items_text(n)),
         });
     }
 
-    pub fn remove_from_workspace(&mut self, id: u64, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(name) = self.prefs(cx).workspace(id).map(|w| w.name.clone()) else { return };
+    pub fn remove_from_collection(&mut self, id: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).collection(id).map(|w| w.name.clone()) else { return };
         self.update_prefs(cx, |p| {
-            p.remove_from_workspace(id, &path);
+            p.remove_from_collection(id, &path);
         });
         let max = self.sidebar_targets(cx).len().saturating_sub(1);
         self.sidebar_cursor = self.sidebar_cursor.min(max);
         self.announce(format!("Removed {} from {name}", folder_label(&path)));
     }
 
-    /// Opens every folder of this window's workspace in new tabs (after the existing ones),
-    /// then shows the first. Paths aren't probed: a tab that can't load says so.
-    pub fn open_workspace_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folders = self.workspace_folders(cx).to_vec();
+    /// Opens every folder of a collection (files are skipped) in new tabs after the existing
+    /// ones, then shows the first. Paths aren't probed: a tab that can't load says so.
+    pub fn open_collection_tabs(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.prefs(cx).collection(id).map(|w| w.only_folders()).unwrap_or_default();
         if folders.is_empty() {
-            self.announce("This workspace has no folders yet");
+            self.announce("This collection has no folders to open");
             return;
         }
         let first = self.tabs.len();
@@ -6548,63 +6583,59 @@ impl Explorer {
         self.announce(format!("Opened {n} tab{}", if n == 1 { "" } else { "s" }));
     }
 
-    pub fn manage_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn manage_collections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
-        self.open_settings_page("workspaces", window, cx);
+        self.open_settings_page("collections", window, cx);
     }
 
-    pub fn move_workspace(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    pub fn move_collection(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         let mut moved = false;
-        self.update_prefs(cx, |p| moved = p.move_workspace(from, to));
+        self.update_prefs(cx, |p| moved = p.move_collection(from, to));
         if moved {
             let p = self.prefs(cx);
-            let name = p.workspaces[to].name.clone();
-            let n = p.workspaces.len();
+            let name = p.collections[to].name.clone();
+            let n = p.collections.len();
             self.announce(format!("Moved {name} to position {} of {n}", to + 1));
         }
     }
 
-    /// Moves a folder within any workspace (from Settings).
-    pub fn move_workspace_folder(&mut self, id: u64, from: usize, to: usize, cx: &mut Context<Self>) {
+    /// Moves a folder within any collection (from Settings).
+    pub fn move_collection_folder(&mut self, id: u64, from: usize, to: usize, cx: &mut Context<Self>) {
         let mut moved = false;
-        self.update_prefs(cx, |p| moved = p.move_in_workspace(id, from, to));
+        self.update_prefs(cx, |p| moved = p.move_in_collection(id, from, to));
         if moved {
-            if let Some(f) = self.prefs(cx).workspace(id).and_then(|w| w.folders.get(to)) {
+            if let Some(f) = self.prefs(cx).collection(id).and_then(|w| w.folders.get(to)) {
                 let name = folder_label(f);
                 self.announce(format!("Moved {name} to position {}", to + 1));
             }
         }
     }
 
-    /// Asks before deleting a workspace (never the last one; folders on disk aren't touched).
-    pub fn confirm_delete_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks before deleting a collection (never the last one; folders on disk aren't touched).
+    pub fn confirm_delete_collection(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let p = self.prefs(cx);
-        if p.workspaces.len() <= 1 {
-            self.announce("The last workspace can't be deleted");
+        if p.collections.len() <= 1 {
+            self.announce("The last collection can't be deleted");
             return;
         }
-        let Some(w) = p.workspace(id) else { return };
+        let Some(w) = p.collection(id) else { return };
         let (name, n) = (w.name.clone(), w.folders.len());
         let gone = name.clone();
         let on_confirm: Handler = Rc::new(move |this: &mut Explorer, _w: &mut Window, cx: &mut Context<Explorer>| {
             let mut deleted = false;
-            this.update_prefs(cx, |p| deleted = p.delete_workspace(id));
+            this.update_prefs(cx, |p| deleted = p.delete_collection(id));
             if deleted {
-                let now = this.prefs(cx).resolve_workspace(this.workspace);
-                if now != this.workspace {
-                    this.switch_workspace(now, cx);
-                }
-                this.announce(format!("Deleted workspace {gone}"));
+                this.announce(format!("Deleted collection {gone}"));
             }
         });
         self.open_modal(
             Modal::Confirm {
-                title: format!("Delete workspace “{name}”?"),
+                title: format!("Delete collection “{name}”?"),
                 message: format!(
-                    "Its {n} folder{} will no longer be listed in it. The folders themselves aren't changed, and other workspaces keep theirs.",
-                    if n == 1 { "" } else { "s" }
+                    "Its {} will no longer be listed in it. The files and folders themselves aren't changed, and other collections keep theirs.",
+                    items_text(n)
                 ),
-                confirm: "Delete workspace".into(),
+                confirm: "Delete collection".into(),
                 danger: true,
                 on_confirm,
             },
@@ -6613,53 +6644,71 @@ impl Explorer {
         );
     }
 
-    /// Adds a folder chosen in Windows' folder picker to a workspace (from Settings).
-    pub fn pick_workspace_folder(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a folder chosen in Windows' folder picker to a collection (from Settings).
+    pub fn pick_collection_folder(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let owner = win::native_window_id(window);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(win::pick_folder(owner, "Choose a folder to add to the workspace", None));
+            let _ = tx.send_blocking(win::pick_folder(owner, "Choose a folder to add to the collection", None));
         });
         cx.spawn(async move |this, cx| {
             let Ok(Some(dir)) = rx.recv().await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.prefs(cx).workspace(id).is_some_and(|_| !this.prefs(cx).in_workspace(id, &dir)) {
-                    this.toggle_in_workspace(id, vec![dir], cx);
+                if this.prefs(cx).collection(id).is_some_and(|_| !this.prefs(cx).in_collection(id, &dir)) {
+                    this.toggle_in_collection(id, vec![(dir, false)], cx);
                 }
             });
         })
         .detach();
     }
 
-    pub fn prompt_new_workspace(&mut self, add: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_workspace_name(None, add, String::new(), window, cx);
+    /// Adds a file chosen in Windows' file picker to a collection (from Settings).
+    pub fn pick_collection_file(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = win::native_window_id(window);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(win::pick_file(owner, "Choose a file to add to the collection"));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(file)) = rx.recv().await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.prefs(cx).collection(id).is_some_and(|_| !this.prefs(cx).in_collection(id, &file)) {
+                    this.toggle_in_collection(id, vec![(file, true)], cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    pub fn prompt_rename_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.prefs(cx).workspace(id).map(|w| w.name.clone()) else { return };
-        self.open_workspace_name(Some(id), Vec::new(), name, window, cx);
+    pub fn prompt_new_collection(&mut self, add: AddItems, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_collection_name(None, add, String::new(), window, cx);
     }
 
-    fn open_workspace_name(&mut self, target: Option<u64>, add: Vec<PathBuf>, initial: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn prompt_rename_collection(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs(cx).collection(id).map(|w| w.name.clone()) else { return };
+        self.open_collection_name(Some(id), Vec::new(), name, window, cx);
+    }
+
+    fn open_collection_name(&mut self, target: Option<u64>, add: AddItems, initial: String, window: &mut Window, cx: &mut Context<Self>) {
         let len = initial.len();
-        self.workspace_input.update(cx, |s, cx| {
+        self.collection_input.update(cx, |s, cx| {
             s.set_value(initial, window, cx);
             s.set_selected_range(0..len, cx);
         });
-        self.open_modal(Modal::WorkspaceName { target, add, error: None }, window, cx);
-        self.workspace_input.update(cx, |s, cx| s.focus(window, cx));
+        self.open_modal(Modal::CollectionName { target, add, error: None }, window, cx);
+        self.collection_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn on_workspace_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_collection_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            InputEvent::PressEnter { .. } => self.submit_workspace_name(window, cx),
+            InputEvent::PressEnter { .. } => self.submit_collection_name(window, cx),
             InputEvent::Change => {
-                let value = self.workspace_input.read(cx).value().to_string();
-                if let Some(Modal::WorkspaceName { target, error, .. }) = &self.modal {
+                let value = self.collection_input.read(cx).value().to_string();
+                if let Some(Modal::CollectionName { target, error, .. }) = &self.modal {
                     // An empty box isn't an error until the user tries to submit it.
-                    let now = if value.trim().is_empty() { None } else { cx.global::<Prefs>().validate_workspace_name(&value, *target).err() };
+                    let now = if value.trim().is_empty() { None } else { cx.global::<Prefs>().validate_collection_name(&value, *target).err() };
                     if now != *error {
-                        if let Some(Modal::WorkspaceName { error, .. }) = &mut self.modal {
+                        if let Some(Modal::CollectionName { error, .. }) = &mut self.modal {
                             *error = now;
                         }
                         cx.notify();
@@ -6670,19 +6719,19 @@ impl Explorer {
         }
     }
 
-    pub fn cancel_workspace_name(&mut self, _: &CancelWorkspaceName, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn cancel_collection_name(&mut self, _: &CancelCollectionName, window: &mut Window, cx: &mut Context<Self>) {
         self.close_modal(window, cx);
     }
 
-    /// Creates or renames the workspace named in the dialog (keeps it open on a bad name).
-    pub fn submit_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Modal::WorkspaceName { target, add, .. }) = &self.modal else { return };
+    /// Creates or renames the collection named in the dialog (keeps it open on a bad name).
+    pub fn submit_collection_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::CollectionName { target, add, .. }) = &self.modal else { return };
         let (target, add) = (*target, add.clone());
-        let value = self.workspace_input.read(cx).value().to_string();
-        let name = match self.prefs(cx).validate_workspace_name(&value, target) {
+        let value = self.collection_input.read(cx).value().to_string();
+        let name = match self.prefs(cx).validate_collection_name(&value, target) {
             Ok(name) => name,
             Err(e) => {
-                if let Some(Modal::WorkspaceName { error, .. }) = &mut self.modal {
+                if let Some(Modal::CollectionName { error, .. }) = &mut self.modal {
                     *error = Some(e.clone());
                 }
                 self.announce(e);
@@ -6696,14 +6745,19 @@ impl Explorer {
             None => {
                 let mut id = 0;
                 let n = add.len();
-                self.update_prefs(cx, |p| id = p.create_workspace(&name, add));
-                self.switch_workspace(id, cx);
-                self.announce(if n == 0 { format!("Created workspace {name}") } else { format!("Created workspace {name} with {n} folder{}", if n == 1 { "" } else { "s" }) });
+                self.update_prefs(cx, |p| {
+                    id = p.create_collection(&name, Vec::new());
+                    for (x, file) in &add {
+                        p.add_item(id, x, *file);
+                    }
+                });
+                self.settings_collection = id;
+                self.announce(if n == 0 { format!("Created collection {name}") } else { format!("Created collection {name} with {}", items_text(n)) });
             }
             Some(id) => {
                 let mut ok = false;
-                self.update_prefs(cx, |p| ok = p.rename_workspace(id, &name));
-                self.announce(if ok { format!("Renamed workspace to {name}") } else { "That workspace no longer exists".into() });
+                self.update_prefs(cx, |p| ok = p.rename_collection(id, &name));
+                self.announce(if ok { format!("Renamed collection to {name}") } else { "That collection no longer exists".into() });
             }
         }
         cx.notify();
@@ -6718,8 +6772,8 @@ impl Explorer {
             Modal::Properties(p) => format!("Properties: {}", p.title),
             Modal::History => format!("Operation history, {} entries", self.history.len()),
             Modal::Results { title, .. } => title.clone(),
-            Modal::WorkspaceName { target: None, .. } => "New workspace. Type a name and press Enter.".into(),
-            Modal::WorkspaceName { .. } => "Rename workspace. Type a name and press Enter.".into(),
+            Modal::CollectionName { target: None, .. } => "New collection. Type a name and press Enter.".into(),
+            Modal::CollectionName { .. } => "Rename collection. Type a name and press Enter.".into(),
         };
         self.menu = None;
         self.modal = Some(modal);
@@ -6959,11 +7013,37 @@ pub struct SidebarTarget {
     pub location: Location,
     pub label: String,
     pub depth: usize,
-    /// Index into the pins, for pinned folders.
+    /// Index into its collection's folders, for collection folders.
     pub pin: Option<usize>,
+    /// The collection a collection item belongs to (0 otherwise).
+    pub collection: u64,
+    /// A collection item that is a file (`location` holds its path; it's opened, not browsed).
+    pub file: bool,
+    /// Where it is, shown faintly after the label when another item in its collection has the same name.
+    pub hint: Option<String>,
     /// Can be expanded in the tree.
     pub tree: bool,
     pub kind: SidebarKind,
+}
+
+/// For items that share a name (ignoring case) with another one: their parent folder's name, or
+/// the parent's full path when those match too. `None` for names that are unique.
+pub fn name_hints(paths: &[PathBuf]) -> Vec<Option<String>> {
+    let key = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_else(|| p.display().to_string().to_lowercase());
+    let parent_name = |p: &Path| p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+    let parent_path = |p: &Path| p.parent().map(|d| d.display().to_string());
+    paths
+        .iter()
+        .map(|p| {
+            let twins: Vec<&PathBuf> = paths.iter().filter(|q| key(q) == key(p)).collect();
+            if twins.len() < 2 {
+                return None;
+            }
+            let short = parent_name(p);
+            let clash = twins.iter().filter(|q| parent_name(q).map(|s| s.to_lowercase()) == short.as_ref().map(|s| s.to_lowercase())).count() > 1;
+            if clash || short.is_none() { parent_path(p) } else { short }
+        })
+        .collect()
 }
 
 /// Subfolders of `dir`, sorted naturally (links and hidden items follow `vis`).
@@ -7542,6 +7622,18 @@ mod tests {
     use super::*;
     // gpui's own `test` macro is glob-imported above; use the standard one.
     use core::prelude::v1::test;
+
+    #[test]
+    fn same_named_items_get_where_they_are() {
+        let paths: Vec<PathBuf> = [r"D:\folio\src", r"D:\notes\src", r"D:\readme.md", r"E:\a\x\SRC", r"F:\a\x\src"].iter().map(PathBuf::from).collect();
+        let hints = name_hints(&paths);
+        assert_eq!(hints[0].as_deref(), Some("folio"));
+        assert_eq!(hints[1].as_deref(), Some("notes"));
+        assert_eq!(hints[2], None, "unique names get no hint");
+        // Same name and same parent name: the parent's full path.
+        assert_eq!(hints[3].as_deref(), Some(r"E:\a\x"));
+        assert_eq!(hints[4].as_deref(), Some(r"F:\a\x"));
+    }
 
     #[test]
     fn scrubbing_throttles_seeks_but_always_sends_the_release() {

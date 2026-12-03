@@ -201,7 +201,7 @@ impl Explorer {
     /// An On/Off toggle switch.
     fn switch(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         label: &str,
         on: bool,
         enabled: bool,
@@ -221,7 +221,7 @@ impl Explorer {
             .when(!on, |d| d.justify_start().border_color(c.muted))
             .child(div().size(px(12.)).rounded_full().bg(if on { c.on_accent } else { c.muted }));
         h_flex()
-            .id(id)
+            .id(id.into())
             .focusable()
             .tab_stop(enabled)
             .role(Role::Switch)
@@ -417,37 +417,34 @@ impl Explorer {
             .when(enabled, |d| d.on_click(cx.listener(move |this, _, w, cx| on(this, w, cx))))
     }
 
-    /// Settings › Workspaces: the list (switch, reorder, rename, delete) and the chosen
-    /// workspace's folders (add, reorder, remove).
-    fn workspace_cards(&self, c: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Settings › Collections: the list (show / hide, reorder, rename, delete) and the chosen
+    /// collection's folders (add, reorder, remove).
+    fn collection_cards(&self, c: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = cx.global::<Prefs>();
-        let workspaces = p.workspaces.clone();
-        let current = self.current_workspace(cx).id;
-        let editing = p.resolve_workspace(if self.settings_workspace == 0 { current } else { self.settings_workspace });
-        let n = workspaces.len();
+        let collections = p.collections.clone();
+        let editing = p.resolve_collection(self.settings_collection);
+        let n = collections.len();
         let sub = || h_flex().pl(px(56.)).pr_4().py_2().gap_2().bg(c.sub).border_t_1().border_color(c.border).text_sm();
 
         let mut list = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(
-            row("icons/layers.svg", "Workspaces", "Each window shows one workspace's folders in its sidebar. Switch with Ctrl+Alt+W or Ctrl+Alt+1…9.")
-                .control(self.settings_button("workspace-new", "New workspace…", true, c, cx, |this, w, cx| this.prompt_new_workspace(Vec::new(), w, cx)))
+            row("icons/layers.svg", "Collections", "Each shown collection is a section of the navigation pane. Click its heading to collapse it.")
+                .control(self.settings_button("collection-new", "New collection…", true, c, cx, |this, w, cx| this.prompt_new_collection(Vec::new(), w, cx)))
                 .render(c, false),
         );
-        for (i, w) in workspaces.iter().enumerate() {
+        for (i, w) in collections.iter().enumerate() {
             let id = w.id;
             let count = w.folders.len();
-            let mut detail = format!("{count} folder{}", if count == 1 { "" } else { "s" });
-            if id == current {
-                detail.push_str(" · this window");
-            }
+            let detail = crate::explorer::items_text(count);
+            let shown = !w.hidden;
             let selected = id == editing;
             let name = w.name.clone();
-            let (ws_icon, tint) = (w.icon_path(), Explorer::workspace_tint(w).unwrap_or(c.muted));
+            let (ws_icon, tint) = (w.icon_path(), Explorer::collection_tint(w).unwrap_or(c.muted));
             list = list.child(
                 sub()
                     .when(selected, |d| d.bg(c.control_hover))
                     .child(
                         h_flex()
-                            .id(("workspace-pick", i))
+                            .id(("collection-pick", i))
                             .focusable()
                             .tab_stop(true)
                             .role(Role::Button)
@@ -462,27 +459,27 @@ impl Explorer {
                             .border_color(transparent_black())
                             .focus_visible(move |s| s.border_color(c.ring))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings_workspace = id;
+                                this.settings_collection = id;
                                 cx.notify();
                             }))
                             .child(icon(ws_icon).small().text_color(tint).flex_shrink_0())
                             .child(div().min_w_0().truncate().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name.clone()))
                             .child(div().text_xs().text_color(c.muted).flex_shrink_0().child(detail)),
                     )
-                    .when(id != current, |d| {
-                        d.child(self.settings_button_dyn(("workspace-use", i), "Use in this window", c, cx, move |this, _, cx| this.switch_workspace(id, cx)))
-                    })
-                    .child(self.row_button(("workspace-up", i), "icons/arrow-up.svg", format!("Move {name} up"), i > 0, c, cx, move |this, _, cx| {
-                        this.move_workspace(i, i - 1, cx)
+                    .child(self.switch(("collection-shown", i), &format!("Show {name} in the sidebar"), shown, true, c, cx, move |this, on, _, cx| {
+                        this.set_collection_hidden(id, !on, cx)
                     }))
-                    .child(self.row_button(("workspace-down", i), "icons/arrow-down.svg", format!("Move {name} down"), i + 1 < n, c, cx, move |this, _, cx| {
-                        this.move_workspace(i, i + 1, cx)
+                    .child(self.row_button(("collection-up", i), "icons/arrow-up.svg", format!("Move {name} up"), i > 0, c, cx, move |this, _, cx| {
+                        this.move_collection(i, i - 1, cx)
                     }))
-                    .child(self.row_button(("workspace-rename", i), "icons/pencil.svg", format!("Rename {name}"), true, c, cx, move |this, w, cx| {
-                        this.prompt_rename_workspace(id, w, cx)
+                    .child(self.row_button(("collection-down", i), "icons/arrow-down.svg", format!("Move {name} down"), i + 1 < n, c, cx, move |this, _, cx| {
+                        this.move_collection(i, i + 1, cx)
+                    }))
+                    .child(self.row_button(("collection-rename", i), "icons/pencil.svg", format!("Rename {name}"), true, c, cx, move |this, w, cx| {
+                        this.prompt_rename_collection(id, w, cx)
                     }))
                     .child(
-                        self.control_style(("workspace-look", i), c, true)
+                        self.control_style(("collection-look", i), c, true)
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!("Colour and icon of {name}")))
                             .flex_shrink_0()
@@ -490,69 +487,58 @@ impl Explorer {
                             .child(icon("icons/palette.svg").small())
                             .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
                                 let at = if ev.position() == Point::default() { this.cursor_menu_position() } else { ev.position() };
-                                this.open_workspace_look_menu(id, at, w, cx)
+                                this.open_collection_look_menu(id, at, w, cx)
                             })),
                     )
-                    .child(self.row_button(("workspace-delete", i), "icons/trash.svg", format!("Delete {name}"), n > 1, c, cx, move |this, w, cx| {
-                        this.confirm_delete_workspace(id, w, cx)
+                    .child(self.row_button(("collection-delete", i), "icons/trash.svg", format!("Delete {name}"), n > 1, c, cx, move |this, w, cx| {
+                        this.confirm_delete_collection(id, w, cx)
                     })),
             );
         }
         list = list.child(sub().child(div().text_xs().text_color(c.muted).child(
-            "Deleting a workspace only forgets its list; the folders themselves aren't changed. The last workspace can't be deleted.",
+            "Deleting a collection only forgets its list; the folders themselves aren't changed. The last collection can't be deleted.",
         )));
 
-        let Some(w) = workspaces.iter().find(|w| w.id == editing) else { return vec![list.into_any_element()] };
+        let Some(w) = collections.iter().find(|w| w.id == editing) else { return vec![list.into_any_element()] };
         let (id, name, folders) = (w.id, w.name.clone(), w.folders.clone());
         let m = folders.len();
         let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(
-            row("icons/folder.svg", format!("Folders in {name}"), "Shown in this order in the sidebar. Folders on drives or shares that aren't available are kept.")
-                .control(self.settings_button("workspace-add-folder", "Add folder…", true, c, cx, move |this, w, cx| this.pick_workspace_folder(id, w, cx)))
+            row("icons/folder.svg", format!("Items in {name}"), "Shown in this order in the sidebar. Files and folders on drives or shares that aren't available are kept.")
+                .control(
+                    h_flex()
+                        .gap_2()
+                        .child(self.settings_button("collection-add-folder", "Add folder…", true, c, cx, move |this, w, cx| this.pick_collection_folder(id, w, cx)))
+                        .child(self.settings_button("collection-add-file", "Add file…", true, c, cx, move |this, w, cx| this.pick_collection_file(id, w, cx))),
+                )
                 .render(c, false),
         );
         if folders.is_empty() {
-            group = group.child(sub().text_color(c.muted).child("No folders yet. Drag folders onto the sidebar's workspace header, or use Add folder…"));
+            group = group.child(sub().text_color(c.muted).child("Nothing yet. Drag files or folders onto the collection's heading in the sidebar, or use Add folder… / Add file…"));
         }
         for (j, f) in folders.into_iter().enumerate() {
             let label = f.display().to_string();
             let short = crate::explorer::folder_label(&f);
             let gone = f.clone();
             let missing = self.folder_missing(&f);
+            let is_file = w.is_file(&f);
             group = group.child(
                 sub()
                     .when(missing, |d| d.opacity(0.55))
-                    .child(icon("icons/folder.svg").small().text_color(c.muted).flex_shrink_0())
+                    .child(icon(if is_file { "icons/file.svg" } else { "icons/folder.svg" }).small().text_color(c.muted).flex_shrink_0())
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when(missing, |d| d.child(div().text_xs().text_color(c.muted).flex_shrink_0().child("Not available")))
-                    .child(self.row_button(("workspace-folder-up", j), "icons/arrow-up.svg", format!("Move {short} up"), j > 0, c, cx, move |this, _, cx| {
-                        this.move_workspace_folder(id, j, j - 1, cx)
+                    .child(self.row_button(("collection-folder-up", j), "icons/arrow-up.svg", format!("Move {short} up"), j > 0, c, cx, move |this, _, cx| {
+                        this.move_collection_folder(id, j, j - 1, cx)
                     }))
-                    .child(self.row_button(("workspace-folder-down", j), "icons/arrow-down.svg", format!("Move {short} down"), j + 1 < m, c, cx, move |this, _, cx| {
-                        this.move_workspace_folder(id, j, j + 1, cx)
+                    .child(self.row_button(("collection-folder-down", j), "icons/arrow-down.svg", format!("Move {short} down"), j + 1 < m, c, cx, move |this, _, cx| {
+                        this.move_collection_folder(id, j, j + 1, cx)
                     }))
-                    .child(self.row_button(("workspace-folder-remove", j), "icons/x.svg", format!("Remove {short} from {name}"), true, c, cx, move |this, _, cx| {
-                        this.remove_from_workspace(id, gone.clone(), cx)
+                    .child(self.row_button(("collection-folder-remove", j), "icons/x.svg", format!("Remove {short} from {name}"), true, c, cx, move |this, _, cx| {
+                        this.remove_from_collection(id, gone.clone(), cx)
                     })),
             );
         }
         vec![list.into_any_element(), group.into_any_element()]
-    }
-
-    /// A push button with a computed ID.
-    fn settings_button_dyn(
-        &self,
-        id: (&'static str, usize),
-        label: &'static str,
-        c: Palette,
-        cx: &mut Context<Self>,
-        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        self.control_style(id, c, true)
-            .role(Role::Button)
-            .aria_label(label)
-            .flex_shrink_0()
-            .child(label)
-            .on_click(cx.listener(move |this, _, w, cx| on(this, w, cx)))
     }
 
     pub fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -715,12 +701,12 @@ impl Explorer {
         }
         sections.push(Section { id: "files", title: "Files and folders", cards });
 
-        // ---- Workspaces
+        // ---- Collections
         let mut cards = Vec::new();
-        if hit(&["Workspaces", "workspace group folders pinned sidebar switch rename delete reorder"]) {
-            cards.extend(self.workspace_cards(c, cx));
+        if hit(&["Collections", "collection group folders files pinned sidebar show hide rename delete reorder"]) {
+            cards.extend(self.collection_cards(c, cx));
         }
-        sections.push(Section { id: "workspaces", title: "Workspaces", cards });
+        sections.push(Section { id: "collections", title: "Collections", cards });
 
         // ---- Peek
         let mut cards = Vec::new();
@@ -1077,7 +1063,7 @@ fn section_icon(id: &str) -> &'static str {
         "files" => "icons/folder.svg",
         "quickdraw" => "icons/zap.svg",
         "peek" => "icons/scan-eye.svg",
-        "workspaces" => "icons/layers.svg",
+        "collections" => "icons/layers.svg",
         "about" => "icons/info.svg",
         _ => "icons/app-window.svg",
     }

@@ -865,6 +865,26 @@ mod imp {
         }
     }
 
+    /// Windows' file picker (one file), owned by `owner`. Blocks like [`pick_folder`], so call
+    /// it on a worker thread. `None` when cancelled.
+    pub fn pick_file(owner: isize, title: &str) -> Option<PathBuf> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let options = dialog.GetOptions().ok()?;
+            dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS).ok()?;
+            let title = wide(title);
+            let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+            let owner = (owner != 0).then(|| HWND(owner as *mut c_void));
+            dialog.Show(owner).ok()?;
+            let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = name.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            path
+        }
+    }
+
     pub fn own_peek_window(window: &gpui_kit::Window, owner: isize) {
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1349,6 +1369,7 @@ mod imp_fallback {
 
     pub fn native_window_id(_: &gpui_kit::Window) -> isize { 0 }
     pub fn pick_folder(_: isize, _: &str, _: Option<&Path>) -> Option<PathBuf> { None }
+    pub fn pick_file(_: isize, _: &str) -> Option<PathBuf> { None }
     pub fn own_peek_window(_: &gpui_kit::Window, _: isize) {}
     pub fn center_peek_hwnd(_: isize, _: isize, _: i32, _: i32) {}
     pub fn peek_display_geometry(_: isize) -> Option<(gpui_kit::Size<gpui_kit::Pixels>, f32)> { None }

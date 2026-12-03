@@ -225,15 +225,23 @@ pub struct DraggedTab {
     pub title: String,
 }
 
-/// A workspace folder being dragged to a new position (only within the same workspace).
+/// A collection item being dragged: to a new position, or into another collection (Ctrl copies).
 #[derive(Clone)]
 pub struct DraggedPin {
     pub ix: usize,
     pub title: String,
-    pub workspace: u64,
+    pub collection: u64,
+    pub path: PathBuf,
 }
 
-/// A sidebar tree / drive folder being dragged (only the workspace header accepts it).
+/// A collection heading being dragged to reorder the collections.
+#[derive(Clone)]
+pub struct DraggedCollection {
+    pub id: u64,
+    pub name: String,
+}
+
+/// A sidebar tree / drive folder being dragged (only collection headings accept it).
 #[derive(Clone)]
 pub struct DraggedFolder {
     pub path: PathBuf,
@@ -996,8 +1004,9 @@ impl Explorer {
             theme.drop_target,
         );
         let width = cx.global::<Prefs>().sidebar_width;
-        let has_pins = !self.workspace_folders(cx).is_empty();
-        let workspace_id = self.current_workspace(cx).id;
+        // Shown collections, each its own section: (collection, expanded and empty).
+        let shown: Vec<crate::prefs::Collection> = self.shown_collections(cx).cloned().collect();
+        let k = shown.len();
         let heading = |text: &'static str| div().px_3().pt_3().pb_1().text_xs().text_color(muted).child(text);
         let (quick_open, drives_open) = (cx.global::<Prefs>().sidebar_quick_open, cx.global::<Prefs>().sidebar_drives_open);
         // A section heading that collapses / expands its section.
@@ -1026,9 +1035,9 @@ impl Explorer {
                 .child(text)
                 .into_any_element()
         };
-        let empty_hint = || {
+        let empty_hint = |id: u64| {
             div()
-                .id("workspace-empty")
+                .id(("collection-empty", id as usize))
                 .mx_1()
                 .px_2()
                 .py_2()
@@ -1039,7 +1048,7 @@ impl Explorer {
                 .text_xs()
                 .text_color(muted)
                 .whitespace_normal()
-                .child("Drag folders here, or right-click a folder → Add to workspace…")
+                .child("Drag files or folders onto the heading, or right-click one → Add to collection…")
                 .into_any_element()
         };
         let focused = window.last_input_was_keyboard() && self.sidebar_focus.is_focused(window);
@@ -1057,6 +1066,7 @@ impl Explorer {
             .p_2()
             .gap_0p5()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .bg(bg)
             .on_action(cx.listener(Self::sidebar_next))
             .on_action(cx.listener(Self::sidebar_prev))
@@ -1066,31 +1076,50 @@ impl Explorer {
             .on_action(cx.listener(Self::pin_up))
             .on_action(cx.listener(Self::pin_down));
 
-        // Sections in order: Quick access, Workspaces, Drives. Each heading is drawn before
-        // its first row (or where the section would be, when it's collapsed or empty).
-        let section_of = |k: SidebarKind| match k {
+        // Sections in order: Quick access, Drives, each shown collection. Each heading is drawn
+        // before its first row (or where the section would be, when it's collapsed or empty).
+        let section_of = |t: &SidebarTarget| match t.kind {
             SidebarKind::Home | SidebarKind::Quick | SidebarKind::RecycleBin => 0,
-            SidebarKind::Pin => 1,
-            SidebarKind::ThisPc | SidebarKind::Drive | SidebarKind::Tree => 2,
+            SidebarKind::ThisPc | SidebarKind::Drive | SidebarKind::Tree => 1,
+            SidebarKind::Pin => 2 + shown.iter().position(|w| w.id == t.collection).unwrap_or(0),
         };
+        // Children added to `col` so far (to scroll a collection revealed by Quickdraw into view).
+        let children = std::cell::Cell::new(0usize);
         let mut next_section = 0;
         let mut open_sections = |upto: usize, col: Stateful<Div>, cx: &mut Context<Self>| -> Stateful<Div> {
             let mut col = col;
             while next_section <= upto {
+                // A subtle rule (with room around it) between the three areas: Quick access,
+                // Drives and the collections.
+                if next_section == 1 || (next_section == 2 && k > 0) {
+                    col = col.child(div().flex_shrink_0().mx_2().mt_3().mb_1().h(px(1.)).bg(border));
+                    children.set(children.get() + 1);
+                }
                 col = match next_section {
                     0 => col.child(toggle_heading("section-quick", "Quick access", quick_open, true, cx)),
-                    1 => {
-                        let col = col.child(heading("Workspaces")).child(self.render_workspace_header(cx));
-                        if has_pins { col } else { col.child(empty_hint()) }
+                    1 => col.child(toggle_heading("section-drives", "Drives", drives_open, false, cx)),
+                    x => {
+                        let w = &shown[x - 2];
+                        if self.sidebar_reveal.get() == Some(w.id) {
+                            self.sidebar_reveal.set(None);
+                            self.sidebar_scroll.scroll_to_item(children.get());
+                        }
+                        let col = col.child(self.render_collection_heading(w, cx));
+                        if w.collapsed || !w.folders.is_empty() {
+                            col
+                        } else {
+                            children.set(children.get() + 1);
+                            col.child(empty_hint(w.id))
+                        }
                     }
-                    _ => col.child(toggle_heading("section-drives", "Drives", drives_open, false, cx)),
                 };
+                children.set(children.get() + 1);
                 next_section += 1;
             }
             col
         };
         for (i, t) in targets.into_iter().enumerate() {
-            col = open_sections(section_of(t.kind), col, cx);
+            col = open_sections(section_of(&t), col, cx);
             let is_current = t.location == current;
             let is_cursor = focused && i == self.sidebar_cursor;
             let expanded = match &t.location {
@@ -1105,12 +1134,15 @@ impl Explorer {
                 (SidebarKind::Drive, Location::Dir(p)) => self.drives.iter().find(|d| d.root == *p).cloned(),
                 _ => None,
             };
-            let source = match &drive {
-                Some(d) => Some(icons::drive_source(d)),
-                None => location_source(&t.location),
+            let source = match (&drive, &t.location) {
+                (Some(d), _) => Some(icons::drive_source(d)),
+                // A collection file: its type's icon (or its own, for programs and shortcuts).
+                (None, Location::Dir(p)) if t.file => Some(icons::path_source(p, false)),
+                (None, _) => location_source(&t.location),
             };
             let fallback = match t.kind {
                 SidebarKind::Home => "icons/house.svg",
+                _ if t.file => "icons/file.svg",
                 _ => location_fallback(&t.location),
             };
             // Checked on a worker thread (never here: a sleeping drive would stall drawing).
@@ -1140,7 +1172,13 @@ impl Explorer {
             let mut row = h_flex()
                 .id(("side", i))
                 .role(Role::TreeItem)
-                .aria_label(SharedString::from(if is_current { format!("{}, current location", t.label) } else { t.label.clone() }))
+                .aria_label(SharedString::from({
+                    let name = match &t.hint {
+                        Some(h) => format!("{}, in {h}", t.label),
+                        None => t.label.clone(),
+                    };
+                    if is_current { format!("{name}, current location") } else { name }
+                }))
                 .aria_selected(is_current)
                 .when(t.tree, |d| d.aria_expanded(expanded))
                 .h(px(28.))
@@ -1156,44 +1194,63 @@ impl Explorer {
                 .when(!is_current, |d| d.hover(move |d| d.bg(hover)))
                 .when(missing || drive.as_ref().is_some_and(|d| !d.connected), |d| d.opacity(0.55))
                 .on_click(cx.listener({
-                    let loc = loc.clone();
+                    let (loc, file) = (loc.clone(), t.file);
                     move |this, _, window, cx| {
                         this.sidebar_cursor = i;
-                        this.navigate(loc.clone(), window, cx)
+                        match (&loc, file) {
+                            // Collection files open in their app.
+                            (Location::Dir(p), true) => this.launch(p.clone()),
+                            _ => this.navigate(loc.clone(), window, cx),
+                        }
                     }
                 }))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener({
-                        let loc = loc.clone();
-                        move |this, _, _, cx| this.open_tab_background(loc.clone(), cx)
+                        let (loc, file) = (loc.clone(), t.file);
+                        move |this, _, window, cx| match (&loc, file) {
+                            // A file: its folder in a new tab, with the file selected.
+                            (Location::Dir(p), true) => {
+                                if let Some(parent) = p.parent() {
+                                    this.open_tab_selecting(Location::Dir(parent.to_path_buf()), Some(p.clone()), window, cx)
+                                }
+                            }
+                            _ => this.open_tab_background(loc.clone(), cx),
+                        }
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener({
                         let loc = loc.clone();
-                        let kind = t.kind;
+                        let (kind, collection) = (t.kind, t.collection);
                         move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            let items = this.sidebar_menu(&loc, kind, cx);
+                            let items = this.sidebar_menu(&loc, kind, collection, cx);
                             this.open_menu("Navigation item", ev.position, items, window, cx);
                         }
                     }),
                 )
                 .child(chevron)
                 .child(self.native(source, 16., fallback, muted))
-                .child(div().flex_1().min_w_0().truncate().child(t.label.clone()));
-            if let Some(pin) = t.pin {
-                let title = t.label.clone();
+                .child(div().min_w_0().truncate().when(t.hint.is_none(), |d| d.flex_1()).child(t.label.clone()))
+                // Where a same-named collection item is (faint, and the first thing to give way).
+                .when_some(t.hint.clone(), |d, h| {
+                    d.child(div().flex_1().min_w(px(24.)).truncate().text_xs().text_color(muted).child(h))
+                });
+            if let (Some(pin), Location::Dir(path)) = (t.pin, &t.location) {
+                let (title, collection_id) = (t.label.clone(), t.collection);
                 row = row
-                    .on_drag(DraggedPin { ix: pin, title, workspace: workspace_id }, |d: &DraggedPin, _, _, cx: &mut App| {
+                    .on_drag(DraggedPin { ix: pin, title, collection: collection_id, path: path.clone() }, |d: &DraggedPin, _, _, cx: &mut App| {
                         cx.new(|_| DragChip { text: format!("Move “{}”", d.title) })
                     })
-                    .drag_over::<DraggedPin>(move |s, d: &DraggedPin, _, _| if d.workspace == workspace_id { s.bg(drop_bg) } else { s })
-                    .on_drop(cx.listener(move |this, d: &DraggedPin, _, cx| {
-                        if d.workspace == this.current_workspace(cx).id {
-                            this.move_pin(d.ix, pin, cx)
+                    .drag_over::<DraggedPin>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop(cx.listener(move |this, d: &DraggedPin, window, cx| {
+                        if d.collection == collection_id {
+                            this.move_pin(collection_id, d.ix, pin, cx)
+                        } else {
+                            // Into another collection, at this item's place (Ctrl: copy).
+                            this.transfer_pin(d.collection, collection_id, d.path.clone(), Some(pin), window.modifiers().control, cx)
                         }
                     }));
             } else if matches!(t.kind, SidebarKind::Tree | SidebarKind::Drive) && drive.as_ref().is_none_or(|d| d.connected) {
@@ -1203,7 +1260,7 @@ impl Explorer {
                 }
             }
             let row = match t.location.dir() {
-                Some(d) if drive.as_ref().is_none_or(|d| d.connected) => self.drop_target(row, d.to_path_buf(), cx),
+                Some(d) if !t.file && drive.as_ref().is_none_or(|d| d.connected) => self.drop_target(row, d.to_path_buf(), cx),
                 _ => row,
             };
             let mut item = v_flex().child(row);
@@ -1213,9 +1270,10 @@ impl Explorer {
                 }
             }
             col = col.child(item);
+            children.set(children.get() + 1);
         }
-        // Headings of sections with no rows after the last one (collapsed Drives, empty workspace).
-        col = open_sections(2, col, cx);
+        // Headings of sections with no rows after the last one (collapsed or empty collections).
+        col = open_sections(k + 1, col, cx);
         if self.prefs(cx).show_network {
             col = col.child(heading("Network"));
             col = col.child(
@@ -1262,32 +1320,39 @@ impl Explorer {
         )
     }
 
-    /// The sidebar's first section header: this window's workspace with its switcher, and
-    /// "Open all in tabs". Dropping folders here adds them to the workspace.
-    fn render_workspace_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A collection's sidebar heading: click to collapse / expand, ⋯ (or right-click) for its
+    /// menu. Dropping folders on it adds them to the collection.
+    fn render_collection_heading(&self, w: &crate::prefs::Collection, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (muted, hover, drop_bg, ring, fg) = (theme.muted_foreground, theme.list_hover, theme.drop_target, theme.ring, theme.foreground);
-        let w = self.current_workspace(cx);
-        let (name, count) = (w.name.clone(), w.folders.len());
-        let (ws_icon, ws_tint) = (w.icon_path(), Self::workspace_tint(w).unwrap_or(muted));
-        let anchor = self.workspace_anchor.clone();
-        // Folders dragged from the file list (all selected items must be folders).
-        let folders_of = |this: &Explorer, paths: &[PathBuf]| -> Option<Vec<PathBuf>> {
+        let (muted, hover, drop_bg, ring) = (theme.muted_foreground, theme.list_hover, theme.drop_target, theme.ring);
+        let (id, name, count, open) = (w.id, w.name.clone(), w.folders.len(), !w.collapsed);
+        let (c_icon, c_tint) = (w.icon_path(), Self::collection_tint(w).unwrap_or(muted));
+        let key = id as usize;
+        // Items dragged from the file list: real files and folders (all of them, or none).
+        let items_of = |this: &Explorer, paths: &[PathBuf]| -> Option<crate::explorer::AddItems> {
             let entries = &this.tab().entries;
-            let all = !paths.is_empty()
-                && paths.iter().all(|p| entries.iter().any(|e| e.path == *p && e.is_dir && e.is_real()));
-            all.then(|| paths.to_vec())
+            paths
+                .iter()
+                .map(|p| entries.iter().find(|e| e.path == *p && e.is_real()).map(|e| (p.clone(), !e.is_dir)))
+                .collect::<Option<Vec<_>>>()
+                .filter(|v| !v.is_empty())
         };
         let cue = format!("Add to {name}");
-        let (cue1, cue2) = (cue.clone(), cue.clone());
-        let switcher = h_flex()
-            .id("workspace-switcher")
+        let (cue1, cue2) = (cue.clone(), cue);
+        let to_name = name.clone();
+        let toggle = h_flex()
+            .id(("collection-toggle", key))
             .role(Role::Button)
-            .aria_label(SharedString::from(format!("Workspace: {name}, {count} folders. Switch workspace (Ctrl+Alt+W)")))
+            .aria_label(SharedString::from(format!(
+                "{name}, {}, {}",
+                crate::explorer::items_text(count),
+                if open { "expanded" } else { "collapsed" }
+            )))
+            .aria_expanded(open)
             .tab_stop(true)
             .flex_1()
             .min_w_0()
-            .h(px(24.))
+            .h_full()
             .px_1()
             .gap_1()
             .rounded_sm()
@@ -1296,32 +1361,69 @@ impl Explorer {
             .border_color(transparent_black())
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |d| d.bg(hover))
-            .on_click(cx.listener(|this, _, w, cx| this.open_workspace_menu(w, cx)))
-            .child(icon(ws_icon).xsmall().text_color(ws_tint).flex_shrink_0())
-            .child(div().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(name.clone()))
-            .child(icon("icons/chevron-down.svg").xsmall().text_color(muted).flex_shrink_0())
-            .child(canvas(move |bounds, _, _| anchor.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0());
-        let open_all = self
-            .plain_button("workspace-open-all", Some("icons/panel-top.svg"), None, "Open all in tabs", count > 0, cx, |this, _, w, cx| {
-                this.open_workspace_tabs(w, cx)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_collection_collapsed(id, cx)))
+            .child(icon(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).xsmall().text_color(muted).flex_shrink_0())
+            .child(icon(c_icon).xsmall().text_color(c_tint).flex_shrink_0())
+            .child(div().min_w_0().truncate().child(name.clone()));
+        let more = self
+            .plain_button(("collection-more", key), Some("icons/ellipsis.svg"), None, &format!("{name} options"), true, cx, move |this, ev, w, cx| {
+                let at = if ev.position() == Point::default() { this.cursor_menu_position() } else { ev.position() };
+                this.open_collection_menu(id, at, w, cx)
             })
+            .h(px(22.))
+            .px(px(3.))
             .text_color(muted);
         h_flex()
-            .id("workspace-header")
+            .id(("collection-heading", key))
             .relative()
-            .px_1()
-            .pt_2()
-            .pb_1()
-            .gap_1()
-            .rounded_md()
+            .mx_1()
+            .mt_2()
+            .h(px(24.))
+            .gap_0p5()
+            .rounded_sm()
+            // Collapsed collections recede (full strength again under the pointer).
+            .when(!open, |d| d.opacity(0.5).hover(|s| s.opacity(1.)))
+            .text_xs()
+            .text_color(muted)
             .border_1()
             .border_color(transparent_black())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    this.open_collection_menu(id, ev.position, w, cx)
+                }),
+            )
+            // Drag the heading onto another one to reorder the collections.
+            .on_drag(DraggedCollection { id, name: name.clone() }, |d: &DraggedCollection, _, _, cx: &mut App| {
+                cx.new(|_| DragChip { text: format!("Move “{}”", d.name) })
+            })
+            .drag_over::<DraggedCollection>(move |s, d: &DraggedCollection, _, _| if d.id != id { s.bg(drop_bg).border_color(ring) } else { s })
+            .on_drop(cx.listener(move |this, d: &DraggedCollection, _, cx| {
+                if d.id != id {
+                    this.move_collection_onto(d.id, id, cx)
+                }
+            }))
+            // An item from another collection: moved here (Ctrl: copied).
+            .drag_over::<DraggedPin>(move |s, d: &DraggedPin, _, _| if d.collection != id { s.bg(drop_bg).border_color(ring) } else { s })
+            .on_drag_move::<DraggedPin>(cx.listener(move |this, ev: &DragMoveEvent<DraggedPin>, _, cx| {
+                if ev.bounds.contains(&ev.event.position) && ev.drag(cx).collection != id {
+                    let verb = if ev.event.modifiers.control { "Copy" } else { "Move" };
+                    this.show_drop_hint(PathBuf::new(), format!("{verb} to {to_name}"), true, ev.event.position);
+                }
+            }))
+            .on_drop(cx.listener(move |this, d: &DraggedPin, window, cx| {
+                this.clear_drop_hint();
+                if d.collection != id {
+                    this.transfer_pin(d.collection, id, d.path.clone(), None, window.modifiers().control, cx)
+                }
+            }))
             .drag_over::<DraggedFolder>(move |s, _, _, _| s.bg(drop_bg).border_color(ring))
             .drag_over::<DraggedItems>(move |s, _, _, _| s.bg(drop_bg).border_color(ring))
             .on_drag_move::<DraggedItems>(cx.listener(move |this, ev: &DragMoveEvent<DraggedItems>, _, cx| {
                 if ev.bounds.contains(&ev.event.position) {
-                    let ok = folders_of(this, &ev.drag(cx).paths).is_some();
-                    let text = if ok { cue1.clone() } else { "Only folders can be added to a workspace".into() };
+                    let ok = items_of(this, &ev.drag(cx).paths).is_some();
+                    let text = if ok { cue1.clone() } else { "These items can't be added to a collection".into() };
                     this.show_drop_hint(PathBuf::new(), text, ok, ev.event.position);
                 }
             }))
@@ -1332,17 +1434,18 @@ impl Explorer {
             }))
             .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| {
                 this.clear_drop_hint();
-                match folders_of(this, &d.paths) {
-                    Some(paths) => this.add_to_current_workspace(paths, cx),
-                    None => this.announce("Only folders can be added to a workspace"),
+                match items_of(this, &d.paths) {
+                    Some(items) => this.add_dropped_to_collection(id, items, cx),
+                    None => this.announce("These items can't be added to a collection"),
                 }
             }))
-            .on_drop(cx.listener(|this, d: &DraggedFolder, _, cx| {
+            .on_drop(cx.listener(move |this, d: &DraggedFolder, _, cx| {
                 this.clear_drop_hint();
-                this.add_to_current_workspace(vec![d.path.clone()], cx)
+                this.add_dropped_to_collection(id, vec![(d.path.clone(), false)], cx)
             }))
-            .child(switcher)
-            .child(open_all)
+            .child(toggle)
+            .child(more)
+            .into_any_element()
     }
 
     // ---- file list ---------------------------------------------------------------------------------
@@ -2854,14 +2957,18 @@ impl Explorer {
 
     // ---- overlays ------------------------------------------------------------------------------------
 
-    fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.menu.as_ref()?;
+        // Long menus (such as a collection's colours and icons) scroll instead of leaving the window.
+        let fit = (window.viewport_size().height - px(16.)).max(px(120.));
+        let max_h = menu.max_height.map_or(fit, |h| h.min(fit));
         let theme = cx.theme();
         let (popover, hover, muted, danger) = (theme.popover, theme.list_active, theme.muted_foreground, theme.danger);
         let outline = theme.foreground.opacity(0.14);
         let items = menu.items.iter().enumerate().map(|(i, it)| match it {
-            MenuItem::Separator => div().h(px(1.)).my(px(4.)).bg(outline).into_any_element(),
+            MenuItem::Separator => div().flex_shrink_0().h(px(1.)).my(px(4.)).bg(outline).into_any_element(),
             MenuItem::Heading(text) => div()
+                .flex_shrink_0()
                 .px(px(12.))
                 .pt(px(4.))
                 .pb(px(2.))
@@ -2885,6 +2992,7 @@ impl Explorer {
                     .aria_label(SharedString::from(label.clone()))
                     .when_some(*checked, |d, c| d.aria_selected(c))
                     .h(px(26.))
+                    .flex_shrink_0()
                     .mx_1()
                     .pl_2()
                     .pr_3()
@@ -2922,17 +3030,35 @@ impl Explorer {
                         .track_focus(&self.menu_focus)
                         .role(Role::Menu)
                         .aria_label(SharedString::from(menu.label.clone()))
+                        .relative()
                         .min_w(px(260.))
-                        .py_1()
+                        .max_h(max_h)
                         .bg(popover)
                         .border_1()
                         // A faint tint of the text colour: visible against the menu in both themes.
                         .border_color(outline)
                         .rounded_lg()
                         .shadow_lg()
+                        .overflow_hidden()
                         .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
-                        .children(items),
+                        .child(
+                            v_flex()
+                                .id("menu-items")
+                                .flex_1()
+                                .min_h_0()
+                                .py_1()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.menu_scroll)
+                                .children(items),
+                        )
+                        // Only drawn when the items don't fit: a thin thumb, a little wider on hover.
+                        .child(Scrollbar::vertical(&self.menu_scroll).mode(ScrollbarMode::Always).styles(|s| {
+                            s.track(|t| t.width(px(8.)).bg(transparent_black()).border_color(transparent_black()))
+                                .thumb(|t| t.width(px(3.)).inset(px(2.)).radius(px(2.)).min_length(px(24.)))
+                                .thumb_hover(|t| t.width(px(5.)).inset(px(2.)).radius(px(3.)))
+                                .thumb_active(|t| t.width(px(5.)).inset(px(2.)).radius(px(3.)))
+                        })),
                 ),
             )
             .with_priority(5),
@@ -3205,20 +3331,20 @@ impl Explorer {
                     .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
                     .into_any_element(),
             ),
-            Modal::WorkspaceName { target, error, .. } => {
+            Modal::CollectionName { target, error, .. } => {
                 let creating = target.is_none();
-                let empty = self.workspace_input.read(cx).value().trim().is_empty();
+                let empty = self.collection_input.read(cx).value().trim().is_empty();
                 let ok = error.is_none() && !empty;
                 (
-                    if creating { "New workspace".into() } else { "Rename workspace".into() },
+                    if creating { "New collection".into() } else { "Rename collection".into() },
                     v_flex()
                         .gap_1p5()
                         .text_sm()
                         .child(div().text_xs().text_color(muted).child("Name"))
-                        .child(div().key_context("WorkspaceName").child(Input::new(&self.workspace_input)))
+                        .child(div().key_context("CollectionName").child(Input::new(&self.collection_input)))
                         .child(
                             div()
-                                .id("workspace-name-error")
+                                .id("collection-name-error")
                                 .role(Role::Alert)
                                 .min_h(px(16.))
                                 .text_xs()
@@ -3231,7 +3357,7 @@ impl Explorer {
                         .justify_end()
                         .child(
                             self.dialog_button("dlg-ws-ok", if creating { "Create" } else { "Rename" }, true, false, false, cx, |this, _, w, cx| {
-                                this.submit_workspace_name(w, cx)
+                                this.submit_collection_name(w, cx)
                             })
                             .when(!ok, |d| d.opacity(0.5)),
                         )
@@ -3501,17 +3627,7 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::tab8))
             .on_action(cx.listener(Self::tab_last))
             .on_action(cx.listener(Self::duplicate_tab_action))
-            .on_action(cx.listener(Self::workspace_menu_key))
-            .on_action(cx.listener(Self::workspace_1))
-            .on_action(cx.listener(Self::workspace_2))
-            .on_action(cx.listener(Self::workspace_3))
-            .on_action(cx.listener(Self::workspace_4))
-            .on_action(cx.listener(Self::workspace_5))
-            .on_action(cx.listener(Self::workspace_6))
-            .on_action(cx.listener(Self::workspace_7))
-            .on_action(cx.listener(Self::workspace_8))
-            .on_action(cx.listener(Self::workspace_9))
-            .on_action(cx.listener(Self::cancel_workspace_name))
+            .on_action(cx.listener(Self::cancel_collection_name))
             .on_action(cx.listener(Self::focus_next_pane))
             .on_action(cx.listener(Self::focus_prev_pane))
             .on_action(cx.listener(Self::toggle_preview))
@@ -3629,7 +3745,7 @@ impl Render for Explorer {
                     .with_priority(20),
                 )
             })
-            .children(self.render_menu(cx))
+            .children(self.render_menu(window, cx))
             .children(self.render_modal(window, cx))
     }
 }

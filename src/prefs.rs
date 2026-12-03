@@ -177,41 +177,63 @@ pub enum Startup {
 
 /// A named, ordered group of folders shown in the sidebar. `id` is stable across renames.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Workspace {
+pub struct Collection {
     pub id: u64,
     pub name: String,
+    /// The collection's items in order: folders and files (the name is from when it held only
+    /// folders; [`Collection::files`] says which are files).
     #[serde(default)]
     pub folders: Vec<PathBuf>,
-    /// A name from [`WORKSPACE_COLORS`] (unknown names show no colour).
+    /// The items of `folders` that are files (opened, not browsed). Recorded when added, so
+    /// drawing and clicking never have to ask the disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PathBuf>,
+    /// A name from [`COLLECTION_COLORS`] (unknown names show no colour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    /// A name from [`WORKSPACE_ICONS`] (unknown names show the default icon).
+    /// A name from [`COLLECTION_ICONS`] (unknown names show the default icon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Shown only as its heading in the sidebar (every window).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+    /// Left out of the sidebar entirely (shown again from Settings › Collections or Quickdraw).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
-impl Workspace {
+impl Collection {
     pub fn new(id: u64, name: impl Into<String>, folders: Vec<PathBuf>) -> Self {
-        Workspace { id, name: name.into(), folders, ..Default::default() }
+        Collection { id, name: name.into(), folders, ..Default::default() }
+    }
+
+    /// Whether `p` is one of its items that is a file.
+    pub fn is_file(&self, p: &Path) -> bool {
+        self.files.iter().any(|f| fs::same_path_lexical(f, p))
+    }
+
+    /// Its folders (not files), in order.
+    pub fn only_folders(&self) -> Vec<PathBuf> {
+        self.folders.iter().filter(|f| !self.is_file(f)).cloned().collect()
     }
 
     /// The colour as 0xRRGGBB, if one is set.
     pub fn rgb(&self) -> Option<u32> {
         let c = self.color.as_deref()?;
-        WORKSPACE_COLORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(c)).map(|(_, rgb)| *rgb)
+        COLLECTION_COLORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(c)).map(|(_, rgb)| *rgb)
     }
 
     /// The icon asset path.
     pub fn icon_path(&self) -> &'static str {
         self.icon
             .as_deref()
-            .and_then(|i| WORKSPACE_ICONS.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(i)))
+            .and_then(|i| COLLECTION_ICONS.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(i)))
             .map_or("icons/layers.svg", |(_, path, _)| path)
     }
 }
 
-/// Colours a workspace can have: (stored name, 0xRRGGBB). Readable on light and dark.
-pub const WORKSPACE_COLORS: [(&str, u32); 8] = [
+/// Colours a collection can have: (stored name, 0xRRGGBB). Readable on light and dark.
+pub const COLLECTION_COLORS: [(&str, u32); 8] = [
     ("Blue", 0x3b82f6),
     ("Teal", 0x14b8a6),
     ("Green", 0x22c55e),
@@ -222,8 +244,8 @@ pub const WORKSPACE_COLORS: [(&str, u32); 8] = [
     ("Purple", 0xa855f7),
 ];
 
-/// Icons a workspace can have: (stored name, asset, label).
-pub const WORKSPACE_ICONS: [(&str, &str, &str); 12] = [
+/// Icons a collection can have: (stored name, asset, label).
+pub const COLLECTION_ICONS: [(&str, &str, &str); 36] = [
     ("layers", "icons/layers.svg", "Layers"),
     ("briefcase", "icons/briefcase.svg", "Briefcase"),
     ("code", "icons/code.svg", "Code"),
@@ -236,22 +258,45 @@ pub const WORKSPACE_ICONS: [(&str, &str, &str); 12] = [
     ("game", "icons/gamepad-2.svg", "Game"),
     ("rocket", "icons/rocket.svg", "Rocket"),
     ("school", "icons/graduation-cap.svg", "School"),
+    ("folder", "icons/folder.svg", "Folder"),
+    ("documents", "icons/file-text.svg", "Documents"),
+    ("archive", "icons/archive.svg", "Archive"),
+    ("bookmark", "icons/bookmark.svg", "Bookmark"),
+    ("flag", "icons/flag.svg", "Flag"),
+    ("calendar", "icons/calendar.svg", "Calendar"),
+    ("people", "icons/users.svg", "People"),
+    ("personal", "icons/user.svg", "Personal"),
+    ("money", "icons/wallet.svg", "Money"),
+    ("shopping", "icons/shopping-cart.svg", "Shopping"),
+    ("camera", "icons/camera.svg", "Camera"),
+    ("video", "icons/film.svg", "Video"),
+    ("design", "icons/palette.svg", "Design"),
+    ("terminal", "icons/terminal.svg", "Terminal"),
+    ("database", "icons/database.svg", "Database"),
+    ("cloud", "icons/cloud.svg", "Cloud"),
+    ("web", "icons/globe.svg", "Web"),
+    ("travel", "icons/plane.svg", "Travel"),
+    ("ideas", "icons/lightbulb.svg", "Ideas"),
+    ("science", "icons/flask-conical.svg", "Science"),
+    ("tools", "icons/wrench.svg", "Tools"),
+    ("package", "icons/package.svg", "Package"),
+    ("nature", "icons/leaf.svg", "Nature"),
+    ("trophy", "icons/trophy.svg", "Trophy"),
 ];
 
-/// Longest workspace name (characters).
-pub const MAX_WORKSPACE_NAME: usize = 60;
+/// Longest collection name (characters).
+pub const MAX_COLLECTION_NAME: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
-    /// Old (pre-workspace) pinned folders. Read for migration into "General", never written.
+    /// Old (pre-collection) pinned folders. Read for migration into "General", never written.
     #[serde(skip_serializing)]
     pub pins: Option<Vec<PathBuf>>,
-    /// Never empty after [`Prefs::migrate`].
-    #[serde(default)]
-    pub workspaces: Vec<Workspace>,
-    /// The workspace new windows (and the restored session) start with.
-    pub active_workspace: u64,
+    /// Never empty after [`Prefs::migrate`]. Each one is its own section of the sidebar, in
+    /// this order. Also read as `workspaces` (the feature's name up to 0.1.4).
+    #[serde(default, alias = "workspaces")]
+    pub collections: Vec<Collection>,
     /// The well-known folders were moved out of "General" into Quick access (done once).
     /// Missing in older files means "not yet" (not the default of a fresh install).
     #[serde(default)]
@@ -350,8 +395,7 @@ impl Default for Prefs {
         Self {
             pins: None,
             // The well-known folders are in Quick access, so a new General starts empty.
-            workspaces: vec![Workspace::new(1, "General", Vec::new())],
-            active_workspace: 1,
+            collections: vec![Collection::new(1, "General", Vec::new())],
             quick_access_split: true,
             sidebar_quick_open: true,
             sidebar_drives_open: true,
@@ -451,37 +495,37 @@ impl Prefs {
         for (key, count) in self.launch_counts.drain() {
             self.launches.entry(key).or_insert(LaunchStat { count, last: now });
         }
-        // Pinned folders (before workspaces) become the "General" workspace, in order.
-        if self.workspaces.is_empty() {
+        // Pinned folders (before collections) become the "General" collection, in order.
+        if self.collections.is_empty() {
             let folders = self.pins.take().unwrap_or_default();
-            self.workspaces.push(Workspace::new(1, "General", folders));
+            self.collections.push(Collection::new(1, "General", folders));
         }
         self.pins = None;
         // Desktop, Downloads, … now live in Quick access: take them out of "General" once.
         if !self.quick_access_split {
             self.split_quick_access(fs::quick_access_folders());
         }
-        self.repair_workspaces();
+        self.repair_collections();
     }
 
-    /// Keeps workspaces usable whatever the file said: unique non-zero IDs, non-empty unique
-    /// names, no duplicate folders within one, and an active workspace that exists.
-    pub fn repair_workspaces(&mut self) {
-        if self.workspaces.is_empty() {
-            self.workspaces.push(Workspace::new(1, "General", Vec::new()));
+    /// Keeps collections usable whatever the file said: unique non-zero IDs, non-empty unique
+    /// names and no duplicate folders within one.
+    pub fn repair_collections(&mut self) {
+        if self.collections.is_empty() {
+            self.collections.push(Collection::new(1, "General", Vec::new()));
         }
         let mut ids = HashSet::new();
-        let mut next = self.workspaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+        let mut next = self.collections.iter().map(|w| w.id).max().unwrap_or(0) + 1;
         let mut names: Vec<String> = Vec::new();
-        for w in &mut self.workspaces {
+        for w in &mut self.collections {
             if w.id == 0 || !ids.insert(w.id) {
                 w.id = next;
                 ids.insert(next);
                 next += 1;
             }
-            let mut name: String = w.name.trim().chars().take(MAX_WORKSPACE_NAME).collect();
+            let mut name: String = w.name.trim().chars().take(MAX_COLLECTION_NAME).collect();
             if name.is_empty() {
-                name = "Workspace".into();
+                name = "Collection".into();
             }
             let base = name.clone();
             let mut n = 2;
@@ -498,16 +542,20 @@ impl Prefs {
                 }
             }
             w.folders = kept;
-        }
-        if self.workspace(self.active_workspace).is_none() {
-            self.active_workspace = self.workspaces[0].id;
+            let mut files: Vec<PathBuf> = Vec::new();
+            for f in w.files.drain(..) {
+                if w.folders.iter().any(|x| fs::same_path_lexical(x, &f)) && !files.iter().any(|k| fs::same_path_lexical(k, &f)) {
+                    files.push(f);
+                }
+            }
+            w.files = files;
         }
     }
 
-    /// Removes the Quick access folders from the "General" workspace (other workspaces and
+    /// Removes the Quick access folders from the "General" collection (other collections and
     /// other folders are left alone).
     pub fn split_quick_access(&mut self, quick: &[PathBuf]) {
-        for w in &mut self.workspaces {
+        for w in &mut self.collections {
             if w.name.eq_ignore_ascii_case("General") {
                 w.folders.retain(|f| !quick.iter().any(|q| fs::same_path_lexical(q, f)));
             }
@@ -515,47 +563,47 @@ impl Prefs {
         self.quick_access_split = true;
     }
 
-    pub fn workspace(&self, id: u64) -> Option<&Workspace> {
-        self.workspaces.iter().find(|w| w.id == id)
+    pub fn collection(&self, id: u64) -> Option<&Collection> {
+        self.collections.iter().find(|w| w.id == id)
     }
 
-    fn workspace_mut(&mut self, id: u64) -> Option<&mut Workspace> {
-        self.workspaces.iter_mut().find(|w| w.id == id)
+    pub fn collection_mut(&mut self, id: u64) -> Option<&mut Collection> {
+        self.collections.iter_mut().find(|w| w.id == id)
     }
 
-    /// `id` if it still exists, otherwise the first workspace.
-    pub fn resolve_workspace(&self, id: u64) -> u64 {
-        if self.workspace(id).is_some() { id } else { self.workspaces.first().map_or(0, |w| w.id) }
+    /// `id` if it still exists, otherwise the first collection.
+    pub fn resolve_collection(&self, id: u64) -> u64 {
+        if self.collection(id).is_some() { id } else { self.collections.first().map_or(0, |w| w.id) }
     }
 
-    /// Checks a proposed workspace name (`except`: the workspace being renamed).
-    pub fn validate_workspace_name(&self, name: &str, except: Option<u64>) -> Result<String, String> {
+    /// Checks a proposed collection name (`except`: the collection being renamed).
+    pub fn validate_collection_name(&self, name: &str, except: Option<u64>) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("Type a name.".into());
         }
-        if name.chars().count() > MAX_WORKSPACE_NAME {
-            return Err(format!("Use at most {MAX_WORKSPACE_NAME} characters."));
+        if name.chars().count() > MAX_COLLECTION_NAME {
+            return Err(format!("Use at most {MAX_COLLECTION_NAME} characters."));
         }
-        if self.workspaces.iter().any(|w| Some(w.id) != except && w.name.to_lowercase() == name.to_lowercase()) {
-            return Err(format!("There's already a workspace named “{name}”."));
+        if self.collections.iter().any(|w| Some(w.id) != except && w.name.to_lowercase() == name.to_lowercase()) {
+            return Err(format!("There's already a collection named “{name}”."));
         }
         Ok(name.to_string())
     }
 
-    /// Creates a workspace (name already validated) and returns its ID.
-    pub fn create_workspace(&mut self, name: &str, folders: Vec<PathBuf>) -> u64 {
-        let id = self.workspaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
-        self.workspaces.push(Workspace::new(id, name.trim(), Vec::new()));
+    /// Creates a collection (name already validated) and returns its ID.
+    pub fn create_collection(&mut self, name: &str, folders: Vec<PathBuf>) -> u64 {
+        let id = self.collections.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+        self.collections.push(Collection::new(id, name.trim(), Vec::new()));
         for f in folders {
-            self.add_to_workspace(id, &f);
+            self.add_to_collection(id, &f);
         }
         id
     }
 
-    pub fn rename_workspace(&mut self, id: u64, name: &str) -> bool {
-        let Ok(name) = self.validate_workspace_name(name, Some(id)) else { return false };
-        match self.workspace_mut(id) {
+    pub fn rename_collection(&mut self, id: u64, name: &str) -> bool {
+        let Ok(name) = self.validate_collection_name(name, Some(id)) else { return false };
+        match self.collection_mut(id) {
             Some(w) => {
                 w.name = name;
                 true
@@ -564,19 +612,18 @@ impl Prefs {
         }
     }
 
-    /// Deletes a workspace unless it's the last one.
-    pub fn delete_workspace(&mut self, id: u64) -> bool {
-        if self.workspaces.len() <= 1 || self.workspace(id).is_none() {
+    /// Deletes a collection unless it's the last one.
+    pub fn delete_collection(&mut self, id: u64) -> bool {
+        if self.collections.len() <= 1 || self.collection(id).is_none() {
             return false;
         }
-        self.workspaces.retain(|w| w.id != id);
-        self.active_workspace = self.resolve_workspace(self.active_workspace);
+        self.collections.retain(|w| w.id != id);
         true
     }
 
-    /// Sets (or clears, with `None`) a workspace's colour / icon.
-    pub fn set_workspace_look(&mut self, id: u64, color: Option<Option<String>>, icon: Option<Option<String>>) -> bool {
-        let Some(w) = self.workspace_mut(id) else { return false };
+    /// Sets (or clears, with `None`) a collection's colour / icon.
+    pub fn set_collection_look(&mut self, id: u64, color: Option<Option<String>>, icon: Option<Option<String>>) -> bool {
+        let Some(w) = self.collection_mut(id) else { return false };
         if let Some(c) = color {
             w.color = c;
         }
@@ -586,43 +633,112 @@ impl Prefs {
         true
     }
 
-    pub fn move_workspace(&mut self, from: usize, to: usize) -> bool {
-        let n = self.workspaces.len();
+    pub fn move_collection(&mut self, from: usize, to: usize) -> bool {
+        let n = self.collections.len();
         if from >= n || to >= n || from == to {
             return false;
         }
-        let w = self.workspaces.remove(from);
-        self.workspaces.insert(to, w);
+        let w = self.collections.remove(from);
+        self.collections.insert(to, w);
         true
     }
 
-    pub fn in_workspace(&self, id: u64, p: &Path) -> bool {
-        self.workspace(id).is_some_and(|w| w.folders.iter().any(|x| fs::same_path_lexical(x, p)))
+    pub fn in_collection(&self, id: u64, p: &Path) -> bool {
+        self.collection(id).is_some_and(|w| w.folders.iter().any(|x| fs::same_path_lexical(x, p)))
     }
 
     /// Adds a folder at the end (no-op if it's already there). Paths aren't probed.
-    pub fn add_to_workspace(&mut self, id: u64, p: &Path) -> bool {
-        if p.as_os_str().is_empty() || self.in_workspace(id, p) {
+    pub fn add_to_collection(&mut self, id: u64, p: &Path) -> bool {
+        self.add_item(id, p, false)
+    }
+
+    /// Adds a folder or (`file`) a file at the end (no-op if it's already there).
+    pub fn add_item(&mut self, id: u64, p: &Path, file: bool) -> bool {
+        if p.as_os_str().is_empty() || self.in_collection(id, p) {
             return false;
         }
-        match self.workspace_mut(id) {
+        match self.collection_mut(id) {
             Some(w) => {
                 w.folders.push(p.to_path_buf());
+                if file {
+                    w.files.push(p.to_path_buf());
+                }
                 true
             }
             None => false,
         }
     }
 
-    pub fn remove_from_workspace(&mut self, id: u64, p: &Path) -> bool {
-        let Some(w) = self.workspace_mut(id) else { return false };
+    pub fn remove_from_collection(&mut self, id: u64, p: &Path) -> bool {
+        let Some(w) = self.collection_mut(id) else { return false };
         let before = w.folders.len();
         w.folders.retain(|x| !fs::same_path_lexical(x, p));
+        w.files.retain(|x| !fs::same_path_lexical(x, p));
         w.folders.len() != before
     }
 
-    pub fn move_in_workspace(&mut self, id: u64, from: usize, to: usize) -> bool {
-        let Some(w) = self.workspace_mut(id) else { return false };
+    /// Moves (or with `copy`, copies) item `p` from collection `from` into collection `to`, at
+    /// `at` (the end when `None`), keeping whether it's a file. An item already in `to` isn't
+    /// added twice (a move still takes it out of `from`).
+    pub fn transfer_item(&mut self, from: u64, to: u64, p: &Path, at: Option<usize>, copy: bool) -> bool {
+        if from == to || self.collection(to).is_none() {
+            return false;
+        }
+        let Some(src) = self.collection(from) else { return false };
+        let Some(item) = src.folders.iter().find(|x| fs::same_path_lexical(x, p)).cloned() else { return false };
+        let file = src.is_file(&item);
+        let already = self.in_collection(to, &item);
+        if !already {
+            let Some(w) = self.collection_mut(to) else { return false };
+            let at = at.unwrap_or(w.folders.len()).min(w.folders.len());
+            w.folders.insert(at, item.clone());
+            if file {
+                w.files.push(item.clone());
+            }
+        }
+        if !copy {
+            self.remove_from_collection(from, &item);
+        }
+        !already || !copy
+    }
+
+    /// Whether any collection lists `from` or something inside it (lexically).
+    pub fn collections_under(&self, from: &Path) -> bool {
+        self.collections.iter().any(|w| w.folders.iter().any(|f| rebase(f, from, from).is_some()))
+    }
+
+    /// After `from` was renamed or moved to `to`, points every collection item at or inside
+    /// `from` at its new path (lexically: the disk isn't asked). An item whose new path is
+    /// already in that collection is dropped instead of listed twice. Returns how many changed.
+    pub fn retarget_collections(&mut self, from: &Path, to: &Path) -> usize {
+        let mut changed = 0;
+        for w in &mut self.collections {
+            let mut i = 0;
+            while i < w.folders.len() {
+                let Some(new) = rebase(&w.folders[i], from, to) else {
+                    i += 1;
+                    continue;
+                };
+                changed += 1;
+                let old = w.folders[i].clone();
+                let was_file = w.files.iter().any(|f| fs::same_path_lexical(f, &old));
+                w.files.retain(|f| !fs::same_path_lexical(f, &old));
+                if w.folders.iter().enumerate().any(|(j, x)| j != i && fs::same_path_lexical(x, &new)) {
+                    w.folders.remove(i);
+                    continue;
+                }
+                if was_file {
+                    w.files.push(new.clone());
+                }
+                w.folders[i] = new;
+                i += 1;
+            }
+        }
+        changed
+    }
+
+    pub fn move_in_collection(&mut self, id: u64, from: usize, to: usize) -> bool {
+        let Some(w) = self.collection_mut(id) else { return false };
         let n = w.folders.len();
         if from >= n || to >= n || from == to {
             return false;
@@ -756,6 +872,28 @@ impl Prefs {
     }
 }
 
+/// `path` with its leading `from` replaced by `to`, if `path` is `from` or inside it
+/// (component by component, ignoring case).
+fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    fn parts(p: &Path) -> Vec<Component<'_>> {
+        p.components().filter(|c| !matches!(c, Component::CurDir)).collect()
+    }
+    let (p, f) = (parts(path), parts(from));
+    if f.is_empty() || p.len() < f.len() {
+        return None;
+    }
+    let same = p.iter().zip(&f).all(|(a, b)| a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase());
+    if !same {
+        return None;
+    }
+    let mut out = to.to_path_buf();
+    for c in &p[f.len()..] {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,86 +947,162 @@ mod tests {
     fn pins_migrate_into_general_once() {
         let mut p: Prefs = serde_json::from_str(r#"{"pins":["C:\\A","\\\\nas\\gone","c:\\a\\"]}"#).unwrap();
         p.migrate(0);
-        assert_eq!(p.workspaces.len(), 1);
-        let w = &p.workspaces[0];
+        assert_eq!(p.collections.len(), 1);
+        let w = &p.collections[0];
         assert_eq!(w.name, "General");
         // Order kept, the unreachable share kept (never probed), lexical duplicate dropped.
         assert_eq!(w.folders, vec![PathBuf::from(r"C:\A"), PathBuf::from(r"\\nas\gone")]);
-        assert_eq!(p.active_workspace, w.id);
         let json = serde_json::to_string(&p).unwrap();
         assert!(!json.contains("\"pins\""));
         // Migrating again (next start) changes nothing.
         let mut again: Prefs = serde_json::from_str(&json).unwrap();
         again.migrate(0);
-        assert_eq!(again.workspaces, p.workspaces);
+        assert_eq!(again.collections, p.collections);
         // Empty old pins stay empty.
         let mut empty: Prefs = serde_json::from_str(r#"{"pins":[]}"#).unwrap();
         empty.migrate(0);
-        assert!(empty.workspaces[0].folders.is_empty());
+        assert!(empty.collections[0].folders.is_empty());
     }
 
     #[test]
-    fn workspaces_are_repaired_and_edited() {
+    fn collections_are_repaired_and_edited() {
         let mut p: Prefs = serde_json::from_str(
-            r#"{"workspaces":[{"id":3,"name":" Work "},{"id":3,"name":"work","folders":["D:\\x","D:\\X\\"]},{"id":0,"name":""}],"active_workspace":99}"#,
+            r#"{"collections":[{"id":3,"name":" Work "},{"id":3,"name":"work","folders":["D:\\x","D:\\X\\"]},{"id":0,"name":""}]}"#,
         )
         .unwrap();
         p.migrate(0);
-        let ids: HashSet<u64> = p.workspaces.iter().map(|w| w.id).collect();
+        let ids: HashSet<u64> = p.collections.iter().map(|w| w.id).collect();
         assert_eq!(ids.len(), 3, "IDs made unique");
-        assert_eq!(p.workspaces.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Work", "work (2)", "Workspace"]);
-        assert_eq!(p.workspaces[1].folders.len(), 1);
-        assert_eq!(p.active_workspace, p.workspaces[0].id, "unknown active falls back to the first");
+        assert_eq!(p.collections.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Work", "work (2)", "Collection"]);
+        assert_eq!(p.collections[1].folders.len(), 1);
 
-        assert!(p.validate_workspace_name("WORK", None).is_err());
-        assert!(p.validate_workspace_name("  ", None).is_err());
-        assert_eq!(p.validate_workspace_name(" Work ", Some(p.workspaces[0].id)).unwrap(), "Work");
-        let id = p.create_workspace("Client", vec![PathBuf::from(r"E:\c")]);
-        assert!(p.in_workspace(id, Path::new(r"e:\C\")));
-        assert!(!p.add_to_workspace(id, Path::new(r"E:\c")), "no duplicates");
-        assert!(p.add_to_workspace(id, Path::new(r"E:\d")));
-        assert!(p.move_in_workspace(id, 1, 0));
-        assert_eq!(p.workspace(id).unwrap().folders[0], PathBuf::from(r"E:\d"));
-        assert!(p.remove_from_workspace(id, Path::new(r"e:\d")));
-        assert!(p.rename_workspace(id, "Client B"));
-        assert!(!p.rename_workspace(id, "work"));
+        assert!(p.validate_collection_name("WORK", None).is_err());
+        assert!(p.validate_collection_name("  ", None).is_err());
+        assert_eq!(p.validate_collection_name(" Work ", Some(p.collections[0].id)).unwrap(), "Work");
+        let id = p.create_collection("Client", vec![PathBuf::from(r"E:\c")]);
+        assert!(p.in_collection(id, Path::new(r"e:\C\")));
+        assert!(!p.add_to_collection(id, Path::new(r"E:\c")), "no duplicates");
+        assert!(p.add_to_collection(id, Path::new(r"E:\d")));
+        assert!(p.move_in_collection(id, 1, 0));
+        assert_eq!(p.collection(id).unwrap().folders[0], PathBuf::from(r"E:\d"));
+        assert!(p.remove_from_collection(id, Path::new(r"e:\d")));
+        assert!(p.rename_collection(id, "Client B"));
+        assert!(!p.rename_collection(id, "work"));
 
-        p.active_workspace = id;
-        assert!(p.delete_workspace(id));
-        assert_ne!(p.active_workspace, id, "deleting the active one moves to a survivor");
-        while p.workspaces.len() > 1 {
-            assert!(p.delete_workspace(p.workspaces[0].id));
+        assert!(p.delete_collection(id));
+        assert!(p.collection(id).is_none());
+        while p.collections.len() > 1 {
+            assert!(p.delete_collection(p.collections[0].id));
         }
-        assert!(!p.delete_workspace(p.workspaces[0].id), "the last workspace stays");
+        assert!(!p.delete_collection(p.collections[0].id), "the last collection stays");
     }
 
     #[test]
     fn quick_access_folders_leave_general_once() {
         let mut p: Prefs = serde_json::from_str(
-            r#"{"workspaces":[{"id":1,"name":"General","folders":["C:\\Users\\me\\Downloads","D:\\Work"]},{"id":2,"name":"Other","folders":["C:\\Users\\me\\Downloads"]}]}"#,
+            r#"{"collections":[{"id":1,"name":"General","folders":["C:\\Users\\me\\Downloads","D:\\Work"]},{"id":2,"name":"Other","folders":["C:\\Users\\me\\Downloads"]}]}"#,
         )
         .unwrap();
         assert!(!p.quick_access_split, "settings from before Quick access haven't been split yet");
         p.split_quick_access(&[PathBuf::from(r"c:\users\me\downloads\")]);
-        assert_eq!(p.workspaces[0].folders, vec![PathBuf::from(r"D:\Work")]);
-        assert_eq!(p.workspaces[1].folders.len(), 1, "other workspaces keep their folders");
+        assert_eq!(p.collections[0].folders, vec![PathBuf::from(r"D:\Work")]);
+        assert_eq!(p.collections[1].folders.len(), 1, "other collections keep their folders");
         assert!(p.quick_access_split);
         let fresh = Prefs::default();
-        assert!(fresh.quick_access_split && fresh.workspaces[0].folders.is_empty());
+        assert!(fresh.quick_access_split && fresh.collections[0].folders.is_empty());
     }
 
     #[test]
-    fn workspace_look_tolerates_unknown_names() {
-        let p: Prefs = serde_json::from_str(r#"{"workspaces":[{"id":1,"name":"A","color":"Chartreuse","icon":"unicorn"},{"id":2,"name":"B","color":"teal","icon":"code"}]}"#).unwrap();
-        assert_eq!(p.workspaces[0].rgb(), None);
-        assert_eq!(p.workspaces[0].icon_path(), "icons/layers.svg");
-        assert_eq!(p.workspaces[1].rgb(), Some(0x14b8a6));
-        assert_eq!(p.workspaces[1].icon_path(), "icons/code.svg");
+    fn files_are_marked_and_forgotten_with_their_item() {
+        let mut p: Prefs = serde_json::from_str(r#"{"collections":[{"id":1,"name":"A","folders":["D:\\x"],"files":["D:\\gone.txt"]}]}"#).unwrap();
+        p.migrate(0);
+        assert!(p.collections[0].files.is_empty(), "a file marker without its item is dropped");
+        assert!(p.add_item(1, Path::new(r"D:\notes.txt"), true));
+        assert!(!p.add_item(1, Path::new(r"d:\NOTES.txt"), true), "no duplicates");
+        let w = p.collection(1).unwrap();
+        assert!(w.is_file(Path::new(r"d:\notes.txt")) && !w.is_file(Path::new(r"D:\x")));
+        assert_eq!(w.only_folders(), vec![PathBuf::from(r"D:\x")]);
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(back.collections[0].is_file(Path::new(r"D:\notes.txt")));
+        assert!(p.remove_from_collection(1, Path::new(r"D:\notes.txt")));
+        assert!(p.collection(1).unwrap().files.is_empty());
+        let plain = serde_json::to_string(&p.collections[0]).unwrap();
+        assert!(!plain.contains("files"), "no files, no key");
+    }
+
+    #[test]
+    fn renamed_and_moved_items_are_followed() {
+        let mut p: Prefs = serde_json::from_str(
+            r#"{"collections":[{"id":1,"name":"A","folders":["D:\\Work\\src","D:\\Work\\notes.txt","D:\\Workshop","D:\\New\\src"],"files":["D:\\Work\\notes.txt"]},{"id":2,"name":"B","folders":["d:\\work"]}]}"#,
+        )
+        .unwrap();
+        // The folder itself and everything inside it follow; a sibling with a longer name doesn't.
+        assert_eq!(p.retarget_collections(Path::new(r"D:\Work"), Path::new(r"D:\Jobs")), 3);
+        let a = &p.collections[0];
+        assert_eq!(a.folders[0], PathBuf::from(r"D:\Jobs\src"));
+        assert_eq!(a.folders[2], PathBuf::from(r"D:\Workshop"));
+        assert!(a.is_file(Path::new(r"D:\Jobs\notes.txt")), "a file stays a file");
+        assert_eq!(p.collections[1].folders, vec![PathBuf::from(r"D:\Jobs")]);
+        // Moving onto something the collection already lists drops the duplicate.
+        assert_eq!(p.retarget_collections(Path::new(r"D:\Jobs\src"), Path::new(r"D:\New\src")), 1);
+        assert_eq!(p.collections[0].folders.iter().filter(|f| **f == PathBuf::from(r"D:\New\src")).count(), 1);
+        assert_eq!(p.retarget_collections(Path::new(r"E:\other"), Path::new(r"E:\x")), 0);
+    }
+
+    #[test]
+    fn items_move_and_copy_between_collections() {
+        let mut p: Prefs = serde_json::from_str(
+            r#"{"collections":[{"id":1,"name":"A","folders":["D:\\x","D:\\f.txt"],"files":["D:\\f.txt"]},{"id":2,"name":"B","folders":["D:\\y"]}]}"#,
+        )
+        .unwrap();
+        assert!(p.transfer_item(1, 2, Path::new(r"D:\f.txt"), Some(0), true));
+        assert_eq!(p.collection(2).unwrap().folders[0], PathBuf::from(r"D:\f.txt"));
+        assert!(p.collection(2).unwrap().is_file(Path::new(r"D:\f.txt")), "kind kept");
+        assert!(p.in_collection(1, Path::new(r"D:\f.txt")), "a copy stays in the source");
+        assert!(!p.transfer_item(1, 2, Path::new(r"D:\f.txt"), None, true), "already there: nothing to copy");
+        assert!(p.transfer_item(1, 2, Path::new(r"D:\f.txt"), None, false), "a move still removes it from the source");
+        assert!(!p.in_collection(1, Path::new(r"D:\f.txt")));
+        assert_eq!(p.collection(2).unwrap().folders.len(), 2);
+        assert!(p.transfer_item(1, 2, Path::new(r"D:\x"), None, false));
+        assert_eq!(p.collection(2).unwrap().folders.last().unwrap(), &PathBuf::from(r"D:\x"));
+        assert!(!p.transfer_item(2, 2, Path::new(r"D:\x"), None, false), "same collection");
+    }
+
+    #[test]
+    fn reads_settings_saved_as_workspaces() {
+        let p: Prefs = serde_json::from_str(
+            r#"{"workspaces":[{"id":1,"name":"A"},{"id":7,"name":"B","folders":["D:\\x"]}],"active_workspace":7}"#,
+        )
+        .unwrap();
+        assert_eq!(p.collections.len(), 2);
+        assert_eq!(p.collections[1].folders, vec![PathBuf::from(r"D:\x")]);
+        assert!(!p.collections[1].collapsed && !p.collections[1].hidden, "old collections start expanded and shown");
+    }
+
+    #[test]
+    fn collapsed_and_hidden_are_saved_only_when_set() {
+        let mut p: Prefs = serde_json::from_str(r#"{"collections":[{"id":1,"name":"A"},{"id":2,"name":"B"}]}"#).unwrap();
+        let plain = serde_json::to_string(&p.collections[0]).unwrap();
+        assert!(!plain.contains("collapsed") && !plain.contains("hidden"));
+        p.collection_mut(1).unwrap().collapsed = true;
+        p.collection_mut(2).unwrap().hidden = true;
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(back.collections[0].collapsed && !back.collections[0].hidden);
+        assert!(back.collections[1].hidden && !back.collections[1].collapsed);
+    }
+
+    #[test]
+    fn collection_look_tolerates_unknown_names() {
+        let p: Prefs = serde_json::from_str(r#"{"collections":[{"id":1,"name":"A","color":"Chartreuse","icon":"unicorn"},{"id":2,"name":"B","color":"teal","icon":"code"}]}"#).unwrap();
+        assert_eq!(p.collections[0].rgb(), None);
+        assert_eq!(p.collections[0].icon_path(), "icons/layers.svg");
+        assert_eq!(p.collections[1].rgb(), Some(0x14b8a6));
+        assert_eq!(p.collections[1].icon_path(), "icons/code.svg");
         let mut q = p.clone();
-        assert!(q.set_workspace_look(1, Some(None), Some(Some("star".into()))));
-        let json = serde_json::to_string(&q.workspaces[0]).unwrap();
+        assert!(q.set_collection_look(1, Some(None), Some(Some("star".into()))));
+        let json = serde_json::to_string(&q.collections[0]).unwrap();
         assert!(!json.contains("color"), "no colour isn't written");
-        assert_eq!(q.workspaces[0].icon_path(), "icons/star.svg");
+        assert_eq!(q.collections[0].icon_path(), "icons/star.svg");
     }
 
     #[test]

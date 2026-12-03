@@ -201,46 +201,59 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 - Sidebar and This PC show volume labels, drive type and disconnected network drives (sidebar items have no
   tooltips; free space is shown on This PC). This PC always shows drives as tiles (icon, name, usage bar, "free of total"; red above 90% full).
   Drive arrival / removal is detected within about 1.5 s.
-- `\\server` lists its shared folders; add shares or folders to a workspace. The sidebar's Network section
+- `\\server` lists its shared folders; add shares or folders to a collection. The sidebar's Network section
   ("Open a server…") can be hidden in Settings → Files and folders (typing `\\server` still works).
 
 **Preferences**
 - Clipboard: a pasted cut removes only the entries that actually moved,
   and leaves the clipboard alone if another app changed it meanwhile.
-- The sidebar has three sections, in order: **Quick access** (Desktop, Downloads, Documents, Pictures, Videos,
-  Music and the Recycle Bin), **Workspaces**, and **Drives** (This PC and every drive). Click the Quick access
-  or Drives heading to collapse or expand it; collapsed sections keep only their heading, are skipped by the
-  keyboard, and stay collapsed across restarts.
+- The sidebar's sections, in order: **Quick access** (Desktop, Downloads, Documents, Pictures, Videos, Music and
+  the Recycle Bin), **Drives** (This PC and every drive), and one section per **collection**. Click a heading to
+  collapse or expand its section; collapsed sections keep only their heading, are skipped by the keyboard, and
+  stay collapsed across restarts and in every window.
 - Drives expand into a lazily loaded folder tree (optional "Expand tree to current folder"); Quick access and
-  workspace folders don't expand.
+  collection folders don't expand.
 
-**Workspaces**
-- A workspace is a named, ordered group of folders. The sidebar's Workspaces section shows the window's
-  workspace; its header is the switcher (click, or Ctrl+Alt+W) and Ctrl+Alt+1…9 switch directly to the
-  first nine.
-- Switching changes only that window's sidebar folders: tabs, history, selection and running operations stay.
-  Each window has its own workspace; new windows and the restored session start with the one used last.
-- Add folders with "Add to workspace…" (folder, background and sidebar menus): a picker with checkmarks where
-  picking a checked workspace removes the folders again, and "New workspace…" creates one containing them.
-  Or drag folders from the file list, the drive tree or the drives onto the workspace header (other drops
-  still copy / move). Only selections made entirely of folders can be added. A folder can be in several
-  workspaces, once in each.
-- Reorder a workspace's folders by dragging, Alt+Shift+Up/Down in the navigation pane, or the folder's menu,
-  which also has "Remove from <workspace>". "Open all in tabs" (header button or switcher) adds a tab per
-  folder after the existing ones.
-- Settings → Workspaces creates, renames, reorders and deletes workspaces and edits any workspace's folders.
-  Deleting asks first, only forgets the list (folders aren't touched), and moves windows using it to the first
-  remaining workspace; the last workspace can't be deleted. Names are trimmed, up to 60 characters, and unique
-  ignoring case.
-- Each workspace can have a colour and an icon ("Colour and icon…" in the switcher, or the palette button in
-  Settings → Workspaces), shown in the sidebar header, the switcher and pickers, and Quickdraw.
-- Folders on unplugged drives or unreachable shares are kept. Local workspace folders are checked on a worker
+**Collections**
+- A collection is a named, ordered group of files and folders. Every collection that isn't hidden is its own
+  sidebar section, so several can be open at once; collapse the ones you don't need right now. Collapsing and
+  hiding apply to every window. Collapsed collections are dimmed until pointed at.
+- Clicking a folder in a collection opens it; clicking a file opens it in its app (Enter does the same). A
+  file's menu has Open, Open with… and Open file location (also middle-click: its folder in a new tab with the
+  file selected). Files aren't drop targets.
+- A collection's heading has a ⋯ button (also on right-click): Open all in tabs (a tab per folder after the
+  existing ones; files are skipped), Collapse / Expand, Hide from sidebar, Rename…, Colour and icon…, New
+  collection…, Manage collections… and Delete….
+- Add with "Add to collection…" (item, background and sidebar menus): a picker with checkmarks where picking a
+  checked collection removes the items again, and "New collection…" creates one containing them. Or drag files
+  and folders from the file list, or folders from the drive tree or the drives, onto a collection's heading
+  (other drops still copy / move). A selection is added only if every item in it is a real file or folder
+  (not a drive, share or Recycle Bin item). An item can be in several collections, once in each. Whether an
+  item is a file is recorded when it's added, so the sidebar never asks the disk.
+- Reorder a collection's items by dragging, Alt+Shift+Up/Down in the navigation pane, or the item's menu,
+  which also has "Remove from <collection>". Dragging an item onto another collection's heading moves it there
+  (onto one of its items: to that position); hold Ctrl to copy instead. Reorder the collections themselves by
+  dragging a heading onto another.
+- When two items in a collection have the same name, each shows where it is after its name, faintly: the
+  parent folder's name, or its full path when those match too.
+- Renaming or moving an item in Folio (including undoing that) updates every collection that lists it or
+  something inside it; an item that would then be listed twice is kept once. Changes made outside Folio aren't
+  followed (the item shows as "Not available").
+- Settings → Collections creates, shows / hides ("Show in sidebar"), renames, reorders and deletes collections
+  and edits any collection's items (Add folder… / Add file…). Deleting asks first and only forgets the list
+  (files and folders aren't touched); the last collection can't be deleted. Names are trimmed, up to 60
+  characters, and unique ignoring case.
+- Each collection can have a colour and an icon ("Colour and icon…" in its menu, or the palette button in
+  Settings → Collections), shown on its sidebar heading, in pickers and in Quickdraw.
+- Items on unplugged drives or unreachable shares are kept. Local collection items are checked on a worker
   thread (when the lists change and when drives come or go) and missing ones are dimmed ("Not available");
   drawing never touches the disk, and shares aren't checked. Pinned folders from older versions become the
-  "General" workspace, minus the Quick access folders (moved out once; new installs start with an empty General).
-- Quickdraw lists workspaces whose names match (above apps): Enter brings forward a window showing it, or opens
-  a new one; Ctrl+Enter switches the most recent window to it. Workspaces aren't added to the recent list, but
-  picking one ranks it higher for that query.
+  "General" collection, minus the Quick access folders (moved out once; new installs start with an empty General).
+  Settings saved by versions that called collections "workspaces" are read as they are.
+- Quickdraw lists collections whose names match (above apps): Enter shows it in the most recent window's sidebar
+  (unhiding and expanding it, scrolled into view), Ctrl+Enter opens all its folders in tabs there; with no window
+  open, a new one opens. Collections aren't added to the recent list, but picking one ranks it higher for that
+  query.
 - Startup location: Home, This PC, last location or a fixed folder (View menu). Hidden / protected-file
   visibility, sidebar width and column widths apply to every tab and window.
 - "Show hidden items" (Ctrl+H) and "Show protected operating system files" (Hidden + System) are separate.
