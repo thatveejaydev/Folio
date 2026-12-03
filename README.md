@@ -198,8 +198,8 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   attributes, plus "Windows Properties…". Open with…, Show in Windows Explorer, Copy as path.
 
 **Drives and network**
-- Sidebar and This PC show volume labels, drive type and disconnected network drives (free space appears in
-  the sidebar drive's tooltip). This PC always shows drives as tiles (icon, name, usage bar, "free of total"; red above 90% full).
+- Sidebar and This PC show volume labels, drive type and disconnected network drives (sidebar items have no
+  tooltips; free space is shown on This PC). This PC always shows drives as tiles (icon, name, usage bar, "free of total"; red above 90% full).
   Drive arrival / removal is detected within about 1.5 s.
 - `\\server` lists its shared folders; add shares or folders to a workspace. The sidebar's Network section
   ("Open a server…") can be hidden in Settings → Files and folders (typing `\\server` still works).

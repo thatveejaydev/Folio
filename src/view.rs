@@ -308,8 +308,22 @@ impl Explorer {
         el
     }
 
-    /// A focusable, labelled button with a visible keyboard focus ring.
+    /// A focusable, labelled button with a visible keyboard focus ring, and its label as a tooltip.
     fn button(
+        &self,
+        id: impl Into<ElementId>,
+        icon_path: Option<&'static str>,
+        label: Option<&str>,
+        a11y: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.plain_button(id, icon_path, label, a11y, enabled, cx, on_click).tooltip(tip(a11y.to_string()))
+    }
+
+    /// [`Self::button`] without a tooltip (used in the sidebar).
+    fn plain_button(
         &self,
         id: impl Into<ElementId>,
         icon_path: Option<&'static str>,
@@ -340,7 +354,6 @@ impl Explorer {
             .when(!enabled, |d| d.opacity(0.35))
             .when_some(icon_path, |d, p| d.child(icon(p).small()))
             .when_some(label, |d, l| d.child(l.to_string()))
-            .tooltip(tip(a11y.to_string()))
             .on_click(cx.listener(move |this, ev, window, cx| {
                 if enabled {
                     on_click(this, ev, window, cx)
@@ -1008,7 +1021,6 @@ impl Explorer {
                 .border_color(transparent_black())
                 .focus_visible(move |s| s.border_color(ring))
                 .hover(move |d| d.bg(hover))
-                .tooltip(tip(if open { format!("Hide {text}") } else { format!("Show {text}") }))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_sidebar_section(quick, cx)))
                 .child(icon(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).xsmall())
                 .child(text)
@@ -1101,15 +1113,8 @@ impl Explorer {
                 SidebarKind::Home => "icons/house.svg",
                 _ => location_fallback(&t.location),
             };
-            let tooltip = match (&t.location, &drive) {
-                (_, Some(d)) => format!("{}\n{}", d.display_name(), d.status_text()),
-                (Location::Dir(p), _) => p.display().to_string(),
-                (l, _) => l.title(),
-            };
             // Checked on a worker thread (never here: a sleeping drive would stall drawing).
             let missing = matches!(t.kind, SidebarKind::Pin) && matches!(&t.location, Location::Dir(p) if self.folder_missing(p));
-            let tooltip = if missing { format!("{tooltip}
-Not available") } else { tooltip };
             let loc = t.location.clone();
             let chevron: AnyElement = if t.tree {
                 let p = t.location.dir().map(Path::to_path_buf);
@@ -1150,7 +1155,6 @@ Not available") } else { tooltip };
                 .when(is_current, |d| d.bg(hover).font_weight(FontWeight::SEMIBOLD))
                 .when(!is_current, |d| d.hover(move |d| d.bg(hover)))
                 .when(missing || drive.as_ref().is_some_and(|d| !d.connected), |d| d.opacity(0.55))
-                .tooltip(tip(tooltip))
                 .on_click(cx.listener({
                     let loc = loc.clone();
                     move |this, _, window, cx| {
@@ -1215,7 +1219,7 @@ Not available") } else { tooltip };
         if self.prefs(cx).show_network {
             col = col.child(heading("Network"));
             col = col.child(
-                self.button("browse-server", Some("icons/network.svg"), Some("Open a server…"), "Type \\\\server to list its shared folders", true, cx, |this, _, w, cx| {
+                self.plain_button("browse-server", Some("icons/network.svg"), Some("Open a server…"), "Type \\\\server to list its shared folders", true, cx, |this, _, w, cx| {
                     this.edit_path(&EditPath, w, cx);
                     this.path_input.update(cx, |s, cx| s.set_value("\\\\", w, cx));
                 })
@@ -1225,7 +1229,7 @@ Not available") } else { tooltip };
         }
 
         let settings = self
-            .button("open-settings", Some("icons/settings.svg"), Some("Settings"), "Open Settings", true, cx, |this, _, w, cx| {
+            .plain_button("open-settings", Some("icons/settings.svg"), Some("Settings"), "Open Settings", true, cx, |this, _, w, cx| {
                 this.open_settings(w, cx)
             })
             .w_full()
@@ -1292,14 +1296,13 @@ Not available") } else { tooltip };
             .border_color(transparent_black())
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |d| d.bg(hover))
-            .tooltip(tip("Switch workspace (Ctrl+Alt+W)".to_string()))
             .on_click(cx.listener(|this, _, w, cx| this.open_workspace_menu(w, cx)))
             .child(icon(ws_icon).xsmall().text_color(ws_tint).flex_shrink_0())
             .child(div().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(name.clone()))
             .child(icon("icons/chevron-down.svg").xsmall().text_color(muted).flex_shrink_0())
             .child(canvas(move |bounds, _, _| anchor.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0());
         let open_all = self
-            .button("workspace-open-all", Some("icons/panel-top.svg"), None, "Open all in tabs", count > 0, cx, |this, _, w, cx| {
+            .plain_button("workspace-open-all", Some("icons/panel-top.svg"), None, "Open all in tabs", count > 0, cx, |this, _, w, cx| {
                 this.open_workspace_tabs(w, cx)
             })
             .text_color(muted);
