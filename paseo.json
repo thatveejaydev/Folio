@@ -11,6 +11,9 @@
     },
     "Rebuild and rerun on file changes": {
       "command": "cargo watch -x run"
+    },
+    "Release Update": {
+      "command": "powershell -ExecutionPolicy Bypass -File release.ps1 -Publish"
     }
   }
 }
