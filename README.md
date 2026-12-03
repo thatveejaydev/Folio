@@ -24,15 +24,17 @@ Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 
 ## Install and update
 
-Folio is installed and updated with [Velopack](https://velopack.io). Releases are published to the
-public `thatveejaydev/folio-releases` repository; the code repository stays private.
+Folio is installed and updated with [Velopack](https://velopack.io). Releases are published to this
+repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 check the old
+`thatveejaydev/folio-releases` repository, so `release.ps1` mirrors releases there until one built
+against this repository has shipped; after that it can be archived.
 
     .\release.ps1             # build and package into dist\releases (nothing uploaded)
     .\release.ps1 -Publish    # also publish to GitHub and tag the commit
 
 - `dist\releases\FolioApp-win-Setup.exe` installs per user (no admin) into `%LOCALAPPDATA%\FolioApp`
   with a Start menu shortcut and an uninstall entry. Settings stay in `%APPDATA%\Folio`.
-- To release: bump `version` in Cargo.toml, commit, run `.\release.ps1 -Publish`. It refuses
+- To release: bump `version` in Cargo.toml, commit, push master, run `.\release.ps1 -Publish`. It refuses
   uncommitted changes and versions already tagged, packs only the changes since the previous release,
   and writes release notes from the commit subjects. Never edit or delete a published release.
 - The installed app checks for a newer release 15 s after starting and then every 6 hours (primary

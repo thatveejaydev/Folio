@@ -31,8 +31,9 @@ Debug builds set `FOLIO_CONFIG_DIR` to `%APPDATA%\Folio-dev` when it's unset (`u
 in them, so `cargo run` never forwards to or alters the installed Folio. Release builds run from the
 target folder share the installed copy's identity: quit it first or use `--standalone`.
 
-Releases: `.\release.ps1` packages with Velopack into `dist\releases`; `-Publish` uploads to the public
-`thatveejaydev/folio-releases` repo and tags `v<version>` (bump Cargo.toml and commit first). See README
+Releases: `.\release.ps1` packages with Velopack into `dist\releases`; `-Publish` publishes a GitHub release
+in this repo (`thatveejaydev/folio`, tag `v<version>`; bump Cargo.toml, commit and push master first), mirrored
+to the old `folio-releases` repo while `$BridgeRepo` is set. See README
 "Install and update".
 
 ## Architecture

@@ -3,18 +3,21 @@ Builds and packages Folio with Velopack.
 
   .\release.ps1            Build and package into dist\releases (nothing is uploaded).
                            Install the result with dist\releases\FolioApp-win-Setup.exe.
-  .\release.ps1 -Publish   Also publish to GitHub (folio-releases) and tag the commit,
-                           so installed copies pick the update up.
+  .\release.ps1 -Publish   Also publish a GitHub release (tagged v<version>) in the Folio
+                           repo, so installed copies pick the update up.
 
-Before -Publish: bump `version` in Cargo.toml and commit. Never edit or delete a
-published release; if one is bad, publish a higher version.
+Before -Publish: bump `version` in Cargo.toml, commit and push to master (GitHub creates
+the tag on master). Never edit or delete a published release; publish a higher version.
 Needs: vpk (dotnet tool install -g vpk) and, for -Publish, `gh auth login` or GITHUB_TOKEN.
 #>
 param([switch]$Publish)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$Repo = 'https://github.com/thatveejaydev/folio-releases'
+$Repo = 'https://github.com/thatveejaydev/folio'
+# Folio 0.1.0-0.1.2 look for updates here. Releases are mirrored to it until one built with
+# $Repo above has gone out; then set this to $null and archive that repo.
+$BridgeRepo = 'https://github.com/thatveejaydev/folio-releases'
 # Velopack installs to %LOCALAPPDATA%\<PackId>. Not "Folio": that folder holds the search index.
 $PackId = 'FolioApp'
 $Out = 'dist\releases'
@@ -30,6 +33,9 @@ $tag = "v$version"
 if ($Publish) {
     if (git status --porcelain) { throw 'Commit your changes first: a release must match a commit.' }
     if (git tag --list $tag) { throw "$tag was already released. Bump the version in Cargo.toml and commit." }
+    git fetch origin master --quiet
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ((git rev-parse HEAD) -ne (git rev-parse origin/master)) { throw 'Push master first: GitHub tags the release on master.' }
     $token = $env:GITHUB_TOKEN
     if (-not $token) { $token = gh auth token }
     if (-not $token) { throw 'No GitHub token. Run gh auth login or set GITHUB_TOKEN.' }
@@ -66,7 +72,10 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 if ($Publish) {
     # The previous release lets vpk build a small delta update.
     Write-Host '== Fetching the previous release'
-    vpk download github --repoUrl $Repo --token $token -o $Out
+    # Until the Folio repo has a release, the previous one is in the bridge repo.
+    $hasReleases = gh release list -R ($Repo -replace '^https://github.com/', '') --limit 1
+    $from = if ($hasReleases -or -not $BridgeRepo) { $Repo } else { $BridgeRepo }
+    vpk download github --repoUrl $from --token $token -o $Out
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 
@@ -82,9 +91,11 @@ if (-not $Publish) {
 }
 
 Write-Host '== Publishing'
-vpk upload github --repoUrl $Repo --token $token -o $Out --publish --tag $tag --releaseName "Folio $version"
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
+foreach ($target in @($Repo, $BridgeRepo) | Where-Object { $_ }) {
+    vpk upload github --repoUrl $target --token $token -o $Out --publish --tag $tag --releaseName "Folio $version"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
 
-git tag $tag
-if (git remote) { git push origin $tag }
+# GitHub created the tag on master (which is HEAD).
+git fetch origin tag $tag --no-tags
 Write-Host "Published Folio $version. Installed copies update from Settings > About."

@@ -13,7 +13,7 @@ use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 /// Where releases are published (`release.ps1` uploads here).
-const RELEASES_REPO: &str = "https://github.com/thatveejaydev/folio-releases";
+const RELEASES_REPO: &str = "https://github.com/thatveejaydev/folio";
 /// First check after startup (lets the app settle first), then the interval.
 const FIRST_CHECK: Duration = Duration::from_secs(15);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
