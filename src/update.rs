@@ -160,9 +160,15 @@ fn set_status(status: Status, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Why "Restart now" can't go ahead, if it can't.
-pub fn restart_blocker(cx: &App) -> Option<String> {
-    let running: usize = crate::explorer_windows(cx).iter().map(|(_, e)| e.read(cx).running_ops()).sum();
+/// Why "Restart now" can't go ahead, if it can't. An Explorer asking about itself while it
+/// is being updated (rendering) passes its own ID and count: reading it would panic.
+pub fn restart_blocker(cx: &App, own: Option<(EntityId, usize)>) -> Option<String> {
+    let others: usize = crate::explorer_windows(cx)
+        .iter()
+        .filter(|(_, e)| own.is_none_or(|(id, _)| e.entity_id() != id))
+        .map(|(_, e)| e.read(cx).running_ops())
+        .sum();
+    let running = others + own.map_or(0, |(_, n)| n);
     (running > 0).then(|| {
         format!(
             "{running} file operation{} still running. Restart once {} finished.",
@@ -176,7 +182,7 @@ pub fn restart_blocker(cx: &App) -> Option<String> {
 /// downloaded release and start it. Refused while file operations are running.
 pub fn restart_to_update(cx: &mut App) {
     // Settings shows the reason and disables the button.
-    if restart_blocker(cx).is_some() {
+    if restart_blocker(cx, None).is_some() {
         return;
     }
     let Some(u) = cx.try_global::<Updater>() else { return };

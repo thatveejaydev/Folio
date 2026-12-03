@@ -905,7 +905,9 @@ impl Explorer {
         if hit(&["About Folio", "version update updates check download restart release"]) {
             use crate::update::Status;
             let status = cx.global::<crate::update::Updater>().status.clone();
-            let blocker = crate::update::restart_blocker(cx);
+            let ready = matches!(status, Status::Ready { .. });
+            let own = (cx.entity_id(), self.running_ops());
+            let blocker = if ready { crate::update::restart_blocker(cx, Some(own)) } else { None };
             let (desc, label, enabled): (String, &'static str, bool) = match &status {
                 Status::NotInstalled => ("Updates work in the copy installed with Setup.exe".into(), "Check for updates", false),
                 Status::Idle => ("Folio checks for updates automatically".into(), "Check for updates", true),
@@ -915,7 +917,6 @@ impl Explorer {
                 Status::Ready { version } => (format!("Folio {version} is ready. Folio closes and restarts with the new version."), "Restart now", blocker.is_none()),
                 Status::Failed(why) => (why.clone(), "Try again", true),
             };
-            let ready = matches!(status, Status::Ready { .. });
             let button = self.settings_button("update", label, enabled, c, cx, move |_, _, cx| {
                 if ready {
                     cx.defer(crate::update::restart_to_update);
