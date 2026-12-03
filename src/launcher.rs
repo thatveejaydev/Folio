@@ -968,6 +968,8 @@ impl Render for Palette {
         let theme = cx.theme();
         let (bg, border, muted, fg, accent, active, hover) =
             (theme.popover, theme.border, theme.muted_foreground, theme.foreground, theme.primary, theme.list_active, theme.list_hover);
+        // A darker panel than other popovers, so it stands out over whatever is behind it.
+        let bg = if theme.is_dark() { Hsla { l: bg.l * 0.6, ..bg } } else { bg };
         let font = theme.font_family.clone();
         let scale = window.scale_factor();
 
