@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,36 @@ pub fn noise_of(name: &str) -> i32 {
     }
 }
 
+/// Identifies one name table: a compacted or reloaded index gets a new one, so caches built
+/// from an older table are never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uid(u64);
+
+impl Default for Uid {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Uid(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The bit for an ASCII letter, digit or common separator (any case); 0 for anything else.
+pub fn char_bit(b: u8) -> u64 {
+    match b.to_ascii_lowercase() {
+        c @ b'a'..=b'z' => 1 << (c - b'a'),
+        c @ b'0'..=b'9' => 1 << (26 + c - b'0'),
+        b' ' => 1 << 36,
+        b'-' => 1 << 37,
+        b'_' => 1 << 38,
+        b'.' => 1 << 39,
+        _ => 0,
+    }
+}
+
+/// Which ASCII letters, digits and separators `bytes` holds (see [`char_bit`]).
+pub fn char_mask(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |m, &b| m | char_bit(b))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct NameEntry {
     off: u32,
@@ -133,6 +163,14 @@ pub struct Names {
     noise: Vec<u8>,
     /// Exact-name hash → ID (collisions just store the name twice).
     lookup: FxMap<u64, u32>,
+    /// Every name lower-cased (non-ASCII ones as [`Names::folded`]), each followed by a 0
+    /// byte, so search can scan all names for a word in one pass.
+    low: Vec<u8>,
+    /// Where each name starts in `low`, plus the end.
+    low_starts: Vec<u32>,
+    /// [`char_mask`] of each lower-cased name.
+    masks: Vec<u64>,
+    uid: Uid,
 }
 
 fn exact_hash(name: &[u8]) -> u64 {
@@ -163,6 +201,31 @@ impl Names {
         std::str::from_utf8(&self.bytes[start..start + e.low_len as usize]).ok()
     }
 
+    /// All lower-cased names, each followed by a 0 byte (see [`Names::low_start`]).
+    pub fn low(&self) -> &[u8] {
+        &self.low
+    }
+
+    /// Where name `id` starts in [`Names::low`]; `low_start(len())` is the end.
+    pub fn low_start(&self, id: usize) -> usize {
+        self.low_starts.get(id).map_or(0, |&s| s as usize)
+    }
+
+    /// Name `id` lower-cased (ASCII names) or folded (non-ASCII names).
+    pub fn low_name(&self, id: u32) -> &[u8] {
+        let id = id as usize;
+        &self.low[self.low_start(id)..self.low_start(id + 1) - 1]
+    }
+
+    /// Which ASCII letters, digits and separators name `id` holds, in any case.
+    pub fn mask(&self, id: u32) -> u64 {
+        self.masks[id as usize]
+    }
+
+    pub fn uid(&self) -> Uid {
+        self.uid
+    }
+
     /// Search penalty for results inside a folder with this name.
     pub fn noise(&self, id: u32) -> i32 {
         self.noise[id as usize] as i32 * 10
@@ -181,12 +244,22 @@ impl Names {
         let off = self.bytes.len() as u32;
         self.bytes.extend_from_slice(name.as_bytes());
         let mut low_len = 0;
-        if !name.is_ascii() {
+        if self.low_starts.is_empty() {
+            self.low_starts.push(0);
+        }
+        let low_at = self.low.len();
+        if name.is_ascii() {
+            self.low.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+        } else {
             let low = name.to_lowercase();
             let low = &low[..cut(&low)];
             self.bytes.extend_from_slice(low.as_bytes());
             low_len = low.len() as u16;
+            self.low.extend_from_slice(low.as_bytes());
         }
+        self.masks.push(char_mask(&self.low[low_at..]));
+        self.low.push(0);
+        self.low_starts.push(self.low.len() as u32);
         let id = self.entries.len() as u32;
         self.entries.push(NameEntry { off, len: name.len() as u16, low_len });
         self.noise.push((noise_of(name) / 10).min(255) as u8);
@@ -234,6 +307,8 @@ pub struct Index {
     /// Identifies the roots and exclusions the index was built with.
     pub scope: u64,
     pub deleted: usize,
+    /// Counts nodes whose name changed in place (a case-only rename), for search caches.
+    renames: u64,
 }
 
 fn name_hash(name: &str) -> u64 {
@@ -298,6 +373,22 @@ impl Index {
 
     pub fn name(&self, i: u32) -> &str {
         self.names.get(self.nodes[i as usize].name)
+    }
+
+    /// Renames node `i` in place.
+    pub fn set_name(&mut self, i: u32, name: &str) {
+        let id = self.names.intern(name);
+        if self.nodes[i as usize].name != id {
+            self.nodes[i as usize].name = id;
+            self.renames += 1;
+        }
+    }
+
+    /// Changes whenever a node's name ID may have changed without the node count changing
+    /// (with the name table's [`Uid`] and the counts, a cache key for anything built from
+    /// node names).
+    pub fn renames(&self) -> u64 {
+        self.renames
     }
 
     pub fn path(&self, i: u32) -> PathBuf {
@@ -828,12 +919,11 @@ pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &E
             });
             match old {
                 Some(c) if same => {
-                    let name = ix.names.intern(&item.name);
+                    // Only the case may have changed.
+                    ix.set_name(c, &item.name);
                     let n = &mut ix.nodes[c as usize];
                     n.flags = item.flags;
                     n.mtime = item.mtime;
-                    // Only the case may have changed.
-                    n.name = name;
                 }
                 other => {
                     if let Some(c) = other {

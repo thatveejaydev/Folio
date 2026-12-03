@@ -1715,6 +1715,7 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "image",
+ "memchr",
  "notify",
  "raw-window-handle",
  "serde",

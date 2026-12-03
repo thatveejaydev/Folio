@@ -134,12 +134,21 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   icons after 30 s hidden). Settings: keep running in the background, start with Windows,
   the shortcut (Alt+Space, Ctrl+Alt+Space, Ctrl+Shift+Space, Alt+`, or any `hotkey` in settings.json).
 - Finds files and folders on every fixed drive plus Start-menu apps (desktop and Store). Ranking: exact name,
-  name without extension, prefix, start of a word, anywhere, then fuzzy letters (`vsc` → Visual Studio Code);
-  what you opened from Quickdraw rises (recent use counts more and fades over weeks; what you picked for the
-  same or a similar query rises most), and so do items in your profile; caches, `node_modules`, `.git` and
-  system folders sink. The filter-box terms work (`ext:`, `type:`, `size:`, `modified:`, wildcards) and
-  `proj\readme` constrains parent folders. Filters and ranking apply to every match before the best are
-  kept, so a filter never hides a result. An empty query lists recent launches.
+  name without extension, prefix, start of a word, anywhere, then (only when little matched) one typo at
+  the start of a word (`reciept` → receipt.pdf, words of 4+ letters) and fuzzy letters (`vsc` → Visual
+  Studio Code). With several words, each must match its own part of the name, and words in the typed order
+  (most when side by side) rank higher; a word that isn't in the name may instead start a word in a folder
+  above it, ranked a little lower (`projects folio` finds the `folio` folder in Projects).
+  What you opened from Quickdraw rises (recent use counts more and fades over weeks; what you picked for the
+  same or a similar query rises most), and so do Windows' Recent items (files and folders opened in any app,
+  fading over a week; Folio adds what it opens, as File Explorer does) and items in your profile; caches,
+  `node_modules`, `.git` and system folders sink. The filter-box terms work (`ext:`, `type:`, `size:`,
+  `modified:`, wildcards) and `proj\readme` constrains parent folders. Filters and ranking apply to every
+  match before the best are kept, so a filter never hides a result. An empty query lists recent launches.
+- To measure ranking, Quickdraw keeps a local log of each pick and its position (`quickdraw-picks.tsv` next
+  to the index, never sent anywhere). `cargo test --release replay_pick_log -- --ignored --nocapture`
+  replays it on the saved index and prints top-result share, top-3 share and mean reciprocal rank;
+  `regression_queries` in `search.rs` holds queries that must keep their top result.
 - Enter opens (folders open in Folio: a new tab in the most recent window, or a new window if none is
   open), Ctrl+Enter shows the item in Folio (the same way), Ctrl+Shift+Enter runs as
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or

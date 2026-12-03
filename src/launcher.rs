@@ -2,6 +2,7 @@
 //! finds files, folders and apps. The window is created once and then only shown and hidden,
 //! so it appears instantly; the index and app list live in [`Engine`] for the whole session.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,7 +72,13 @@ struct Engine {
     apps: Arc<Mutex<Vec<apps::App>>>,
     apps_refreshed: Option<Instant>,
     searcher: Searcher,
+    /// Windows' Recent items as usage keys → last opened, and when they were last read.
+    recent: Arc<HashMap<String, u64>>,
+    recent_refreshed: Option<Instant>,
 }
+
+/// Recent items read at most (newest first).
+const MAX_RECENT_ITEMS: usize = 500;
 
 /// The palette window and its engine.
 #[derive(Default)]
@@ -121,8 +128,16 @@ fn start_engine(cx: &mut App, rescan: bool) {
     let searcher = Searcher::new(service.index.clone(), apps_list.clone(), move |r| {
         let _ = results_tx.send_blocking(r);
     });
-    launcher(cx).engine = Some(Engine { index: service, apps: apps_list, apps_refreshed: None, searcher });
+    launcher(cx).engine = Some(Engine {
+        index: service,
+        apps: apps_list,
+        apps_refreshed: None,
+        searcher,
+        recent: Arc::default(),
+        recent_refreshed: None,
+    });
     refresh_apps(cx);
+    refresh_recent(cx);
     cx.spawn(async move |cx| {
         while let Ok(r) = results_rx.recv().await {
             cx.update(|cx| with_palette(cx, |p, _, cx| p.on_results(r, cx)));
@@ -194,6 +209,32 @@ fn refresh_apps(cx: &mut App) {
     .detach();
 }
 
+/// Re-reads Windows' Recent items (at most once a minute) for ranking.
+fn refresh_recent(cx: &mut App) {
+    let Some(engine) = launcher(cx).engine.as_mut() else { return };
+    if engine.recent_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    engine.recent_refreshed = Some(Instant::now());
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let map: HashMap<String, u64> = shell::recent_items(MAX_RECENT_ITEMS).into_iter().map(|(p, t)| (search::file_key(&p), t)).collect();
+        let _ = tx.send_blocking(map);
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(map) = rx.recv().await {
+            cx.update(|cx| {
+                let Some(engine) = launcher(cx).engine.as_mut() else { return };
+                if *engine.recent != map {
+                    engine.recent = Arc::new(map);
+                    with_palette(cx, |p, _, cx| p.search_again(cx));
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 /// The text for the index state.
 fn index_status(cx: &App) -> String {
     let Some(engine) = cx.try_global::<Launcher>().and_then(|l| l.engine.as_ref()) else {
@@ -249,6 +290,7 @@ pub fn show(cx: &mut App) {
     let Some((handle, palette, hwnd)) = ensure_window(cx) else { return };
     launcher(cx).visible = true;
     refresh_apps(cx);
+    refresh_recent(cx);
     let _ = handle.update(cx, |_, window, cx| palette.update(cx, |p, cx| p.on_show(window, cx)));
     let height = palette.read(cx).height();
     palette.update(cx, |p, _| p.shown_height = height);
@@ -258,6 +300,15 @@ pub fn show(cx: &mut App) {
         window.activate_window();
         palette.update(cx, |p, cx| p.focus_input(window, cx));
     });
+    // The first activation makes GPUI apply the window's creation bounds (input-high) in a
+    // task queued just now, hiding the results; put it back afterwards.
+    cx.spawn(async move |cx| {
+        let height = cx.update(|cx| is_visible(cx).then(|| palette.read(cx).shown_height));
+        if let Some(height) = height {
+            win::replace_palette_hwnd(hwnd, WIDTH, height);
+        }
+    })
+    .detach();
 }
 
 pub fn hide(cx: &mut App) {
@@ -493,9 +544,13 @@ impl Palette {
 
     fn search_context(&mut self, cx: &App) -> search::Context {
         let p = cx.global::<Prefs>();
+        let recent = cx.try_global::<Launcher>().and_then(|l| l.engine.as_ref()).map(|e| e.recent.clone()).unwrap_or_default();
+        if self.usage.as_ref().is_some_and(|u| !Arc::ptr_eq(&u.recent, &recent)) {
+            self.usage = None;
+        }
         let usage = self
             .usage
-            .get_or_insert_with(|| Arc::new(search::Usage { launches: p.launches.clone(), picks: p.picks.clone() }))
+            .get_or_insert_with(|| Arc::new(search::Usage { launches: p.launches.clone(), picks: p.picks.clone(), recent }))
             .clone();
         let collections = Arc::new(
             p.collections
@@ -696,7 +751,15 @@ impl Palette {
         cx.notify();
     }
 
-    fn record(&mut self, hit: &Hit, cx: &mut App) {
+    /// Notes a pick at list position `rank` in the local pick log (for measuring ranking).
+    fn log_pick(&self, hit: &Hit, rank: usize) {
+        if !self.recent {
+            search::log_pick(&self.results.query, rank, self.hit_count(), &hit.key(), search::now_secs());
+        }
+    }
+
+    fn record(&mut self, hit: &Hit, rank: usize, cx: &mut App) {
+        self.log_pick(hit, rank);
         let launch = RecentLaunch {
             key: hit.key(),
             name: hit.name.clone(),
@@ -728,6 +791,7 @@ impl Palette {
                     return;
                 }
             };
+            self.log_pick(&hit, i);
             let query = self.results.query.clone();
             cx.update_global::<Prefs, _>(|p, _| {
                 let q = search::pick_query(&query);
@@ -762,7 +826,7 @@ impl Palette {
         match how {
             How::Open if is_dir => {
                 if let Some(p) = hit.path.clone() {
-                    self.record(&hit, cx);
+                    self.record(&hit, i, cx);
                     cx.defer(move |cx| {
                         hide(cx);
                         crate::open_in_tab(Location::Dir(p), None, cx);
@@ -776,7 +840,7 @@ impl Palette {
                     return;
                 };
                 let Some(parent) = p.parent().map(Path::to_path_buf) else { return };
-                self.record(&hit, cx);
+                self.record(&hit, i, cx);
                 cx.defer(move |cx| {
                     hide(cx);
                     crate::open_in_tab(Location::Dir(parent), Some(p), cx);
@@ -821,7 +885,7 @@ impl Palette {
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else { return };
             let _ = this.update(cx, |p, cx| match result {
-                Ok(()) => p.record(&hit, cx),
+                Ok(()) => p.record(&hit, i, cx),
                 Err(e) if e == "Cancelled." => {}
                 Err(e) => {
                     p.message = Some(format!("Couldn't open {}: {e}", hit.name));

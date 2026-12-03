@@ -3226,6 +3226,12 @@ impl Explorer {
         for f in &files {
             self.launch(f.clone());
         }
+        // Opened folders join Windows' Recent items, as in File Explorer (Quickdraw ranks by
+        // them). Files are added when they open.
+        if !dirs.is_empty() {
+            let opened = dirs.clone();
+            std::thread::spawn(move || opened.iter().for_each(|d| win::add_to_recent(d)));
+        }
         if dirs.len() == 1 && files.is_empty() {
             let loc = Location::Dir(dirs[0].clone());
             self.navigate(loc, window, cx);

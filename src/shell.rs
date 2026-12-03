@@ -116,7 +116,7 @@ mod imp {
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -348,6 +348,44 @@ mod imp {
                 e.to_string()
             }
         })
+    }
+
+    /// Files and folders in Windows' Recent items (opened lately, in any app) with when each
+    /// was last opened (seconds since 1970), newest first; at most `limit`. Targets are read
+    /// from the shortcuts without resolving them, so no drive or share is touched. Call off
+    /// the UI thread.
+    pub fn recent_items(limit: usize) -> Vec<(PathBuf, u64)> {
+        let Some(dir) = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(r"Microsoft\Windows\Recent")) else {
+            return Vec::new();
+        };
+        let Ok(list) = std::fs::read_dir(&dir) else { return Vec::new() };
+        let mut links: Vec<(PathBuf, u64)> = list
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                    return None;
+                }
+                let t = e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+                Some((p, t))
+            })
+            .collect();
+        links.sort_by(|a, b| b.1.cmp(&a.1));
+        links.truncate(limit);
+        crate::win::com_init_thread();
+        links
+            .into_iter()
+            .filter_map(|(lnk, t)| unsafe {
+                let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+                let pf: IPersistFile = sl.cast().ok()?;
+                let w = wide(&lnk);
+                pf.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+                let mut buf = [0u16; 1024];
+                sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+                let target = from_wide(&buf);
+                (!target.is_empty()).then(|| (PathBuf::from(target), t))
+            })
+            .collect()
     }
 
     /// Opens a terminal in `dir`: Windows Terminal when installed, else PowerShell, else
@@ -655,6 +693,9 @@ mod imp {
 #[cfg(not(windows))]
 mod imp_fallback {
     use super::*;
+    pub fn recent_items(_: usize) -> Vec<(PathBuf, u64)> {
+        Vec::new()
+    }
     pub fn item_image(_: &Path, _: u32, _: ImageMode) -> Option<Bitmap> {
         None
     }
@@ -696,6 +737,15 @@ pub use imp_fallback::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads this machine's Recent items: `cargo test recent_items_read -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn recent_items_read() {
+        let items = recent_items(500);
+        println!("{} recent items; newest: {:#?}", items.len(), &items[..items.len().min(5)]);
+        assert!(items.windows(2).all(|w| w[0].1 >= w[1].1), "newest first");
+    }
 
     fn record_v2(path: &str, size: u64, filetime: u64) -> Vec<u8> {
         let units: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();

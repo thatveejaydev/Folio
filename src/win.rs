@@ -416,7 +416,17 @@ mod imp {
         if path.symlink_metadata().is_err() {
             return Err("The item no longer exists.".into());
         }
-        shell_execute(None, path, None)
+        shell_execute(None, path, None)?;
+        add_to_recent(path);
+        Ok(())
+    }
+
+    /// Adds a file or folder to Windows' Recent items (as File Explorer does when opening
+    /// one; also what Quickdraw ranks by). Does nothing when the user turned recent items off.
+    pub fn add_to_recent(path: &Path) {
+        com_init_thread();
+        let p = wide(path);
+        unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(p.as_ptr() as *const c_void)) };
     }
 
     /// Opens anything the shell can parse (`shell:AppsFolder\…`, paths). Blocks briefly.
@@ -977,15 +987,32 @@ mod imp {
     /// Places the palette (logical size) horizontally centered, a fifth of the way down the
     /// monitor under the pointer, shows it on top and gives it the keyboard.
     pub fn show_palette_hwnd(hwnd: isize, width: f32, height: f32) {
+        place_palette(hwnd, width, height, true);
+    }
+
+    /// Puts a visible palette back where [`show_palette_hwnd`] placed it. GPUI's first
+    /// `activate_window` applies the bounds the window was created with, a moment later.
+    pub fn replace_palette_hwnd(hwnd: isize, width: f32, height: f32) {
+        place_palette(hwnd, width, height, false);
+    }
+
+    fn place_palette(hwnd: isize, width: f32, height: f32, show: bool) {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let hwnd = HWND(hwnd as *mut c_void);
         unsafe {
+            if !show && !IsWindowVisible(hwnd).as_bool() {
+                return;
+            }
             if let Some((work, scale)) = pointer_monitor() {
                 let w = ((width * scale) as i32).min(work.right - work.left);
                 let h = ((height * scale) as i32).min(work.bottom - work.top);
                 let x = work.left + (work.right - work.left - w) / 2;
                 let y = work.top + (work.bottom - work.top) / 5;
-                let r = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+                let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
+                let r = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
+                if !show {
+                    return;
+                }
                 if std::env::var_os("FOLIO_DEBUG").is_some() {
                     eprintln!("palette: placed at {x},{y} {w}x{h} scale {scale}: {r:?}");
                 }
@@ -1309,6 +1336,7 @@ mod imp_fallback {
     pub fn shell_open(t: &str) -> Result<(), String> {
         open_default(Path::new(t))
     }
+    pub fn add_to_recent(_: &Path) {}
     pub fn run_as_admin(t: &str) -> Result<(), String> {
         open_default(Path::new(t))
     }
@@ -1377,6 +1405,7 @@ mod imp_fallback {
     pub fn show_peek_hwnd(_: isize) {}
     pub fn style_palette_window(_: &gpui_kit::Window) {}
     pub fn show_palette_hwnd(_: isize, _: f32, _: f32) {}
+    pub fn replace_palette_hwnd(_: isize, _: f32, _: f32) {}
     pub fn resize_palette_hwnd(_: isize, _: f32, _: f32, _: f32) {}
     pub fn is_foreground(_: isize) -> bool { false }
     pub fn hide_peek_hwnd(_: isize) {}
