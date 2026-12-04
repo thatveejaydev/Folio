@@ -1760,6 +1760,9 @@ impl Explorer {
             .flex_1()
             .min_w(px(120.))
             .relative()
+            // Keep presses inside the editor (caret moves, selection, its context menu) from reaching the
+            // row/list handlers, which would move focus away and commit the rename on blur.
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(Input::new(&self.rename_input).small())
             .when_some(err, |d, e| {
                 d.child(
