@@ -167,6 +167,22 @@ pub fn open_window(location: Location, select: Option<PathBuf>, cx: &mut App) {
     }
 }
 
+/// Opens a window at `bounds` holding a tab torn off another window.
+pub fn open_window_with_tab(tab: explorer::ClosedTab, bounds: Bounds<Pixels>, cx: &mut App) {
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..window_options(cx) };
+    let location = tab.location.clone();
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| {
+            let mut e = explorer::Explorer::new(location, None, window, cx);
+            e.adopt_tab(tab, window, cx);
+            e
+        })
+    }) {
+        Ok((handle, entity)) => register_explorer(handle, &entity, cx),
+        Err(e) => eprintln!("failed to open window: {e}"),
+    }
+}
+
 /// Opens `location` in a new tab of the most recent Explorer window (brought forward), or in
 /// a new window if none is open.
 pub fn open_in_tab(location: Location, select: Option<PathBuf>, cx: &mut App) {

@@ -1031,6 +1031,9 @@ pub struct Explorer {
     hint_next: Option<DropHint>,
     hint_cache: Option<(PathBuf, (bool, bool, bool), Result<Kind, String>)>,
     pub resizing: Option<Resize>,
+    /// Tab being dragged (set by drag moves, cleared on every press), so a release outside
+    /// the window can tear it off into a new window.
+    pub tab_drag: Option<usize>,
     /// Move keyboard focus into the dialog on the next render (dialogs opened from the ticker).
     pub focus_dialog: bool,
     pub list_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1283,6 +1286,7 @@ impl Explorer {
             hint_next: None,
             hint_cache: None,
             resizing: None,
+            tab_drag: None,
             focus_dialog: false,
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             name_end: Cell::new(400.),
@@ -2627,12 +2631,19 @@ impl Explorer {
             self.request_close(window, cx);
             return;
         }
-        let snapshot = self.snapshot_tab(&self.tabs[ix]);
-        let tab = self.tabs.remove(ix);
+        let snapshot = self.remove_tab(ix, window, cx);
         self.closed_tabs.push(snapshot);
         if self.closed_tabs.len() > 20 {
             self.closed_tabs.remove(0);
         }
+        let title = self.tab().location.title();
+        self.announce(format!("Closed tab. {title} is active. Ctrl+Shift+T reopens it."));
+    }
+
+    /// Removes tab `ix` (never the last one) and returns a snapshot of it.
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> ClosedTab {
+        let snapshot = self.snapshot_tab(&self.tabs[ix]);
+        let tab = self.tabs.remove(ix);
         tab.cancel.store(true, Ordering::Relaxed);
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -2642,10 +2653,37 @@ impl Explorer {
         self.sync_watches();
         let filter = self.tab().filter.clone();
         self.set_filter_text(&filter, window, cx);
-        let title = self.tab().location.title();
-        self.announce(format!("Closed tab. {title} is active. Ctrl+Shift+T reopens it."));
         self.save_session(cx);
         cx.notify();
+        snapshot
+    }
+
+    /// Moves tab `ix` into a new window placed under the pointer (`position` is where the drag
+    /// was released, relative to this window). The only tab of a window stays put.
+    pub fn tear_off_tab(&mut self, ix: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() || self.tabs.len() == 1 {
+            return;
+        }
+        let snapshot = self.remove_tab(ix, window, cx);
+        self.announce(format!("Moved {} to a new window", snapshot.location.title()));
+        let here = window.bounds();
+        let size = if window.is_maximized() { size(px(1200.), px(780.)) } else { here.size };
+        // Keep the tab roughly under the pointer: it sits near the new window's top-left.
+        let origin = here.origin + position - point(px(120.), px(16.));
+        let bounds = Bounds::new(origin, size);
+        cx.defer(move |cx| crate::open_window_with_tab(snapshot, bounds, cx));
+    }
+
+    /// Replaces this (new) window's only tab with a torn-off one, keeping its history,
+    /// filter, selection and scroll.
+    pub fn adopt_tab(&mut self, c: ClosedTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_closed(c, 0, window, cx);
+        for t in self.tabs.drain(1..) {
+            t.cancel.store(true, Ordering::Relaxed);
+        }
+        self.active = 0;
+        self.sync_watches();
+        self.save_session(cx);
     }
 
     pub fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {

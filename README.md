@@ -97,7 +97,7 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 
 **Navigation**
 - Tabs: Ctrl+T (opens the current folder, Home, This PC or a chosen folder — View menu), Ctrl+W / middle-click,
-  Ctrl+1…8 and Ctrl+9 (last), Ctrl+Tab, drag to reorder, right-click for Duplicate (Ctrl+Shift+K) / Close
+  Ctrl+1…8 and Ctrl+9 (last), Ctrl+Tab, drag to reorder (or out of the window to move the tab into a new window), right-click for Duplicate (Ctrl+Shift+K) / Close
   others / Close tabs to the right. Ctrl+Shift+T reopens a closed tab with its history, filter, selection and
   scroll. Middle-click a folder (list, sidebar, breadcrumb) to open it in a background tab.
 - All tabs (folders, This PC, Recycle Bin, servers, searches), their order and the active tab are restored on the

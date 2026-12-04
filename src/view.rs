@@ -504,7 +504,7 @@ impl Explorer {
 
     // ---- title bar & tabs -------------------------------------------------------------------
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (active_bg, hover_bg, fg, muted, ring, drop_bg) =
             (theme.tab_active, theme.list_hover, theme.foreground, theme.muted_foreground, theme.ring, theme.drop_target);
@@ -564,7 +564,7 @@ impl Explorer {
                     .text_color(if is_active { fg } else { muted })
                     .when(is_active, |d| d.bg(active_bg))
                     .when(!is_active, |d| d.hover(move |d| d.bg(hover_bg)))
-                    .tooltip(tip(format!("{full}{shortcut}\nDrag to reorder · middle-click to close · right-click for more")))
+                    .tooltip(tip(format!("{full}{shortcut}\nDrag to reorder or out to a new window · middle-click to close · right-click for more")))
                     // Stop the title bar from treating clicks on a tab as a window drag.
                     // Occlude the title bar's drag region below; otherwise Windows treats the
                     // press as a caption click and swallows the release, so clicks never fire.
@@ -609,6 +609,7 @@ impl Explorer {
             }));
 
         h_flex()
+            .relative()
             .h_full()
             // The title bar's container doesn't shrink below its content's min width, so a zero
             // preferred width keeps the tabs from pushing it out of the window; flex_1 then
@@ -636,6 +637,11 @@ impl Explorer {
                 .mb(px(1.))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
             )
+            // Windows hit-tests the top ~8px of a restored window as the resize edge, which
+            // overlaps the tabs. A press there starts the OS resize loop, which swallows the
+            // release, so the tab under it would pick up the press and start a drag on the next
+            // mouse move. An empty occluding strip keeps those presses away from the tabs.
+            .when(!window.is_maximized(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(9.)).occlude()))
     }
 
     // ---- toolbar ------------------------------------------------------------------------------
@@ -757,7 +763,23 @@ impl Explorer {
                     );
                 }
             }
-            row.into_any_element()
+            // Like Explorer, keep a strip of empty bar after the crumbs so a long path still
+            // leaves somewhere to click to type or copy it.
+            h_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .child(row)
+                .child(
+                    div()
+                        .id("address-edit-area")
+                        .flex_shrink_0()
+                        .w(px(48.))
+                        .h_full()
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| this.edit_path(&EditPath, window, cx))),
+                )
+                .into_any_element()
         };
 
         let completions = (self.editing_path && !self.completions.is_empty()).then(|| {
@@ -2109,7 +2131,7 @@ impl Explorer {
         } else if count == 0 {
             div()
                 .when(!tab.loading || matches!(tab.location, Location::Search { .. }), |d| {
-                    d.p_6().text_sm().text_color(muted).whitespace_normal().child(self.empty_text())
+                    d.w_full().p_6().text_center().text_sm().text_color(muted).whitespace_normal().child(self.empty_text())
                 })
                 .into_any_element()
         } else {
@@ -4101,6 +4123,23 @@ impl Render for Explorer {
                     this.drag_out(paths, window, cx);
                 }
             }))
+            // Tab tear-off: releasing a dragged tab outside the window opens it in a new one.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.tab_drag = None))
+            .on_drag_move::<DraggedTab>(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, _, cx| this.tab_drag = Some(ev.drag(cx).ix)))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    let p = ev.position;
+                    let size = window.viewport_size();
+                    let outside = p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height;
+                    if let Some(ix) = this.tab_drag.take()
+                        && outside
+                        && cx.has_active_drag()
+                    {
+                        this.tear_off_tab(ix, p, window, cx);
+                    }
+                }),
+            )
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.commit_drop_hint(cx)))
             .on_drag_move::<DraggedFolder>(cx.listener(|this, _: &DragMoveEvent<DraggedFolder>, _, cx| this.commit_drop_hint(cx)));
 
@@ -4113,7 +4152,7 @@ impl Render for Explorer {
             self.render_list(window, cx).into_any_element()
         };
         // No title bar bottom border: it would draw a line between the active tab and the toolbar.
-        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tabs(cx)))
+        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tabs(window, cx)))
             .child(self.render_toolbar(cx))
             .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
             .when(!is_settings, |d| d.child(self.render_banners(cx)))
