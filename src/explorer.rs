@@ -1,7 +1,7 @@
 //! Explorer window state and behaviour: tabs, history, selection, async listing, live
 //! updates, file operations, menus and dialogs. Rendering lives in `view.rs`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,7 +27,7 @@ actions!(
         ExtendPrev, SelectFirst, SelectLast, ExtendFirst, ExtendLast, PageDown, PageUp, ExtendPageDown,
         ExtendPageUp, SelectAll, ClearSelection, Rename, Delete, DeletePermanently, Copy, Cut, CopyPath,
         Properties, ContextMenu, CompletionNext, CompletionPrev, AcceptCompletion, CancelEdit, ClearFilter,
-        CancelRename, MenuNext, MenuPrev, MenuConfirm, MenuClose, DialogCancel, Undo, ReopenClosedTab, ShowHistory,
+        CancelRename, MenuNext, MenuPrev, MenuConfirm, MenuClose, MenuOpenSub, MenuCloseSub, DialogCancel, Undo, ReopenClosedTab, ShowHistory,
         SelectLeft, SelectRight, ExtendLeft, ExtendRight, CursorNext, CursorPrev, CursorLeft, CursorRight, CursorFirst,
         CursorLast, CursorPageDown, CursorPageUp, ToggleCursorSelection, ViewLarger, ViewSmaller, ViewDetails, ViewList,
         ViewSmallIcons, ViewMediumIcons, ViewLargeIcons, ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4,
@@ -423,6 +423,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", MenuConfirm, Some("Menu")),
         KeyBinding::new("space", MenuConfirm, Some("Menu")),
         KeyBinding::new("escape", MenuClose, Some("Menu")),
+        KeyBinding::new("right", MenuOpenSub, Some("Menu")),
+        KeyBinding::new("left", MenuCloseSub, Some("Menu")),
         KeyBinding::new("escape", DialogCancel, Some("Dialog")),
     ]);
 }
@@ -632,6 +634,7 @@ enum Step {
     PageUp,
 }
 
+#[derive(Clone)]
 pub enum MenuItem {
     Action {
         label: String,
@@ -650,6 +653,33 @@ pub enum MenuItem {
     Separator,
     /// A small label above a group (not selectable).
     Heading(&'static str),
+    /// Opens `items` beside the menu (hover, click, Right or Enter).
+    Submenu { label: String, icon: Option<&'static str>, items: Vec<MenuItem> },
+    /// One square of a grid (consecutive cells share a row that wraps): a colour swatch or an icon.
+    Cell {
+        label: String,
+        /// A swatch of this colour; with neither this nor `icon`, a "none" mark.
+        swatch: Option<Hsla>,
+        icon: Option<&'static str>,
+        tint: Option<Hsla>,
+        selected: bool,
+        handler: Handler,
+    },
+}
+
+pub fn submenu(label: impl Into<String>, icon: &'static str, items: Vec<MenuItem>) -> MenuItem {
+    MenuItem::Submenu { label: label.into(), icon: Some(icon), items }
+}
+
+pub fn cell(
+    label: impl Into<String>,
+    swatch: Option<Hsla>,
+    icon: Option<&'static str>,
+    tint: Option<Hsla>,
+    selected: bool,
+    handler: impl Fn(&mut Explorer, &mut Window, &mut Context<Explorer>) + 'static,
+) -> MenuItem {
+    MenuItem::Cell { label: label.into(), swatch, icon, tint, selected, handler: Rc::new(handler) }
 }
 
 pub fn item(label: impl Into<String>, handler: impl Fn(&mut Explorer, &mut Window, &mut Context<Explorer>) + 'static) -> MenuItem {
@@ -710,7 +740,15 @@ impl MenuItem {
         self
     }
     pub fn is_enabled(&self) -> bool {
-        matches!(self, MenuItem::Action { enabled: true, .. })
+        matches!(self, MenuItem::Action { enabled: true, .. } | MenuItem::Submenu { .. } | MenuItem::Cell { .. })
+    }
+
+    /// What a screen reader hears when the item is highlighted.
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } | MenuItem::Cell { label, .. } => Some(label),
+            _ => None,
+        }
     }
 }
 
@@ -721,6 +759,17 @@ pub struct Menu {
     pub highlighted: Option<usize>,
     /// Scroll beyond this height (always within the window).
     pub max_height: Option<Pixels>,
+    /// The open submenu.
+    pub sub: Option<SubMenu>,
+}
+
+pub struct SubMenu {
+    /// The parent item it belongs to.
+    pub parent: usize,
+    pub items: Vec<MenuItem>,
+    pub highlighted: Option<usize>,
+    /// Keyboard steps go to the submenu (opened with Right or Enter) rather than the menu.
+    pub keyboard: bool,
 }
 
 pub struct PropsInfo {
@@ -739,6 +788,10 @@ pub enum Modal {
         title: String,
         message: String,
         confirm: String,
+        /// Label of the button that dismisses the dialog ("Cancel").
+        cancel: String,
+        /// A caption under the title, such as the location it's about.
+        detail: Option<String>,
         danger: bool,
         on_confirm: Handler,
     },
@@ -946,6 +999,10 @@ pub struct Explorer {
     pub menu_focus: FocusHandle,
     /// Scroll position of the open menu (long ones scroll; the keyboard keeps its item in view).
     pub menu_scroll: ScrollHandle,
+    /// Where each submenu row of the open menu was drawn (the submenu opens beside it).
+    pub submenu_rows: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Where the open submenu was drawn (clicks there don't close the menu).
+    pub submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub dialog_focus: FocusHandle,
     pub path_input: Entity<InputState>,
     pub editing_path: bool,
@@ -1197,6 +1254,8 @@ impl Explorer {
             list_focus,
             menu_focus: cx.focus_handle(),
             menu_scroll: ScrollHandle::new(),
+            submenu_rows: Rc::default(),
+            submenu_bounds: Rc::default(),
             dialog_focus: cx.focus_handle(),
             path_input,
             editing_path: false,
@@ -1378,9 +1437,15 @@ impl Explorer {
         self.open_modal(
             Modal::Confirm {
                 title: "Operations are still running".into(),
+                cancel: "Keep open".into(),
+                detail: None,
                 message: format!(
-                    "{running} file operation{} still running in this window. Closing cancels {}; items already finished stay where they are.",
+                    "{running} file operation{} still running in this window{}. Closing cancels {}; items already finished stay where they are.",
                     if running == 1 { " is" } else { "s are" },
+                    match self.ops.as_slice() {
+                        [e] => format!(" ({}, {}%)", e.op.label(), (e.status.fraction() * 100.0) as u32),
+                        _ => String::new(),
+                    },
                     if running == 1 { "it" } else { "them" }
                 ),
                 confirm: "Cancel and close".into(),
@@ -3472,7 +3537,7 @@ impl Explorer {
             }
         });
         self.open_modal(
-            Modal::Confirm { title: "Delete permanently?".into(), message, confirm: "Delete permanently".into(), danger: true, on_confirm },
+            Modal::Confirm { title: "Delete permanently?".into(), message, confirm: "Delete permanently".into(), cancel: "Cancel".into(), detail: None, danger: true, on_confirm },
             window,
             cx,
         );
@@ -5085,6 +5150,7 @@ impl Explorer {
                 },
                 if n == 1 { "it" } else { "them" },
             );
+            let detail = not.first().and_then(|p| p.parent()).map(|p| p.display().to_string());
             let on_confirm: Handler = Rc::new(move |this: &mut Explorer, _w: &mut Window, cx: &mut Context<Explorer>| {
                 if !recyclable.is_empty() {
                     this.start_op(Kind::Recycle, recyclable.clone(), None, cx);
@@ -5094,6 +5160,8 @@ impl Explorer {
             self.open_modal(
                 Modal::Confirm {
                     title: "No Recycle Bin here".into(),
+                    cancel: "Cancel".into(),
+                    detail,
                     message,
                     confirm: "Delete permanently".into(),
                     danger: true,
@@ -5129,7 +5197,7 @@ impl Explorer {
             this.start_op(Kind::DeletePermanently, paths.clone(), None, cx);
         });
         self.open_modal(
-            Modal::Confirm { title: "Delete permanently?".into(), message, confirm: "Delete permanently".into(), danger: true, on_confirm },
+            Modal::Confirm { title: "Delete permanently?".into(), message, confirm: "Delete permanently".into(), cancel: "Cancel".into(), detail: None, danger: true, on_confirm },
             window,
             cx,
         );
@@ -5566,7 +5634,8 @@ impl Explorer {
     pub fn open_menu(&mut self, label: &str, position: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut Context<Self>) {
         let highlighted = items.iter().position(MenuItem::is_enabled);
         self.menu_anchor = position;
-        self.menu = Some(Menu { label: label.into(), position, items, highlighted, max_height: None });
+        self.submenu_rows.borrow_mut().clear();
+        self.menu = Some(Menu { label: label.into(), position, items, highlighted, max_height: None, sub: None });
         self.menu_scroll.set_offset(point(px(0.), px(0.)));
         window.focus(&self.menu_focus, cx);
         self.announce(format!("{label} menu"));
@@ -5581,11 +5650,33 @@ impl Explorer {
     }
 
     pub fn menu_close(&mut self, _: &MenuClose, window: &mut Window, cx: &mut Context<Self>) {
+        // Escape leaves a submenu first, like Windows.
+        if self.menu.as_mut().and_then(|m| m.sub.take()).is_some() {
+            cx.notify();
+            return;
+        }
         self.close_menu(window, cx);
     }
 
     fn menu_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(menu) = &mut self.menu else { return };
+        if let Some(sub) = menu.sub.as_mut().filter(|s| s.keyboard) {
+            let n = sub.items.len();
+            let mut i = sub.highlighted.unwrap_or(if forward { n.saturating_sub(1) } else { 0 });
+            for _ in 0..n {
+                i = if forward { (i + 1) % n } else { (i + n - 1) % n };
+                if sub.items[i].is_enabled() {
+                    sub.highlighted = Some(i);
+                    if let Some(label) = sub.items[i].label() {
+                        self.announcement = label.to_string();
+                    }
+                    break;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        menu.sub = None;
         let n = menu.items.len();
         if n == 0 {
             return;
@@ -5596,8 +5687,8 @@ impl Explorer {
             if menu.items[i].is_enabled() {
                 menu.highlighted = Some(i);
                 self.menu_scroll.scroll_to_item(i);
-                if let MenuItem::Action { label, .. } = &menu.items[i] {
-                    self.announcement = label.clone();
+                if let Some(label) = menu.items[i].label() {
+                    self.announcement = label.to_string();
                 }
                 break;
             }
@@ -5615,7 +5706,11 @@ impl Explorer {
 
     pub fn menu_activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let handler = match self.menu.as_ref().and_then(|m| m.items.get(ix)) {
-            Some(MenuItem::Action { enabled: true, handler, .. }) => handler.clone(),
+            Some(MenuItem::Action { enabled: true, handler, .. } | MenuItem::Cell { handler, .. }) => handler.clone(),
+            Some(MenuItem::Submenu { .. }) => {
+                self.open_submenu(ix, true, cx);
+                return;
+            }
             _ => return,
         };
         self.close_menu(window, cx);
@@ -5623,8 +5718,57 @@ impl Explorer {
         cx.notify();
     }
 
-    pub fn menu_confirm(&mut self, _: &MenuConfirm, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs an item of the open submenu.
+    pub fn submenu_activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let handler = match self.menu.as_ref().and_then(|m| m.sub.as_ref()).and_then(|s| s.items.get(ix)) {
+            Some(MenuItem::Action { enabled: true, handler, .. } | MenuItem::Cell { handler, .. }) => handler.clone(),
+            _ => return,
+        };
+        self.close_menu(window, cx);
+        handler(self, window, cx);
+        cx.notify();
+    }
+
+    /// Opens the submenu of item `parent` (`keyboard`: and moves the keyboard into it).
+    pub fn open_submenu(&mut self, parent: usize, keyboard: bool, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.menu else { return };
+        let Some(MenuItem::Submenu { items, label, .. }) = menu.items.get(parent) else { return };
+        if menu.sub.as_ref().is_some_and(|s| s.parent == parent) {
+            if let Some(sub) = &mut menu.sub {
+                if keyboard && !sub.keyboard {
+                    sub.keyboard = true;
+                    sub.highlighted = sub.items.iter().position(MenuItem::is_enabled);
+                }
+            }
+        } else {
+            let items = items.iter().map(MenuItem::clone).collect::<Vec<_>>();
+            let highlighted = if keyboard { items.iter().position(MenuItem::is_enabled) } else { None };
+            self.announcement = format!("{label} submenu");
+            menu.sub = Some(SubMenu { parent, items, highlighted, keyboard });
+        }
+        menu.highlighted = Some(parent);
+        cx.notify();
+    }
+
+    pub fn menu_open_sub(&mut self, _: &MenuOpenSub, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.menu.as_ref().and_then(|m| m.highlighted) {
+            self.open_submenu(ix, true, cx);
+        }
+    }
+
+    pub fn menu_close_sub(&mut self, _: &MenuCloseSub, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.menu {
+            if menu.sub.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn menu_confirm(&mut self, _: &MenuConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.as_ref() else { return };
+        if let Some(ix) = menu.sub.as_ref().filter(|s| s.keyboard).and_then(|s| s.highlighted) {
+            self.submenu_activate(ix, window, cx);
+        } else if let Some(ix) = menu.highlighted {
             self.menu_activate(ix, window, cx);
         }
     }
@@ -5695,6 +5839,7 @@ impl Explorer {
             item("Delete permanently…", |this: &mut Explorer, w, cx| this.delete_permanently(&DeletePermanently, w, cx))
                 .key("Shift+Del")
                 .enabled(any_real)
+                .icon("icons/trash-2.svg")
                 .danger(),
         );
         items.push(MenuItem::Separator);
@@ -5726,16 +5871,18 @@ impl Explorer {
             ];
         }
         let clip = win::clipboard_has_files();
-        let mut items = self.view_modes_menu(cx);
-        items.push(MenuItem::Separator);
-        items.extend(self.sort_menu(cx));
-        items.push(MenuItem::Separator);
+        // Like Explorer's: View and Sort by open beside the menu instead of listing every choice.
+        let mut items = vec![
+            submenu("View", "icons/layout-grid.svg", self.view_modes_menu(cx)),
+            submenu("Sort by", "icons/arrow-up-down.svg", self.sort_menu(cx)),
+            item("Refresh", |this: &mut Explorer, w, cx| this.refresh(&Refresh, w, cx)).key("F5").icon("icons/refresh-cw.svg"),
+            MenuItem::Separator,
+        ];
         items.extend(self.new_menu());
         items.push(MenuItem::Separator);
-        items.push(item("Paste", |this: &mut Explorer, w, cx| this.paste(&Paste, w, cx)).key("Ctrl+V").enabled(has_dir && clip));
+        items.push(item("Paste", |this: &mut Explorer, w, cx| this.paste(&Paste, w, cx)).key("Ctrl+V").enabled(has_dir && clip).icon("icons/clipboard-paste.svg"));
         items.push(item("Paste shortcut", |this: &mut Explorer, _, cx| this.paste_shortcut(cx)).enabled(has_dir && clip));
         items.push(item("Select all", |this: &mut Explorer, w, cx| this.select_all(&SelectAll, w, cx)).key("Ctrl+A"));
-        items.push(item("Refresh", |this: &mut Explorer, w, cx| this.refresh(&Refresh, w, cx)).key("F5"));
         items.push(MenuItem::Separator);
         items.push(
             item("Copy folder path", |this: &mut Explorer, _, cx| {
@@ -5744,24 +5891,31 @@ impl Explorer {
                     this.announce("Copied folder path");
                 }
             })
-            .enabled(has_dir),
+            .enabled(has_dir)
+            .icon("icons/link.svg"),
         );
         if let Some(d) = dir {
             let p = d.clone();
-            items.push(item("Add this folder to collection…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![(p.clone(), false)], w, cx)));
+            items.push(item("Add this folder to collection…", move |this: &mut Explorer, w, cx| this.open_add_picker(vec![(p.clone(), false)], w, cx)).icon("icons/layers.svg"));
             let p = d.clone();
             let excluded = cx.global::<Prefs>().index_excludes.iter().any(|x| fs::same_path_lexical(x, &p));
-            items.push(item(if excluded { "Include in Quickdraw again" } else { "Exclude from Quickdraw" }, move |this: &mut Explorer, _, cx| {
-                this.toggle_search_exclude(p.clone(), cx)
-            }));
+            items.push(
+                item(if excluded { "Include in Quickdraw again" } else { "Exclude from Quickdraw" }, move |this: &mut Explorer, _, cx| {
+                    this.toggle_search_exclude(p.clone(), cx)
+                })
+                .icon(if excluded { "icons/search.svg" } else { "icons/search-x.svg" }),
+            );
             let p = d.clone();
-            items.push(item("Open in Terminal", move |this: &mut Explorer, _, _| this.open_terminal(p.clone())));
+            items.push(item("Open in Terminal", move |this: &mut Explorer, _, _| this.open_terminal(p.clone())).icon("icons/square-terminal.svg"));
             let p = d.clone();
-            items.push(item("Open in Windows Explorer", move |_: &mut Explorer, _, _| win::open_in_explorer(&p)));
+            items.push(item("Open in Windows Explorer", move |_: &mut Explorer, _, _| win::open_in_explorer(&p)).icon("icons/folder-search.svg"));
             let pos = self.cursor_menu_position();
-            items.push(item("Show more options (Windows menu)", move |this: &mut Explorer, w, cx| this.shell_menu_at(pos, false, w, cx)));
+            items.push(
+                item("Show more options", move |this: &mut Explorer, w, cx| this.shell_menu_at(pos, false, w, cx)).key("Shift+Right-click").icon("icons/ellipsis.svg"),
+            );
+            items.push(MenuItem::Separator);
             let p = d.clone();
-            items.push(item("Folder properties", move |this: &mut Explorer, w, cx| this.show_properties(vec![p.clone()], w, cx)));
+            items.push(item("Folder properties", move |this: &mut Explorer, w, cx| this.show_properties(vec![p.clone()], w, cx)).icon("icons/info.svg"));
         }
         items
     }
@@ -5769,16 +5923,16 @@ impl Explorer {
     pub fn sort_menu(&self, _cx: &App) -> Vec<MenuItem> {
         let p = self.tab();
         let mut items: Vec<MenuItem> = [
-            ("Sort by name", SortKey::Name),
-            ("Sort by date modified", SortKey::Modified),
-            ("Sort by type", SortKey::Kind),
-            ("Sort by size", SortKey::Size),
+            ("Name", SortKey::Name),
+            ("Date modified", SortKey::Modified),
+            ("Type", SortKey::Kind),
+            ("Size", SortKey::Size),
         ]
         .into_iter()
         .map(|(label, key)| item(label, move |this: &mut Explorer, _, cx| this.set_sort(key, cx)).checked(p.sort == key))
         .collect();
         if matches!(self.tab().location, Location::Search { .. } | Location::RecycleBin) {
-            let label = if self.tab().location == Location::RecycleBin { "Sort by original location" } else { "Sort by folder" };
+            let label = if self.tab().location == Location::RecycleBin { "Original location" } else { "Folder" };
             items.push(item(label, |this: &mut Explorer, _, cx| this.set_sort(SortKey::Folder, cx)).checked(p.sort == SortKey::Folder));
         }
         items.push(MenuItem::Separator);
@@ -5808,8 +5962,8 @@ impl Explorer {
     pub fn new_menu(&self) -> Vec<MenuItem> {
         let has_dir = self.tab().location.dir().is_some();
         vec![
-            item("New folder", |this: &mut Explorer, w, cx| this.new_folder(&NewFolder, w, cx)).key("Ctrl+Shift+N").enabled(has_dir),
-            item("New text document", |this: &mut Explorer, w, cx| this.new_text_file(w, cx)).enabled(has_dir),
+            item("New folder", |this: &mut Explorer, w, cx| this.new_folder(&NewFolder, w, cx)).key("Ctrl+Shift+N").enabled(has_dir).icon("icons/folder-plus.svg"),
+            item("New text document", |this: &mut Explorer, w, cx| this.new_text_file(w, cx)).enabled(has_dir).icon("icons/file-plus.svg"),
         ]
     }
 
@@ -6357,31 +6511,25 @@ impl Explorer {
         self.folder_available.get(p) == Some(&false)
     }
 
-    /// Colour and icon choices for a collection.
+    /// Colour and icon choices for a collection: a row of swatches and a grid of icons.
     pub fn collection_look_menu(&self, id: u64, cx: &App) -> Vec<MenuItem> {
         let Some(w) = cx.global::<Prefs>().collection(id) else { return Vec::new() };
         let mut items = vec![MenuItem::Heading("Colour")];
-        items.push(item("No colour", move |this: &mut Explorer, _, cx| this.set_collection_look(id, Some(None), None, cx)).checked(w.rgb().is_none()));
+        items.push(cell("No colour", None, None, None, w.rgb().is_none(), move |this: &mut Explorer, _, cx| this.set_collection_look(id, Some(None), None, cx)));
         for (name, c) in crate::prefs::COLLECTION_COLORS {
             let chosen = w.color.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(name));
-            items.push(
-                item(name, move |this: &mut Explorer, _, cx| this.set_collection_look(id, Some(Some(name.to_string())), None, cx))
-                    .icon("icons/circle.svg")
-                    .tint(Some(rgb(c).into()))
-                    .checked(chosen),
-            );
+            items.push(cell(name, Some(rgb(c).into()), None, None, chosen, move |this: &mut Explorer, _, cx| {
+                this.set_collection_look(id, Some(Some(name.to_string())), None, cx)
+            }));
         }
         items.push(MenuItem::Separator);
         items.push(MenuItem::Heading("Icon"));
         let current = w.icon_path();
         let tint = Self::collection_tint(w);
         for (name, path, label) in crate::prefs::COLLECTION_ICONS {
-            items.push(
-                item(label, move |this: &mut Explorer, _, cx| this.set_collection_look(id, None, Some(Some(name.to_string())), cx))
-                    .icon(path)
-                    .tint(tint)
-                    .checked(path == current),
-            );
+            items.push(cell(label, None, Some(path), tint, path == current, move |this: &mut Explorer, _, cx| {
+                this.set_collection_look(id, None, Some(Some(name.to_string())), cx)
+            }));
         }
         items
     }
@@ -6389,10 +6537,6 @@ impl Explorer {
     pub fn open_collection_look_menu(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.collection_look_menu(id, cx);
         self.open_menu("Collection colour and icon", position, items, window, cx);
-        // 45 entries: a short scrolling list rather than one the height of the window.
-        if let Some(m) = &mut self.menu {
-            m.max_height = Some(px(420.));
-        }
     }
 
     pub fn set_collection_look(&mut self, id: u64, color: Option<Option<String>>, icon: Option<Option<String>>, cx: &mut Context<Self>) {
@@ -6483,7 +6627,7 @@ impl Explorer {
         ];
         if self.prefs(cx).collections.len() > 1 {
             items.push(MenuItem::Separator);
-            items.push(item("Delete…", move |this: &mut Explorer, w, cx| this.confirm_delete_collection(id, w, cx)).icon("icons/trash.svg"));
+            items.push(item("Delete…", move |this: &mut Explorer, w, cx| this.confirm_delete_collection(id, w, cx)).icon("icons/trash.svg").danger());
         }
         items
     }
@@ -6636,6 +6780,8 @@ impl Explorer {
         self.open_modal(
             Modal::Confirm {
                 title: format!("Delete collection “{name}”?"),
+                cancel: "Cancel".into(),
+                detail: None,
                 message: format!(
                     "Its {} will no longer be listed in it. The files and folders themselves aren't changed, and other collections keep theirs.",
                     items_text(n)
@@ -6856,11 +7002,10 @@ impl Explorer {
                         let is_dir = md.is_dir();
                         rows.push(("Type".into(), fs::kind_for(&title, is_dir)));
                         rows.push(("Location".into(), path.parent().map(|p| p.display().to_string()).unwrap_or_default()));
-                        rows.push(("Full path".into(), path.display().to_string()));
                         if is_dir {
                             needs_stats = true;
                         } else {
-                            rows.push(("Size".into(), format!("{} ({} bytes)", fs::format_size(md.len()), md.len())));
+                            rows.push(("Size".into(), fs::size_with_bytes(md.len())));
                         }
                         let t = |r: std::io::Result<std::time::SystemTime>| r.map(fs::format_time).unwrap_or_else(|_| "—".into());
                         rows.push(("Created".into(), t(md.created())));

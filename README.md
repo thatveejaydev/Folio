@@ -52,10 +52,11 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 - Cut / Copy / Paste (Ctrl+X / C / V) use the Windows file clipboard (CF_HDROP + Preferred DropEffect), so
   copying or cutting works both ways with Windows Explorer. Cut items are dimmed; a completed cut-paste clears
   the clipboard.
-- Copy / move run in the background with a progress bar (bytes, current file) and Cancel; progress is announced
-  in 25% steps. Same-drive moves are instant renames (no size pre-scan).
+- Copy / move run in the background with a progress bar (percentage, bytes, current file, estimated time left)
+  and Cancel; progress is announced in 25% steps. Same-drive moves are instant renames (no size pre-scan).
 - Name collisions ask **Replace / Keep both / Skip** (optionally for all remaining) — for top-level items and
-  for every file inside merged folders. Copying into the same folder makes "name - Copy". Moving a folder into
+  for every file inside merged folders. The dialog compares both sides (type icon, size, modified date, which
+  is newer or larger); Keep both is the default. Copying into the same folder makes "name - Copy". Moving a folder into
   itself or a subfolder is refused.
 - Transfer safety: copies go to a hidden staging file next to the target and are published with one rename,
   so a cancelled or failed copy never damages an existing file and a file that appears meanwhile is never
@@ -200,6 +201,12 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   named separately, since their contents aren't measured there).
 
 **Shell integration**
+- Right-clicking empty space (or the ⋯ button) groups View › and Sort by › into submenus, like Explorer
+  (hover, click, Right or Enter opens one; Left or Escape closes it). Tooltips stay hidden while a menu or
+  dialog is open.
+- Dialogs follow Windows 11's: title, a sentence or two, and a footer with one accent default button.
+  Destructive confirmations (delete permanently, delete collection, closing with operations running) make the
+  safe choice the default.
 - Windows' own context menu (Send to, 7-Zip and other extensions): Shift+right-click, Ctrl+Shift+F10, or
   "Show more options". New > Text document, Paste shortcut (real .lnk, never overwriting), Open in Terminal
   (Windows Terminal, else PowerShell, else cmd).
@@ -252,8 +259,9 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   and edits any collection's items (Add folder… / Add file…). Deleting asks first and only forgets the list
   (files and folders aren't touched); the last collection can't be deleted. Names are trimmed, up to 60
   characters, and unique ignoring case.
-- Each collection can have a colour and an icon ("Colour and icon…" in its menu, or the palette button in
-  Settings → Collections), shown on its sidebar heading, in pickers and in Quickdraw.
+- Each collection can have a colour and an icon ("Colour and icon…" in its menu — a row of swatches and a grid
+  of icons — or the palette button in Settings → Collections), shown on its sidebar heading, in pickers and in
+  Quickdraw.
 - Items on unplugged drives or unreachable shares are kept. Local collection items are checked on a worker
   thread (when the lists change and when drives come or go) and missing ones are dimmed ("Not available");
   drawing never touches the disk, and shares aren't checked. Pinned folders from older versions become the

@@ -412,7 +412,7 @@ impl Explorer {
             .flex_shrink_0()
             .px_2()
             .when(!enabled, |d| d.opacity(0.4))
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
+            .tooltip(crate::view::tip(label.clone()))
             .child(icon(icon_path).small())
             .when(enabled, |d| d.on_click(cx.listener(move |this, _, w, cx| on(this, w, cx))))
     }

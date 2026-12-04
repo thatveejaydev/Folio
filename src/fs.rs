@@ -234,6 +234,22 @@ pub fn format_time(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(t).format("%m/%d/%Y %I:%M %p").to_string()
 }
 
+/// "1.20 MB (1,258,291 bytes)", or just "29 bytes" when the exact count adds nothing.
+pub fn size_with_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format_size(bytes);
+    }
+    let digits = bytes.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    format!("{} ({grouped} bytes)", format_size(bytes))
+}
+
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {

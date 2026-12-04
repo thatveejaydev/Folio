@@ -25,9 +25,112 @@ fn icon(path: &'static str) -> Icon {
     Icon::new(IconName::File).path(path)
 }
 
-fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub(crate) fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |window, cx| {
+        // Never over an open menu or dialog: the control under it isn't what the user is looking at.
+        if overlay_open(window, cx) {
+            return cx.new(|_| EmptyView).into();
+        }
+        Tooltip::new(text.clone()).build(window, cx)
+    }
+}
+
+/// A tooltip for a control inside a dialog (shown while the dialog is open).
+fn dialog_tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// Windows with a menu or dialog open (tooltips stay hidden there).
+#[derive(Default)]
+struct OverlayWindows(std::collections::HashSet<WindowId>);
+
+impl Global for OverlayWindows {}
+
+fn overlay_open(window: &Window, cx: &App) -> bool {
+    cx.try_global::<OverlayWindows>().is_some_and(|o| o.0.contains(&window.window_handle().window_id()))
+}
+
+fn set_overlay_open(window: &Window, open: bool, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    if open != overlay_open(window, cx) {
+        let set = &mut cx.default_global::<OverlayWindows>().0;
+        if open {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    }
+}
+
+/// Shortens `text` to about `max` characters by cutting out its middle, at a path separator
+/// where it can, so a path keeps its drive and its last folders.
+fn middle_ellipsis(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 8 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let mut head = keep * 2 / 5;
+    let mut tail = keep - head;
+    // Prefer to cut just after a separator in the head and just before one in the tail.
+    if let Some(i) = chars[..head].iter().rposition(|c| matches!(c, '\\' | '/')) {
+        if i + 1 >= head / 2 {
+            tail += head - (i + 1);
+            head = i + 1;
+        }
+    }
+    let start = chars.len() - tail;
+    if let Some(j) = chars[start..].iter().position(|c| matches!(c, '\\' | '/')) {
+        if j < tail / 2 {
+            tail -= j;
+        }
+    }
+    let start = chars.len() - tail;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[start..]);
+    out
+}
+
+/// "2 done, 1 failed, 1 skipped" for a list of per-item results (empty when there are none).
+fn outcome_summary(results: &[crate::ops::ItemResult]) -> String {
+    let count = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.outcome)).count();
+    let parts = [
+        (count(|o| matches!(o, Outcome::Done)), "done"),
+        (count(|o| matches!(o, Outcome::Partial(_))), "partly done"),
+        (count(|o| matches!(o, Outcome::Failed(_))), "failed"),
+        (count(|o| matches!(o, Outcome::Skipped(_))), "skipped"),
+        (count(|o| matches!(o, Outcome::Cancelled)), "cancelled"),
+    ];
+    parts.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ")
+}
+
+/// "1.2 MB (1,234,567 bytes)", or just "29 bytes" when the exact count adds nothing.
+fn size_with_bytes(bytes: u64) -> String {
+    fs::size_with_bytes(bytes)
+}
+
+/// " · ~4 s left" from the progress so far (empty until there's enough to go on).
+fn time_left(started: std::time::SystemTime, done: u64, total: u64) -> String {
+    let Ok(elapsed) = started.elapsed() else { return String::new() };
+    let secs = elapsed.as_secs_f64();
+    if secs < 1.5 || done == 0 || done >= total {
+        return String::new();
+    }
+    let left = (total - done) as f64 / (done as f64 / secs);
+    let text = match left as u64 {
+        0..=59 => format!("~{} s", left.ceil().max(1.) as u64),
+        60..=3599 => format!("~{} min", (left / 60.).round() as u64),
+        n => format!("~{} h {} min", n / 3600, (n % 3600) / 60),
+    };
+    format!(" · {text} left")
+}
+
+/// The Windows 11 accent (default blue) and the text drawn on it, as Settings uses.
+fn win_accent(cx: &App) -> (Hsla, Hsla) {
+    if cx.theme().mode.is_dark() { (rgb(0x4cc2ff).into(), rgb(0x000000).into()) } else { (rgb(0x0067c0).into(), rgb(0xffffff).into()) }
 }
 
 /// "UTF-8 · 1,234 lines · beginning of the file" under a text preview.
@@ -2107,40 +2210,51 @@ impl Explorer {
     /// Progress rows for running operations (finished ones are removed at once).
     fn render_ops(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, bar_bg, bar_fg) = (theme.border, theme.muted_foreground, theme.secondary, theme.primary);
+        let (border, muted, track, warning) = (theme.border, theme.muted_foreground, theme.foreground.opacity(0.1), theme.warning);
+        let accent = win_accent(cx).0;
         v_flex().flex_shrink_0().children(self.ops.iter().map(|e| {
             let id = e.op.id;
             let s = &e.status;
             let fraction = s.fraction();
-            let detail = if s.conflict.is_some() {
-                "Waiting for your choice…".to_string()
+            let waiting = s.conflict.is_some();
+            let percent = format!("{}%", (fraction * 100.0) as u32);
+            let (left, right) = if waiting {
+                ("Waiting for your choice…".to_string(), format!("{} of {} items", s.done_items, s.total_items))
             } else if s.preparing {
-                "Calculating size…".to_string()
+                ("Calculating size…".to_string(), String::new())
             } else if s.total_bytes > 0 {
-                format!("{}% · {} of {} · {}", (fraction * 100.0) as u32, fs::format_size(s.done_bytes), fs::format_size(s.total_bytes), s.current)
+                (s.current.clone(), format!("{} of {}{}", fs::format_size(s.done_bytes), fs::format_size(s.total_bytes), time_left(e.started, s.done_bytes, s.total_bytes)))
             } else {
-                format!("{} of {} · {}", s.done_items, s.total_items, s.current)
+                (s.current.clone(), format!("{} of {} items", s.done_items, s.total_items))
             };
+            let bar = if waiting { warning } else { accent };
             v_flex()
                 .id(("op", id as usize))
                 .role(Role::ProgressIndicator)
-                .aria_label(SharedString::from(format!("{}: {detail}", e.op.label())))
+                .aria_label(SharedString::from(format!("{}: {percent}. {left} {right}", e.op.label())))
                 .aria_numeric_value((fraction * 100.0) as f64)
-                .px_3()
+                .px_4()
                 .py_2()
-                .gap_1()
+                .gap_1p5()
                 .text_sm()
                 .border_t_1()
                 .border_color(border)
                 .child(
                     h_flex()
-                        .gap_2()
-                        .child(icon("icons/loader-circle.svg").small().text_color(muted))
-                        .child(div().flex_1().truncate().child(e.op.label()))
-                        .child(self.button(("op-cancel", id as usize), Some("icons/circle-stop.svg"), Some("Cancel"), "Cancel this operation", true, cx, move |this, _, _, cx| this.cancel_op(id, cx))),
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().truncate().child(e.op.label()))
+                        .child(div().text_xs().text_color(if waiting { warning } else { muted }).child(if waiting { "Waiting".to_string() } else { percent.clone() }))
+                        .child(self.inline_button(("op-cancel", id as usize), "Cancel", "Cancel this operation", cx, move |this, _, _, cx| this.cancel_op(id, cx))),
                 )
-                .child(div().h(px(4.)).w_full().rounded_full().bg(bar_bg).child(div().h_full().rounded_full().bg(bar_fg).w(relative(if s.preparing { 0.02 } else { fraction.max(0.02) }))))
-                .child(div().text_xs().text_color(muted).truncate().child(detail))
+                .child(div().h(px(3.)).w_full().rounded_full().bg(track).child(div().h_full().rounded_full().bg(bar).w(relative(if s.preparing { 0.02 } else { fraction.max(0.02) }))))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(div().flex_1().min_w_0().truncate().child(left))
+                        .child(div().flex_shrink_0().child(right)),
+                )
         }))
     }
 
@@ -2962,149 +3076,299 @@ impl Explorer {
 
     // ---- overlays ------------------------------------------------------------------------------------
 
+    /// The rows of a menu or of its open submenu (`in_sub`). Consecutive cells share a wrapping grid.
+    fn menu_rows(&self, items: &[MenuItem], highlighted: Option<usize>, open_sub: Option<usize>, in_sub: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let (hover, muted, danger, fg) = (theme.list_active, theme.muted_foreground, theme.danger, theme.foreground);
+        let accent = win_accent(cx).0;
+        let theme = cx.theme();
+        let outline = theme.foreground.opacity(0.14);
+        let hover_cb = move |i: usize, enabled: bool, is_sub: bool| {
+            move |this: &mut Explorer, _: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Explorer>| {
+                if !enabled {
+                    return;
+                }
+                if in_sub {
+                    if let Some(sub) = this.menu.as_mut().and_then(|m| m.sub.as_mut()) {
+                        if sub.highlighted != Some(i) {
+                            sub.highlighted = Some(i);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                if is_sub {
+                    this.open_submenu(i, false, cx);
+                } else if let Some(m) = &mut this.menu {
+                    if m.highlighted != Some(i) || m.sub.is_some() {
+                        m.highlighted = Some(i);
+                        m.sub = None;
+                        cx.notify();
+                    }
+                }
+            }
+        };
+        let click_cb = move |i: usize| {
+            move |this: &mut Explorer, _: &ClickEvent, window: &mut Window, cx: &mut Context<Explorer>| {
+                cx.stop_propagation();
+                if in_sub { this.submenu_activate(i, window, cx) } else { this.menu_activate(i, window, cx) }
+            }
+        };
+        let id_base = if in_sub { 10_000 } else { 0 };
+        let mut out: Vec<AnyElement> = Vec::new();
+        let mut grid: Vec<AnyElement> = Vec::new();
+        let mut grid_cols: u16 = 7;
+        // Equal columns across the menu's width, each cell centred in its column.
+        let flush = |grid: &mut Vec<AnyElement>, cols: u16, out: &mut Vec<AnyElement>| {
+            if !grid.is_empty() {
+                // A row of swatches is one line of as many columns as swatches.
+                let cols = if cols == 0 { grid.len().max(1) as u16 } else { cols };
+                // Whole-pixel columns within about 240 px, the block centred in the menu.
+                let column = (240. / cols as f32).floor();
+                out.push(
+                    h_flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .w(px(column * cols as f32))
+                        .mx_auto()
+                        .py_1()
+                        .gap_y(px(2.))
+                        .children(grid.drain(..).map(|cell| h_flex().w(px(column)).flex_shrink_0().justify_center().child(cell)))
+                        .into_any_element(),
+                );
+            }
+        };
+        for (i, it) in items.iter().enumerate() {
+            if !matches!(it, MenuItem::Cell { .. }) {
+                flush(&mut grid, grid_cols, &mut out);
+            }
+            let lit = highlighted == Some(i);
+            match it {
+                MenuItem::Separator => out.push(div().flex_shrink_0().h(px(1.)).my(px(4.)).bg(outline).into_any_element()),
+                MenuItem::Heading(text) => out.push(
+                    div().flex_shrink_0().px(px(12.)).pt(px(6.)).pb(px(2.)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(*text).into_any_element(),
+                ),
+                MenuItem::Cell { label, swatch, icon: cell_icon, tint, selected, .. } => {
+                    let content: AnyElement = match (swatch, cell_icon) {
+                        (Some(c), _) => div().size(px(14.)).rounded_full().bg(*c).into_any_element(),
+                        (None, Some(p)) => icon(*p).small().text_color(tint.unwrap_or(fg)).into_any_element(),
+                        (None, None) => icon("icons/circle-slash-2.svg").small().text_color(muted).into_any_element(),
+                    };
+                    // Swatches are smaller so all ten fit on one row.
+                    let small = swatch.is_some() || cell_icon.is_none();
+                    grid_cols = if small { 0 } else { 7 };
+                    grid.push(
+                        h_flex()
+                            .id(("menu-cell", id_base + i))
+                            .role(Role::MenuItemRadio)
+                            .aria_label(SharedString::from(label.clone()))
+                            .aria_selected(*selected)
+                            .size(px(if small { 24. } else { 32. }))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(if *selected { accent } else { transparent_black() })
+                            .when(lit, |d| d.bg(hover))
+                            .cursor_pointer()
+                            .on_mouse_move(cx.listener(hover_cb(i, true, false)))
+                            .on_click(cx.listener(click_cb(i)))
+                            .tooltip(dialog_tip(label.clone()))
+                            .child(content)
+                            .into_any_element(),
+                    );
+                }
+                MenuItem::Submenu { label, icon: sub_icon, .. } => {
+                    let rows = self.submenu_rows.clone();
+                    out.push(
+                        h_flex()
+                            .id(("menu-item", id_base + i))
+                            .role(Role::MenuItem)
+                            .aria_label(SharedString::from(label.clone()))
+                            .aria_expanded(open_sub == Some(i))
+                            .relative()
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .mx_1()
+                            .pl_2()
+                            .pr_2()
+                            .gap_3()
+                            .rounded_sm()
+                            .text_sm()
+                            .when(lit || open_sub == Some(i), |d| d.bg(hover))
+                            .on_mouse_move(cx.listener(hover_cb(i, true, true)))
+                            .on_click(cx.listener(click_cb(i)))
+                            .child(h_flex().w(px(16.)).flex_shrink_0().justify_center().when_some(*sub_icon, |d, p| d.child(icon(p).small().text_color(muted))))
+                            .child(div().flex_1().whitespace_nowrap().child(label.clone()))
+                            .child(icon("icons/chevron-right.svg").small().text_color(muted))
+                            .child(canvas(move |b, _, _| { rows.borrow_mut().insert(i, b); }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                            .into_any_element(),
+                    );
+                }
+                MenuItem::Action { label, shortcut, enabled, checked, danger: is_danger, icon: item_icon, bold, tint, .. } => {
+                    let enabled = *enabled;
+                    let icon_el = |path: &'static str| icon(path).small().text_color(if *is_danger { danger } else { tint.unwrap_or(muted) }).into_any_element();
+                    let check = |on: bool| h_flex().w(px(16.)).flex_shrink_0().justify_center().when(on, |d| d.child(icon("icons/check.svg").small())).into_any_element();
+                    // A toggle with its own icon (a collection) keeps both: check, then icon.
+                    let lead: Vec<AnyElement> = match (checked, item_icon) {
+                        (Some(on), Some(p)) => vec![check(*on), h_flex().w(px(16.)).flex_shrink_0().justify_center().child(icon_el(p)).into_any_element()],
+                        (Some(on), None) => vec![check(*on)],
+                        (None, Some(p)) => vec![h_flex().w(px(16.)).flex_shrink_0().justify_center().child(icon_el(p)).into_any_element()],
+                        (None, None) => vec![div().w(px(16.)).flex_shrink_0().into_any_element()],
+                    };
+                    out.push(
+                        h_flex()
+                            .id(("menu-item", id_base + i))
+                            .role(Role::MenuItem)
+                            .aria_label(SharedString::from(label.clone()))
+                            .when_some(*checked, |d, c| d.aria_selected(c))
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .mx_1()
+                            .pl_2()
+                            .pr_3()
+                            .gap_3()
+                            .rounded_sm()
+                            .text_sm()
+                            .when(*bold, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .when(lit, |d| d.bg(hover))
+                            .when(!enabled, |d| d.opacity(0.4))
+                            .when(*is_danger, |d| d.text_color(danger))
+                            .on_mouse_move(cx.listener(hover_cb(i, enabled, false)))
+                            .on_click(cx.listener(click_cb(i)))
+                            .children(lead)
+                            .child(div().flex_1().whitespace_nowrap().child(label.clone()))
+                            .when_some(*shortcut, |d, k| d.child(div().pl_6().text_xs().text_color(muted).child(k)))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        flush(&mut grid, grid_cols, &mut out);
+        out
+    }
+
+    /// A menu's panel: a bordered, shadowed surface that scrolls when it doesn't fit.
+    fn menu_panel(&self, id: &'static str, max_h: Pixels, rows: Vec<AnyElement>, scroll: Option<&ScrollHandle>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let outline = theme.foreground.opacity(0.14);
+        let list = v_flex().id(SharedString::from(format!("{id}-items"))).flex_1().min_h_0().py_1().overflow_y_scroll().children(rows);
+        let list = match scroll {
+            Some(handle) => list.track_scroll(handle),
+            None => list,
+        };
+        v_flex()
+            .id(id)
+            .relative()
+            .min_w(px(260.))
+            .max_h(max_h)
+            .bg(theme.popover)
+            .border_1()
+            // A faint tint of the text colour: visible against the menu in both themes.
+            .border_color(outline)
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+            .child(list)
+    }
+
     fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.menu.as_ref()?;
-        // Long menus (such as a collection's colours and icons) scroll instead of leaving the window.
-        let fit = (window.viewport_size().height - px(16.)).max(px(120.));
+        // Long menus scroll instead of leaving the window.
+        let viewport = window.viewport_size();
+        let fit = (viewport.height - px(16.)).max(px(120.));
         let max_h = menu.max_height.map_or(fit, |h| h.min(fit));
-        let theme = cx.theme();
-        let (popover, hover, muted, danger) = (theme.popover, theme.list_active, theme.muted_foreground, theme.danger);
-        let outline = theme.foreground.opacity(0.14);
-        let items = menu.items.iter().enumerate().map(|(i, it)| match it {
-            MenuItem::Separator => div().flex_shrink_0().h(px(1.)).my(px(4.)).bg(outline).into_any_element(),
-            MenuItem::Heading(text) => div()
-                .flex_shrink_0()
-                .px(px(12.))
-                .pt(px(4.))
-                .pb(px(2.))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(*text)
-                .into_any_element(),
-            MenuItem::Action { label, shortcut, enabled, checked, danger: is_danger, icon: item_icon, bold, tint, .. } => {
-                let enabled = *enabled;
-                let lead: AnyElement = if checked == &Some(true) {
-                    icon("icons/check.svg").small().into_any_element()
-                } else if let Some(path) = item_icon {
-                    icon(*path).small().text_color(if *is_danger { danger } else { tint.unwrap_or(muted) }).into_any_element()
-                } else {
-                    div().into_any_element()
-                };
-                h_flex()
-                    .id(("menu-item", i))
-                    .role(Role::MenuItem)
-                    .aria_label(SharedString::from(label.clone()))
-                    .when_some(*checked, |d, c| d.aria_selected(c))
-                    .h(px(26.))
-                    .flex_shrink_0()
-                    .mx_1()
-                    .pl_2()
-                    .pr_3()
-                    .gap_3()
-                    .rounded_sm()
-                    .text_sm()
-                    .when(*bold, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .when(menu.highlighted == Some(i), |d| d.bg(hover))
-                    .when(!enabled, |d| d.opacity(0.4))
-                    .when(*is_danger, |d| d.text_color(danger))
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if let Some(m) = &mut this.menu {
-                            if m.highlighted != Some(i) && enabled {
-                                m.highlighted = Some(i);
-                                cx.notify();
-                            }
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.menu_activate(i, window, cx);
-                    }))
-                    .child(h_flex().w(px(16.)).flex_shrink_0().justify_center().child(lead))
-                    .child(div().flex_1().whitespace_nowrap().child(label.clone()))
-                    .when_some(*shortcut, |d, k| d.child(div().pl_6().text_xs().text_color(muted).child(k)))
-                    .into_any_element()
-            }
-        });
-        Some(
-            deferred(
-                anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(
-                    v_flex()
-                        .id("menu")
-                        .key_context("Menu")
-                        .track_focus(&self.menu_focus)
-                        .role(Role::Menu)
-                        .aria_label(SharedString::from(menu.label.clone()))
-                        .relative()
-                        .min_w(px(260.))
-                        .max_h(max_h)
-                        .bg(popover)
-                        .border_1()
-                        // A faint tint of the text colour: visible against the menu in both themes.
-                        .border_color(outline)
-                        .rounded_lg()
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
-                        .child(
-                            v_flex()
-                                .id("menu-items")
-                                .flex_1()
-                                .min_h_0()
-                                .py_1()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.menu_scroll)
-                                .children(items),
-                        )
-                        // Only drawn when the items don't fit: a thin thumb, a little wider on hover.
-                        .child(Scrollbar::vertical(&self.menu_scroll).mode(ScrollbarMode::Always).styles(|s| {
-                            s.track(|t| t.width(px(8.)).bg(transparent_black()).border_color(transparent_black()))
-                                .thumb(|t| t.width(px(3.)).inset(px(2.)).radius(px(2.)).min_length(px(24.)))
-                                .thumb_hover(|t| t.width(px(5.)).inset(px(2.)).radius(px(3.)))
-                                .thumb_active(|t| t.width(px(5.)).inset(px(2.)).radius(px(3.)))
-                        })),
-                ),
+        let open_sub = menu.sub.as_ref().map(|s| s.parent);
+        let rows = self.menu_rows(&menu.items, menu.highlighted, open_sub, false, cx);
+        let sub_bounds = self.submenu_bounds.clone();
+        let main = self
+            .menu_panel("menu", max_h, rows, Some(&self.menu_scroll), cx)
+            .key_context("Menu")
+            .track_focus(&self.menu_focus)
+            .role(Role::Menu)
+            .aria_label(SharedString::from(menu.label.clone()))
+            .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if sub_bounds.get().is_some_and(|b| b.contains(&ev.position)) {
+                    return;
+                }
+                this.close_menu(window, cx)
+            }))
+            // Only drawn when the items don't fit: a thin thumb, a little wider on hover.
+            .child(Scrollbar::vertical(&self.menu_scroll).mode(ScrollbarMode::Always).styles(|s| {
+                s.track(|t| t.width(px(8.)).bg(transparent_black()).border_color(transparent_black()))
+                    .thumb(|t| t.width(px(3.)).inset(px(2.)).radius(px(2.)).min_length(px(24.)))
+                    .thumb_hover(|t| t.width(px(5.)).inset(px(2.)).radius(px(3.)))
+                    .thumb_active(|t| t.width(px(5.)).inset(px(2.)).radius(px(3.)))
+            }));
+
+        // The submenu opens beside its row: to the right, or to the left when there's no room.
+        let sub = menu.sub.as_ref().and_then(|sub| {
+            let row = self.submenu_rows.borrow().get(&sub.parent).copied()?;
+            let room_right = row.right() + px(268.) < viewport.width;
+            let (corner, at) = if room_right {
+                (Anchor::TopLeft, point(row.right() + px(2.), row.top() - px(5.)))
+            } else {
+                (Anchor::TopRight, point(row.left() - px(2.), row.top() - px(5.)))
+            };
+            let rows = self.menu_rows(&sub.items, sub.highlighted, None, true, cx);
+            let record = self.submenu_bounds.clone();
+            Some(
+                deferred(
+                    anchored().anchor(corner).position(at).snap_to_window_with_margin(px(8.)).child(
+                        self.menu_panel("submenu", fit, rows, None, cx)
+                            .role(Role::Menu)
+                            .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full()),
+                    ),
+                )
+                .with_priority(6),
             )
-            .with_priority(5),
+        });
+        if sub.is_none() {
+            self.submenu_bounds.set(None);
+        }
+        Some(
+            div()
+                .child(deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(main)).with_priority(5))
+                .children(sub),
         )
     }
 
+    /// A dialog footer button: the accent one is the default action, the rest are standard.
     fn dialog_button(
         &self,
         id: &'static str,
         label: &str,
-        primary: bool,
-        danger: bool,
+        accent: bool,
         focus: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        let (accent_bg, on_accent) = win_accent(cx);
         let theme = cx.theme();
-        let (bg, fg) = if danger {
-            (theme.danger, theme.danger_foreground)
-        } else if primary {
-            (theme.primary, theme.primary_foreground)
+        let (bg, fg, edge) = if accent {
+            (accent_bg, on_accent, accent_bg)
         } else {
-            (theme.secondary, theme.foreground)
+            (theme.secondary, theme.foreground, theme.foreground.opacity(0.12))
         };
         let ring = theme.ring;
-        let el = div()
+        let el = h_flex()
             .id(id)
             .role(Role::Button)
             .aria_label(SharedString::from(label.to_string()))
             .tab_stop(true)
-            .px_4()
+            .min_w(px(96.))
+            .px_3()
             .h(px(32.))
-            .flex()
-            .items_center()
+            .justify_center()
             .rounded_md()
             .text_sm()
+            .whitespace_nowrap()
             .cursor_pointer()
             .bg(bg)
             .text_color(fg)
-            .border_2()
-            .border_color(transparent_black())
+            .border_1()
+            .border_color(edge)
             .focus_visible(move |s| s.border_color(ring))
             .hover(|d| d.opacity(0.9))
             .on_click(cx.listener(on_click))
@@ -3112,45 +3376,138 @@ impl Explorer {
         if focus { el.track_focus(&self.dialog_focus) } else { el.focusable() }
     }
 
+    /// A small standard button inside a dialog's body (Details, Retry, Close an app).
+    fn inline_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &str,
+        tooltip: &str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (bg, edge, ring) = (theme.secondary, theme.foreground.opacity(0.12), theme.ring);
+        h_flex()
+            .id(id.into())
+            .role(Role::Button)
+            .aria_label(SharedString::from(tooltip.to_string()))
+            .focusable()
+            .tab_stop(true)
+            .flex_shrink_0()
+            .h(px(26.))
+            .px_2p5()
+            .rounded_md()
+            .text_xs()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .bg(bg)
+            .border_1()
+            .border_color(edge)
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(|d| d.opacity(0.9))
+            .on_click(cx.listener(on_click))
+            .child(label.to_string())
+            .tooltip(dialog_tip(tooltip.to_string()))
+    }
+
+    /// The registered icon for a file or folder by its name (no disk access).
+    fn type_icon(&self, path: &Path, is_dir: bool, size: f32, muted: Hsla) -> AnyElement {
+        let ext = if is_dir { String::new() } else { path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default() };
+        self.native(Some(Source::Type { ext, is_dir }), size, if is_dir { "icons/folder.svg" } else { "icons/file.svg" }, muted)
+    }
+
     fn render_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let modal = self.modal.as_ref()?;
         let theme = cx.theme();
-        let (popover, border, muted, overlay, danger, success) =
-            (theme.popover, theme.border, theme.muted_foreground, theme.overlay, theme.danger, theme.success);
+        let (popover, border, muted, danger, success) = (theme.popover, theme.border, theme.muted_foreground, theme.danger, theme.success);
+        let hairline = theme.foreground.opacity(0.08);
+        let footer_bg = if theme.mode.is_dark() { black().opacity(0.18) } else { black().opacity(0.035) };
         let _ = window;
 
-        let (title, body, buttons): (String, AnyElement, AnyElement) = match modal {
-            Modal::Confirm { title, message, confirm, danger: is_danger, .. } => (
-                title.clone(),
-                div().text_sm().whitespace_normal().child(message.clone()).into_any_element(),
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(self.dialog_button("dlg-confirm", confirm, true, *is_danger, false, cx, |this, _, w, cx| this.confirm_modal(w, cx)))
-                    .child(self.dialog_button("dlg-cancel", "Cancel", false, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
-                    .into_any_element(),
-            ),
+        let (title, detail, width, body, buttons): (String, Option<String>, f32, AnyElement, AnyElement) = match modal {
+            Modal::Confirm { title, message, confirm, cancel, detail, danger: is_danger, .. } => {
+                // A destructive confirm makes the safe choice the default; otherwise the action is.
+                let safe = *is_danger;
+                (
+                    title.clone(),
+                    detail.as_ref().map(|d| middle_ellipsis(d, 60)),
+                    420.,
+                    div().text_sm().whitespace_normal().child(message.clone()).into_any_element(),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(self.dialog_button("dlg-confirm", confirm, !safe, !safe, cx, |this, _, w, cx| this.confirm_modal(w, cx)))
+                        .child(self.dialog_button("dlg-cancel", cancel, safe, safe, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .into_any_element(),
+                )
+            }
             Modal::Conflict { conflict, apply_all, .. } => {
                 let name = conflict.target.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let dest = conflict.target.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                let describe = |p: &Path, is_dir: bool| -> String {
+                let stat = |p: &Path, is_dir: bool| {
                     let md = std::fs::metadata(p).ok();
-                    let size = if is_dir { "Folder".to_string() } else { md.as_ref().map(|m| fs::format_size(m.len())).unwrap_or_default() };
-                    let date = md.and_then(|m| m.modified().ok()).map(fs::format_time).unwrap_or_default();
-                    format!("{size} · modified {date}")
+                    let size = if is_dir { None } else { md.as_ref().map(|m| m.len()) };
+                    (size, md.and_then(|m| m.modified().ok()))
                 };
-                let src = describe(&conflict.source, conflict.source_is_dir);
-                let dst = describe(&conflict.target, conflict.target_is_dir);
+                let (src_size, src_time) = stat(&conflict.source, conflict.source_is_dir);
+                let (dst_size, dst_time) = stat(&conflict.target, conflict.target_is_dir);
+                let size_text = |size: Option<u64>, other: Option<u64>, is_dir: bool| -> String {
+                    match size {
+                        None if is_dir => "Folder".into(),
+                        None => "—".into(),
+                        Some(n) => match other {
+                            Some(o) if n > o => format!("{} (+{})", fs::format_size(n), fs::format_size(n - o)),
+                            _ => fs::format_size(n),
+                        },
+                    }
+                };
+                let date_text = |t: Option<std::time::SystemTime>, other: Option<std::time::SystemTime>| -> String {
+                    let Some(t) = t else { return String::new() };
+                    let newer = other.is_some_and(|o| t > o);
+                    format!("Modified {}{}", fs::format_time(t), if newer { " (newer)" } else { "" })
+                };
+                let column = |heading: &'static str, path: &Path, is_dir: bool, size: String, date: String| {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+                        .child(
+                            h_flex()
+                                .items_start()
+                                .gap_2()
+                                .child(self.type_icon(path, is_dir, 24., muted))
+                                .child(v_flex().min_w_0().child(div().child(size)).child(div().text_xs().text_color(muted).whitespace_normal().child(date))),
+                        )
+                };
+                let incoming = column(
+                    "Incoming",
+                    &conflict.source,
+                    conflict.source_is_dir,
+                    size_text(src_size, dst_size, conflict.source_is_dir),
+                    date_text(src_time, dst_time),
+                );
+                let existing = column(
+                    "Already there",
+                    &conflict.target,
+                    conflict.target_is_dir,
+                    size_text(dst_size, src_size, conflict.target_is_dir),
+                    date_text(dst_time, src_time),
+                );
                 let all = *apply_all;
                 (
                     "Replace or skip?".into(),
+                    None,
+                    500.,
                     v_flex()
-                        .gap_2()
+                        .gap_3()
                         .text_sm()
-                        .child(format!("The destination already has an item named “{name}”."))
-                        .child(div().text_xs().text_color(muted).child(dest))
-                        .child(v_flex().gap_1().p_2().rounded_md().border_1().border_color(border).child(div().font_weight(FontWeight::SEMIBOLD).child("Incoming")).child(div().text_xs().child(src)))
-                        .child(v_flex().gap_1().p_2().rounded_md().border_1().border_color(border).child(div().font_weight(FontWeight::SEMIBOLD).child("Already there")).child(div().text_xs().child(dst)))
+                        .child(
+                            v_flex()
+                                .child(div().whitespace_normal().child(format!("The destination already has an item named “{name}”.")))
+                                .child(div().id("conflict-dest").text_xs().text_color(muted).child(middle_ellipsis(&dest, 72)).tooltip(dialog_tip(dest.clone()))),
+                        )
+                        .child(h_flex().items_start().gap_4().child(incoming).child(div().w(px(1.)).self_stretch().bg(hairline)).child(existing))
                         .when(conflict.source_is_dir && conflict.target_is_dir, |d| {
                             d.child(div().text_xs().text_color(muted).child("Replace merges the folders; files with the same names inside are overwritten."))
                         })
@@ -3179,169 +3536,213 @@ impl Explorer {
                     h_flex()
                         .gap_2()
                         .justify_end()
-                        .child(self.dialog_button("dlg-replace", "Replace", false, true, false, cx, |this, _, w, cx| this.answer_conflict(Resolution::Replace, w, cx)))
-                        .child(self.dialog_button("dlg-keep", "Keep both", true, false, true, cx, |this, _, w, cx| this.answer_conflict(Resolution::KeepBoth, w, cx)))
-                        .child(self.dialog_button("dlg-skip", "Skip", false, false, false, cx, |this, _, w, cx| this.answer_conflict(Resolution::Skip, w, cx)))
-                        .child(self.dialog_button("dlg-stop", "Cancel operation", false, false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .child(self.dialog_button("dlg-replace", "Replace", false, false, cx, |this, _, w, cx| this.answer_conflict(Resolution::Replace, w, cx)))
+                        .child(self.dialog_button("dlg-keep", "Keep both", true, true, cx, |this, _, w, cx| this.answer_conflict(Resolution::KeepBoth, w, cx)))
+                        .child(self.dialog_button("dlg-skip", "Skip", false, false, cx, |this, _, w, cx| this.answer_conflict(Resolution::Skip, w, cx)))
+                        .child(self.dialog_button("dlg-stop", "Cancel operation", false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
                         .into_any_element(),
                 )
             }
             Modal::Properties(info) => {
                 let mut rows = info.rows.clone();
                 if info.needs_stats {
-                    rows.push((
-                        "Size".into(),
-                        match info.stats {
-                            Some(s) => {
-                                let qualifier = if s.skipped > 0 { " (partial, some items were skipped)" } else { "" };
-                                format!("{} ({} bytes) · {} files, {} folders{qualifier}", fs::format_size(s.bytes), s.bytes, s.files, s.dirs)
-                            }
-                            None => "Calculating…".into(),
-                        },
-                    ));
+                    let size = match info.stats {
+                        Some(s) => {
+                            let qualifier = if s.skipped > 0 { " (partial, some items were skipped)" } else { "" };
+                            format!("{} · {} files, {} folders{qualifier}", size_with_bytes(s.bytes), s.files, s.dirs)
+                        }
+                        None => "Calculating…".into(),
+                    };
+                    // Next to the location, where a file's size is.
+                    let at = rows.iter().position(|(k, _)| k == "Location").map_or(rows.len(), |i| i + 1);
+                    rows.insert(at, ("Size".into(), size));
                 }
                 let single = (info.paths.len() == 1).then(|| info.paths[0].clone());
                 let paths = info.paths.clone();
                 (
                     info.title.clone(),
+                    None,
+                    460.,
                     v_flex()
-                        .gap_1p5()
                         .text_sm()
-                        .child(h_flex().gap_2().pb_2().child(icon(info.icon).text_color(muted)).child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(info.title.clone())))
                         .children(rows.into_iter().enumerate().map(|(i, (k, v))| {
+                            // Groups as in Windows' own dialog: what and where · when · attributes.
+                            let group_start = i > 0 && matches!(k.as_str(), "Created" | "Attributes" | "Capacity" | "Status");
+                            let is_path = matches!(k.as_str(), "Location" | "Path" | "Network path");
+                            let shown = if is_path { middle_ellipsis(&v, 44) } else { v.clone() };
                             h_flex()
                                 .id(("prop", i))
                                 .role(Role::Row)
                                 .aria_label(SharedString::from(format!("{k}: {v}")))
                                 .items_start()
                                 .gap_3()
-                                .child(div().w(px(110.)).flex_shrink_0().text_color(muted).child(k))
-                                .child(div().flex_1().min_w_0().whitespace_normal().child(v))
+                                .py_1()
+                                .when(group_start, |d| d.mt_2().pt_3().border_t_1().border_color(hairline))
+                                .child(div().w(px(100.)).flex_shrink_0().text_xs().pt(px(2.)).text_color(muted).child(k))
+                                .child(div().flex_1().min_w_0().whitespace_normal().child(shown))
+                                .when(is_path, |d| d.tooltip(dialog_tip(v)))
                         }))
                         .into_any_element(),
                     h_flex()
                         .gap_2()
                         .justify_end()
-                        .child(self.dialog_button("dlg-copypath", "Copy path", false, false, false, cx, move |this, _, _, cx| {
+                        .when_some(single, |d, p| {
+                            d.child(self.dialog_button("dlg-winprops", "Windows Properties…", false, false, cx, move |this, _, _, _| this.windows_properties(p.clone())))
+                        })
+                        .child(self.dialog_button("dlg-copypath", "Copy path", false, false, cx, move |this, _, _, cx| {
                             let text = paths.iter().map(|p| format!("\"{}\"", p.display())).collect::<Vec<_>>().join("\r\n");
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                             this.announce("Copied path");
                             cx.notify();
                         }))
-                        .when_some(single, |d, p| {
-                            d.child(self.dialog_button("dlg-winprops", "Windows Properties…", false, false, false, cx, move |this, _, _, _| {
-                                this.windows_properties(p.clone())
-                            }))
-                        })
-                        .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .child(self.dialog_button("dlg-close", "Close", true, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
                         .into_any_element(),
                 )
             }
-            Modal::History => (
-                "Operation history".into(),
-                if self.history.is_empty() {
-                    div().text_sm().text_color(muted).child("No operations yet in this window.").into_any_element()
-                } else {
-                    v_flex()
-                        .id("history")
-                        .role(Role::List)
-                        .max_h(px(360.))
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .children(self.history.iter().enumerate().map(|(i, rec)| {
-                            let problems = rec.results.iter().any(|r| r.outcome.is_problem()) || !rec.details.is_empty();
-                            let retry = !rec.retryable().is_empty();
-                            h_flex()
-                                .id(("hist", i))
-                                .role(Role::ListItem)
-                                .aria_label(SharedString::from(format!("{} at {}", rec.title, rec.when)))
-                                .p_1p5()
-                                .gap_2()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(border)
-                                .text_sm()
-                                .child(icon(if problems { "icons/triangle-alert.svg" } else { "icons/circle-check.svg" }).small().text_color(if problems { danger } else { success }))
-                                .child(v_flex().flex_1().min_w_0().child(div().whitespace_normal().child(rec.title.clone())).child(div().text_xs().text_color(muted).child(rec.when.clone())))
-                                .child(self.button(("hist-details", i), Some("icons/list.svg"), None, "Details", true, cx, move |this, _, w, cx| this.show_history_details(i, w, cx)))
-                                .when(retry, |d| {
-                                    d.child(self.button(("hist-retry", i), Some("icons/rotate-ccw.svg"), Some("Retry"), "Retry the items that didn't finish", true, cx, move |this, _, w, cx| this.retry(i, w, cx)))
-                                })
-                        }))
-                        .into_any_element()
-                },
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
-                    .into_any_element(),
-            ),
-            Modal::Results { title, results, record } => (
-                "What happened".into(),
-                v_flex()
-                    .gap_2()
-                    .text_sm()
-                    .child(title.clone())
-                    .child(
+            Modal::History => {
+                let n = self.history.len();
+                (
+                    "Operation history".into(),
+                    None,
+                    500.,
+                    if self.history.is_empty() {
+                        div().text_sm().text_color(muted).child("No operations yet in this window.").into_any_element()
+                    } else {
                         v_flex()
-                            .id("results")
+                            .id("history")
                             .role(Role::List)
-                            .max_h(px(300.))
+                            .max_h(px(360.))
                             .overflow_y_scroll()
-                            .gap_1()
-                            .children(results.iter().enumerate().map(|(i, r)| {
-                                let (label, color, msg) = match &r.outcome {
-                                    Outcome::Done => ("Done", success, String::new()),
-                                    Outcome::Partial(m) => ("Partly done", danger, m.clone()),
-                                    Outcome::Skipped(m) => ("Skipped", muted, m.clone()),
-                                    Outcome::Failed(m) => ("Failed", danger, m.clone()),
-                                    Outcome::Cancelled => ("Cancelled", muted, String::new()),
-                                };
-                                let name = r.source.display().to_string();
-                                v_flex()
-                                    .id(("result", i))
+                            .children(self.history.iter().enumerate().map(|(i, rec)| {
+                                let problems = rec.results.iter().any(|r| r.outcome.is_problem()) || !rec.details.is_empty();
+                                let retry = !rec.retryable().is_empty();
+                                let summary = outcome_summary(&rec.results);
+                                let when = if summary.is_empty() { rec.when.clone() } else { format!("{} · {summary}", rec.when) };
+                                h_flex()
+                                    .id(("hist", i))
                                     .role(Role::ListItem)
-                                    .aria_label(SharedString::from(format!("{label}: {name}. {msg}")))
-                                    .p_1p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(border)
-                                    .child(h_flex().gap_2().child(div().w(px(70.)).flex_shrink_0().text_color(color).child(label)).child(div().flex_1().min_w_0().truncate().child(name)))
-                                    .when(!msg.is_empty(), |d| d.child(div().pl(px(78.)).text_xs().text_color(muted).whitespace_normal().child(msg)))
-                                    .when(r.holders.iter().any(|h| h.closable), |d| {
-                                        d.child(h_flex().pl(px(78.)).pt_1().gap_1().flex_wrap().children(
-                                            r.holders.iter().enumerate().filter(|(_, h)| h.closable).map(|(j, h)| {
-                                                let holder = h.clone();
-                                                self.button(
-                                                    ("close-app", i * 64 + j),
-                                                    Some("icons/x.svg"),
-                                                    Some(&format!("Close {}", h.name)),
-                                                    &format!("Ask {} to close, as if you clicked its close button (it can ask to save first)", h.name),
-                                                    true,
-                                                    cx,
-                                                    move |this, _, _, cx| this.close_lock_holder(holder.clone(), cx),
-                                                )
-                                            }),
-                                        ))
+                                    .aria_label(SharedString::from(format!("{}, {when}", rec.title)))
+                                    .py_2()
+                                    .gap_3()
+                                    .text_sm()
+                                    .when(i + 1 < n, |d| d.border_b_1().border_color(hairline))
+                                    .child(icon(if problems { "icons/triangle-alert.svg" } else { "icons/circle-check.svg" }).small().text_color(if problems { danger } else { success }))
+                                    .child(v_flex().flex_1().min_w_0().child(div().whitespace_normal().child(rec.title.clone())).child(div().text_xs().text_color(muted).child(when)))
+                                    .child(self.inline_button(("hist-details", i), "Details", "Show what happened to each item", cx, move |this, _, w, cx| this.show_history_details(i, w, cx)))
+                                    .when(retry, |d| {
+                                        d.child(self.inline_button(("hist-retry", i), "Retry", "Retry the items that didn't finish", cx, move |this, _, w, cx| this.retry(i, w, cx)))
                                     })
-                            })),
-                    )
-                    .into_any_element(),
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .when_some(record.clone().filter(|rec| self.history.iter().any(|h| h.title == rec.0 && h.when == rec.1 && !h.retryable().is_empty())), |d, rec| {
-                        d.child(self.dialog_button("dlg-retry", "Retry", false, false, false, cx, move |this, _, w, cx| this.retry_record(&rec, w, cx)))
-                    })
-                    .child(self.dialog_button("dlg-close", "Close", true, false, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
-                    .into_any_element(),
-            ),
+                            }))
+                            .into_any_element()
+                    },
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(self.dialog_button("dlg-close", "Close", true, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .into_any_element(),
+                )
+            }
+            Modal::Results { title, results, record } => {
+                let summary = outcome_summary(results);
+                let headline = if summary.is_empty() { title.clone() } else { format!("{} — {summary}.", title.trim_end_matches('.')) };
+                let n = results.len();
+                (
+                    "What happened".into(),
+                    None,
+                    520.,
+                    v_flex()
+                        .gap_3()
+                        .text_sm()
+                        .child(div().whitespace_normal().child(headline))
+                        .child(
+                            v_flex()
+                                .id("results")
+                                .role(Role::List)
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .children(results.iter().enumerate().map(|(i, r)| {
+                                    let (label, color, glyph, msg) = match &r.outcome {
+                                        Outcome::Done => ("Done", success, Some("icons/circle-check.svg"), String::new()),
+                                        Outcome::Partial(m) => ("Partly done", danger, Some("icons/triangle-alert.svg"), m.clone()),
+                                        Outcome::Skipped(m) => ("Skipped", muted, None, m.clone()),
+                                        Outcome::Failed(m) => ("Failed", danger, Some("icons/triangle-alert.svg"), m.clone()),
+                                        Outcome::Cancelled => ("Cancelled", muted, None, String::new()),
+                                    };
+                                    let problem = r.outcome.is_problem();
+                                    let full = r.source.display().to_string();
+                                    let name = r.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| full.clone());
+                                    let parent = r.source.parent().map(|p| middle_ellipsis(&p.display().to_string(), 56)).unwrap_or_default();
+                                    // A skip's reason reads as part of the location line; a failure's is its own line.
+                                    let caption = if !problem && !msg.is_empty() && !parent.is_empty() { format!("{parent} · {msg}") } else { parent };
+                                    let is_dir = r.source.is_dir();
+                                    v_flex()
+                                        .id(("result", i))
+                                        .role(Role::ListItem)
+                                        .aria_label(SharedString::from(format!("{label}: {full}. {msg}")))
+                                        .py_2()
+                                        .gap_1()
+                                        .when(i + 1 < n, |d| d.border_b_1().border_color(hairline))
+                                        .child(
+                                            h_flex()
+                                                .items_start()
+                                                .gap_2()
+                                                .child(div().pt(px(1.)).child(self.type_icon(&r.source, is_dir, 16., muted)))
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(div().truncate().child(name))
+                                                        .when(!caption.is_empty(), |d| d.child(div().text_xs().text_color(muted).truncate().child(caption))),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .gap_1()
+                                                        .text_xs()
+                                                        .text_color(color)
+                                                        .when_some(glyph, |d, g| d.child(icon(g).xsmall()))
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .when(problem && (!msg.is_empty() || r.holders.iter().any(|h| h.closable)), |d| {
+                                            d.child(
+                                                h_flex()
+                                                    .pl(px(24.))
+                                                    .gap_2()
+                                                    .child(div().flex_1().min_w_0().text_xs().text_color(danger).whitespace_normal().child(msg.clone()))
+                                                    .children(r.holders.iter().enumerate().filter(|(_, h)| h.closable).map(|(j, h)| {
+                                                        let holder = h.clone();
+                                                        self.inline_button(
+                                                            ("close-app", i * 64 + j),
+                                                            &format!("Close {}", h.name),
+                                                            &format!("Ask {} to close, as if you clicked its close button (it can ask to save first)", h.name),
+                                                            cx,
+                                                            move |this, _, _, cx| this.close_lock_holder(holder.clone(), cx),
+                                                        )
+                                                    })),
+                                            )
+                                        })
+                                })),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .when_some(record.clone().filter(|rec| self.history.iter().any(|h| h.title == rec.0 && h.when == rec.1 && !h.retryable().is_empty())), |d, rec| {
+                            d.child(self.dialog_button("dlg-retry", "Retry failed", false, false, cx, move |this, _, w, cx| this.retry_record(&rec, w, cx)))
+                        })
+                        .child(self.dialog_button("dlg-close", "Close", true, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .into_any_element(),
+                )
+            }
             Modal::CollectionName { target, error, .. } => {
                 let creating = target.is_none();
                 let empty = self.collection_input.read(cx).value().trim().is_empty();
                 let ok = error.is_none() && !empty;
                 (
                     if creating { "New collection".into() } else { "Rename collection".into() },
+                    None,
+                    420.,
                     v_flex()
                         .gap_1p5()
                         .text_sm()
@@ -3361,12 +3762,10 @@ impl Explorer {
                         .gap_2()
                         .justify_end()
                         .child(
-                            self.dialog_button("dlg-ws-ok", if creating { "Create" } else { "Rename" }, true, false, false, cx, |this, _, w, cx| {
-                                this.submit_collection_name(w, cx)
-                            })
-                            .when(!ok, |d| d.opacity(0.5)),
+                            self.dialog_button("dlg-ws-ok", if creating { "Create" } else { "Rename" }, true, false, cx, |this, _, w, cx| this.submit_collection_name(w, cx))
+                                .when(!ok, |d| d.opacity(0.45).cursor_default()),
                         )
-                        .child(self.dialog_button("dlg-cancel", "Cancel", false, false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .child(self.dialog_button("dlg-cancel", "Cancel", false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
                         .into_any_element(),
                 )
             }
@@ -3384,8 +3783,7 @@ impl Explorer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(overlay)
-                    .bg(black().opacity(0.45))
+                    .bg(black().opacity(0.3))
                     .occlude()
                     .child(
                         v_flex()
@@ -3393,18 +3791,27 @@ impl Explorer {
                             .key_context("Dialog")
                             .role(if alert { Role::AlertDialog } else { Role::Dialog })
                             .aria_label(SharedString::from(title.clone()))
-                            .w(px(480.))
-                            .max_w(relative(0.9))
-                            .p_5()
-                            .gap_4()
+                            .w(px(width))
+                            .max_w(relative(0.92))
                             .bg(popover)
                             .border_1()
                             .border_color(border)
                             .rounded_lg()
                             .shadow_lg()
-                            .child(div().id("dialog-title").text_lg().font_weight(FontWeight::SEMIBOLD).role(Role::Heading).child(title))
-                            .child(body)
-                            .child(buttons),
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .p_6()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().id("dialog-title").text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).role(Role::Heading).child(title))
+                                            .when_some(detail, |d, text| d.child(div().text_xs().text_color(muted).truncate().child(text))),
+                                    )
+                                    .child(body),
+                            )
+                            .child(div().px_6().py_4().bg(footer_bg).border_t_1().border_color(hairline).child(buttons)),
                     ),
             )
             .with_priority(10),
@@ -3538,6 +3945,7 @@ impl Render for Explorer {
         window.set_window_title(&format!("{} — Folio", self.tab().location.title()));
         self.scale.set(window.scale_factor());
         self.sync_preview(window, cx);
+        set_overlay_open(window, self.menu.is_some() || self.modal.is_some(), cx);
 
         if self.focus_dialog && self.modal.is_some() {
             self.focus_dialog = false;
@@ -3618,6 +4026,8 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::menu_prev))
             .on_action(cx.listener(Self::menu_confirm))
             .on_action(cx.listener(Self::menu_close))
+            .on_action(cx.listener(Self::menu_open_sub))
+            .on_action(cx.listener(Self::menu_close_sub))
             .on_action(cx.listener(Self::dialog_cancel))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::reopen_closed_tab))
@@ -3753,5 +4163,29 @@ impl Render for Explorer {
             })
             .children(self.render_menu(window, cx))
             .children(self.render_modal(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn middle_ellipsis_keeps_drive_and_last_folders() {
+        assert_eq!(middle_ellipsis(r"C:\short", 20), r"C:\short");
+        let long = r"C:\Users\omiso\AppData\Local\Temp\claude\240ac6459a67eddc\scratchpad\fx\Backup";
+        let cut = middle_ellipsis(long, 40);
+        assert!(cut.chars().count() <= 40, "{cut}");
+        assert!(cut.starts_with(r"C:\Users\"), "{cut}");
+        assert!(cut.ends_with(r"\fx\Backup"), "{cut}");
+        assert!(cut.contains('…'));
+    }
+
+    #[test]
+    fn size_with_bytes_groups_digits_only_when_useful() {
+        assert_eq!(fs::size_with_bytes(29), "29 bytes");
+        assert_eq!(fs::size_with_bytes(1_258_291), "1.20 MB (1,258,291 bytes)");
     }
 }
