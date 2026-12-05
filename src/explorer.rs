@@ -63,6 +63,29 @@ const PEEK_SHOW_WAIT: Duration = media::VIDEO_SIZE_WAIT;
 /// Longest Peek waits, hidden, for an image's header dimensions.
 const PEEK_IMAGE_HEADER_WAIT: Duration = Duration::from_millis(150);
 
+/// Logs what Peek draws, only when it changes (`FOLIO_DEBUG=1`).
+pub fn peek_debug_state(state: impl FnOnce() -> String) {
+    if std::env::var_os("FOLIO_DEBUG").is_none() {
+        return;
+    }
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let state = state();
+    let mut last = LAST.lock().unwrap();
+    if *last != state {
+        peek_debug(|| format!("draws {state}"));
+        *last = state;
+    }
+}
+
+/// Peek lifecycle diagnostics on stderr with `FOLIO_DEBUG=1`.
+pub fn peek_debug(msg: impl FnOnce() -> String) {
+    if std::env::var_os("FOLIO_DEBUG").is_some() {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let t = START.get_or_init(Instant::now).elapsed().as_millis();
+        eprintln!("peek {t:>7}ms: {}", msg());
+    }
+}
+
 fn peek_control_regions(bounds: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
     let header = Bounds::new(bounds.origin, size(bounds.size.width, px(PEEK_HEADER_HEIGHT)));
     let transport = Bounds::new(
@@ -1092,7 +1115,6 @@ pub struct Explorer {
     /// Peek's size set by the user (resized by dragging an edge), kept for later openings.
     pub peek_user_size: Option<Size<Pixels>>,
     /// How long Peek's playback bar stays after showing (from the Peek settings).
-    peek_bar_grace: Duration,
     pub peek_fullscreen: bool,
     peek: Option<Peek>,
     next_peek_session: u64,
@@ -1109,6 +1131,12 @@ pub struct Explorer {
     pub peek_volume: u8,
     /// The user moved Peek, or is resizing it from an edge.
     pub peek_user_moved: bool,
+    /// Peek's window already has the size for the current item, so the video may be placed
+    /// (placing it earlier showed the next video in the previous video's box, then a jump).
+    pub peek_video_placeable: bool,
+    /// A video's size read from its file header (preview key, size): known within
+    /// milliseconds, so Peek sizes itself before the player has opened the file.
+    peek_video_hint: Option<(u64, (u32, u32))>,
     pub peek_resizing: bool,
     pub peek_scroll: ScrollHandle,
     pub peek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1333,7 +1361,6 @@ impl Explorer {
                 let p = cx.global::<Prefs>();
                 p.peek_size.filter(|_| p.peek_remember_size).map(|(w, h)| size(px(w), px(h)))
             },
-            peek_bar_grace: peek_bar_grace(cx.global::<Prefs>()),
             peek_fullscreen: false,
             peek: None,
             next_peek_session: 1,
@@ -1345,6 +1372,8 @@ impl Explorer {
             peek_scrub_hold: None,
             peek_volume: cx.global::<Prefs>().peek_volume.min(100),
             peek_user_moved: false,
+            peek_video_placeable: false,
+            peek_video_hint: None,
             peek_resizing: false,
             peek_scroll: ScrollHandle::new(),
             peek_bounds: Rc::new(Cell::new(None)),
@@ -1561,9 +1590,6 @@ impl Explorer {
         let Some(status) = self.peek_playback.as_ref().map(|playback| playback.status()) else { return false };
         if status == self.peek_media_status {
             return false;
-        }
-        if status.ready && !self.peek_media_status.ready {
-            self.peek_transport_until = Some(Instant::now() + self.peek_bar_grace);
         }
         let position_only = media::Status { position: self.peek_media_status.position, ..status.clone() } == self.peek_media_status;
         self.peek_media_status = status;
@@ -2129,7 +2155,6 @@ impl Explorer {
     }
 
     fn on_prefs_changed(&mut self, cx: &mut Context<Self>) {
-        self.peek_bar_grace = peek_bar_grace(self.prefs(cx));
         // Collections may have been collapsed, hidden or deleted (here or in another window).
         let max = self.sidebar_targets(cx).len().saturating_sub(1);
         self.sidebar_cursor = self.sidebar_cursor.min(max);
@@ -3284,7 +3309,19 @@ impl Explorer {
 
     /// Type-to-select: jump to the next item whose name starts with what was typed.
     pub fn type_to_select(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.list_focus.is_focused(window) || self.list_keys_blocked() || self.peek.is_some() {
+        if !self.list_focus.is_focused(window) || self.list_keys_blocked() {
+            return;
+        }
+        if self.peek.is_some() {
+            // The list has focus after picking another item with Peek open: Space still closes it.
+            let m = ev.keystroke.modifiers;
+            if ev.keystroke.key == "space" && !(m.shift || m.control || m.alt || m.platform || m.function) {
+                if !ev.is_held {
+                    self.close_peek(window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             return;
         }
         let m = ev.keystroke.modifiers;
@@ -4109,7 +4146,9 @@ impl Explorer {
                     // Peek opens at the image's size.
                     let header = started.elapsed() < PEEK_IMAGE_HEADER_WAIT
                         && matches!(this.preview.as_ref().map(|p| &p.content), Some(PreviewContent::ImagePending { dimensions: None }));
-                    Some(header || this.peek_playback.as_ref().is_some_and(|playback| playback.waiting_for_video_size()))
+                    let video = this.peek_video_size().is_none()
+                        && this.peek_playback.as_ref().is_some_and(|playback| playback.waiting_for_video_size());
+                    Some(header || video)
                 });
                 match waiting {
                     Ok(Some(true)) if started.elapsed() < PEEK_SHOW_WAIT => {
@@ -4130,6 +4169,7 @@ impl Explorer {
                 true
             }).unwrap_or(false);
             if still_current {
+                peek_debug(|| format!("show {width}x{height}"));
                 win::show_peek_hwnd(hwnd);
                 let _ = handle.update(cx, |_, window, _| window.refresh());
             }
@@ -4139,9 +4179,43 @@ impl Explorer {
     /// Peek's content doesn't know its size yet (image header or video frame size pending).
     pub fn peek_size_pending(&self) -> bool {
         match self.preview.as_ref().map(|p| &p.content) {
-            None | Some(PreviewContent::ImagePending { dimensions: None }) => true,
-            Some(PreviewContent::Media(media::Kind::Video)) => self.peek_playback.as_ref().is_some_and(|p| p.waiting_for_video_size()),
+            // Loading may still turn out to be an image (sniffed by content).
+            None | Some(PreviewContent::Loading) | Some(PreviewContent::ImagePending { dimensions: None }) => true,
+            // Until playback starts the size isn't known either (sizing then fell back to 800×450).
+            Some(PreviewContent::Media(media::Kind::Video)) => {
+                self.peek_video_size().is_none() && self.peek_media_status.error.is_none()
+                    && self.peek_playback.as_ref().is_none_or(|p| p.waiting_for_video_size())
+            }
             _ => false,
+        }
+    }
+
+    /// Reads a video's size from its header off the UI thread; it lands straight away (not on
+    /// the next tick), since the player itself reports the size within ~100 ms.
+    fn probe_video_size(&mut self, key: u64, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let size = cx.background_executor().spawn(async move { media::probe_video_size(&path) }).await;
+            let Some(size) = size else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.preview.as_ref().is_some_and(|p| p.key == key) {
+                    peek_debug(|| format!("header video size {}x{}", size.0, size.1));
+                    this.peek_video_hint = Some((key, size));
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    /// The current video's display size: the player's, or the header's until the player has
+    /// it. When both are known and nearly equal the header's wins, so rounding doesn't cause a
+    /// second, one-pixel resize.
+    pub fn peek_video_size(&self) -> Option<(u32, u32)> {
+        let key = self.preview.as_ref()?.key;
+        let hint = self.peek_video_hint.filter(|(k, _)| *k == key).map(|(_, size)| size);
+        let near = |a: u32, b: u32| a.abs_diff(b) <= a.max(b) / 100 + 1;
+        match (self.peek_media_status.video_size, hint) {
+            (Some(player), Some(header)) if near(player.0, header.0) && near(player.1, header.1) => Some(header),
+            (player, header) => player.or(header),
         }
     }
 
@@ -4208,6 +4282,7 @@ impl Explorer {
             return false;
         }
         let Some(entry) = self.single_selected_entry().filter(|e| e.is_real()) else { return false };
+        peek_debug(|| format!("retarget -> {}", entry.name));
         self.stop_peek_playback();
         self.peek_scroll = ScrollHandle::new();
         if let Some(peek) = &mut self.peek {
@@ -4217,15 +4292,19 @@ impl Explorer {
         true
     }
 
-    pub fn close_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_peek(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(peek) = self.peek.take() {
             let size = self.peek_user_size.map(|s| (f32::from(s.width), f32::from(s.height)));
             if size.is_some() && cx.global::<Prefs>().peek_remember_size && cx.global::<Prefs>().peek_size != size {
                 self.update_prefs(cx, |p| p.peek_size = size);
             }
             // Hide now, before playback stops: a deferred hide let the controls linger for a
-            // frame after the video window had already gone.
-            win::hide_peek_hwnd(win::native_window_id(window));
+            // frame after the video window had already gone. Called from either window, so
+            // hide Peek's own HWND rather than the caller's.
+            peek_debug(|| "close".into());
+            if let Some((_, hwnd)) = self.peek_window {
+                win::hide_peek_hwnd(hwnd);
+            }
             self.stop_peek_playback();
             let focus = self.list_focus.clone();
             cx.defer(move |cx| {
@@ -4240,9 +4319,48 @@ impl Explorer {
         }
     }
 
+    /// After switching items, follows the new video's player closely (rather than on the
+    /// 80 ms tick) until its size is known and its picture is up, so Peek resizes and shows it
+    /// without lag.
+    fn watch_peek_media(&mut self, cx: &mut Context<Self>) {
+        let session = self.peek_session();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let more = this.update(cx, |this, cx| {
+                    let video = matches!(this.preview.as_ref().map(|p| &p.content), Some(PreviewContent::Media(media::Kind::Video)));
+                    if this.peek_session() != session || !video {
+                        return false;
+                    }
+                    if this.sync_peek_media_status(true) {
+                        cx.notify();
+                    }
+                    let status = &this.peek_media_status;
+                    let done = this.peek_playback.is_some()
+                        && (status.video_shown || status.has_video == Some(false) || status.error.is_some());
+                    !done
+                }).unwrap_or(false);
+                if !more || started.elapsed() > Duration::from_secs(3) {
+                    break;
+                }
+            }
+        }).detach();
+    }
+
     fn stop_peek_playback(&mut self) {
-        self.peek_playback = None;
-        self.peek_media_status = media::Status::default();
+        if self.peek_playback.take().is_some() {
+            peek_debug(|| "playback stopped".into());
+        }
+        // Keep the user's audio settings on screen until the next item's player reports them;
+        // a plain default showed 100% volume for a moment.
+        let previous = &self.peek_media_status;
+        self.peek_media_status = media::Status {
+            volume: self.peek_volume,
+            muted: previous.muted,
+            repeating: previous.repeating,
+            ..media::Status::default()
+        };
         self.peek_transport_until = None;
         self.peek_scrub = None;
         self.peek_scrub_hold = None;
@@ -4270,9 +4388,11 @@ impl Explorer {
         let options = media::Options { autoplay: p.peek_autoplay, muted: p.peek_muted, repeat: p.peek_repeat, volume: self.peek_volume };
         let result = media::Playback::start(path, kind, window, options);
         self.stop_peek_playback();
-        self.peek_transport_until = Some(Instant::now() + self.peek_bar_grace);
         match result {
-            Ok(playback) => self.peek_playback = Some(playback),
+            Ok(playback) => {
+                peek_debug(|| "playback started".into());
+                self.peek_playback = Some(playback);
+            }
             Err(error) => self.peek_media_status.error = Some(error),
         }
     }
@@ -4512,7 +4632,13 @@ impl Explorer {
 
     /// Reconciles the overlay and loads one shared preview for the current selection.
     pub fn sync_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.peek.is_some() && self.peek_index().is_none() && !self.retarget_peek() {
+        let retargeted = self.peek.is_some() && self.peek_index().is_none() && self.retarget_peek();
+        if retargeted {
+            self.watch_peek_media(cx);
+        }
+        if self.peek.is_some() && self.peek_index().is_none() && !retargeted {
+            peek_debug(|| format!("sync_preview: can't retarget (selected {}, modal {}, menu {})",
+                self.tab().selected.len(), self.modal.is_some(), self.menu.is_some()));
             self.dismiss_peek_window(cx);
         }
         let entry = (self.peek.is_some() || self.prefs(cx).preview_pane)
@@ -4548,6 +4674,9 @@ impl Explorer {
                     }
                     PreviewKind::Ready(content) => {
                         self.discard_pending_preview();
+                        if matches!(content, PreviewContent::Media(media::Kind::Video)) {
+                            self.probe_video_size(key, entry.path.clone(), cx);
+                        }
                         content
                     }
                 };
@@ -4676,6 +4805,7 @@ impl Explorer {
 
     fn dismiss_peek_window(&mut self, cx: &mut Context<Self>) {
         if let Some(peek) = self.peek.take() {
+            peek_debug(|| format!("dismiss (window {})", peek.window.is_some()));
             self.stop_peek_playback();
             let owner = peek.owner;
             if peek.window.is_some() {
@@ -4684,6 +4814,7 @@ impl Explorer {
                     cx.spawn(async move |this, cx| {
                         // The shared HWND may already belong to a newer opening.
                         if this.read_with(cx, |this, _| !this.peek_is_shown()).unwrap_or(false) {
+                            peek_debug(|| "dismiss: hide hwnd".into());
                             win::hide_peek_hwnd(hwnd);
                         }
                     }).detach();
@@ -6223,7 +6354,6 @@ impl Explorer {
             "new-tab" => ("New tabs open to", self.new_tab_choices(cx)),
             "theme" => ("App theme", self.theme_choices(cx)),
             "hotkey" => ("Quickdraw shortcut", self.hotkey_choices(cx)),
-            "peek-bar" => ("Hide the playback bar after", self.peek_bar_choices(cx)),
             _ => return,
         };
         let position = self.settings_anchors.borrow().get(key).map(|b| b.bottom_left() + point(px(0.), px(4.))).unwrap_or_default();
@@ -6278,14 +6408,6 @@ impl Explorer {
         [("Use system setting", ThemePref::System), ("Light", ThemePref::Light), ("Dark", ThemePref::Dark)]
             .into_iter()
             .map(|(label, t)| item(label, move |this: &mut Explorer, w, cx| this.set_theme(t, w, cx)).checked(theme == t))
-            .collect()
-    }
-
-    fn peek_bar_choices(&self, cx: &App) -> Vec<MenuItem> {
-        let current = cx.global::<Prefs>().peek_bar_seconds;
-        PEEK_BAR_CHOICES
-            .into_iter()
-            .map(|(secs, label)| item(label, move |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.peek_bar_seconds = secs)).checked(current == secs))
             .collect()
     }
 
@@ -7759,14 +7881,6 @@ fn preview_frames(frames: image::Frames<'_>, bounds: Option<(u32, u32)>, cancel:
 }
 
 /// A list entry for an item in the Recycle Bin: its original name and folder, date deleted.
-/// How long Peek's playback bar stays visible; "never hide" is a very long time.
-fn peek_bar_grace(p: &Prefs) -> Duration {
-    match p.peek_bar_seconds {
-        0 => Duration::from_secs(60 * 60 * 24 * 365),
-        s => Duration::from_secs(u64::from(s)),
-    }
-}
-
 /// A folder chosen in Settings with Windows' folder picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderSetting {
@@ -7776,7 +7890,6 @@ pub enum FolderSetting {
 }
 
 /// Playback-bar delays offered in Settings (0 = never hide).
-pub const PEEK_BAR_CHOICES: [(u8, &str); 4] = [(2, "2 seconds"), (3, "3 seconds"), (5, "5 seconds"), (0, "Never")];
 
 /// Quickdraw shortcuts offered in Settings; anything else can be typed into settings.json.
 pub const HOTKEY_PRESETS: [&str; 4] = ["Alt+Space", "Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+`"];

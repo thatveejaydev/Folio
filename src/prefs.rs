@@ -358,10 +358,10 @@ pub struct Prefs {
     pub peek_repeat: bool,
     /// Peek's media starts muted.
     pub peek_muted: bool,
-    /// Seconds before Peek's playback bar hides (0 = never).
-    pub peek_bar_seconds: u8,
     /// Keep a Peek size dragged by the user across restarts.
     pub peek_remember_size: bool,
+    /// Peek fades in each new item (images, text, documents; not video).
+    pub peek_fade: bool,
     /// The remembered Peek size (logical pixels).
     pub peek_size: Option<(f32, f32)>,
     /// Peek opens full screen.
@@ -410,8 +410,8 @@ impl Default for Prefs {
             peek_autoplay: true,
             peek_repeat: false,
             peek_muted: false,
-            peek_bar_seconds: 3,
             peek_remember_size: false,
+            peek_fade: true,
             peek_size: None,
             peek_fullscreen: false,
             col_name: 420.,

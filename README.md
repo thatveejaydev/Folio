@@ -184,8 +184,10 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 - Peek (Space on one selected item) shows images, scrollable text,
   Windows thumbnails, and folder sizes and item counts. Supported audio and video play automatically.
   Peek opens in a rounded window centered on the Explorer window's monitor and fits images and video
-  to that screen. The translucent playback bar hides after three seconds. Settings > Peek sets autoplay,
-  repeat, start muted, volume, the playback-bar delay, full screen and a remembered size.
+  to that screen. The translucent playback bar shows only while the pointer is over the bottom edge.
+  Moving to an MP4, MOV or M4V resizes Peek at once from the file's header, before the player has opened it.
+  Other items fade in (images, text, documents). Settings > Peek sets autoplay, repeat, start muted,
+  volume, full screen, the fade and a remembered size.
   Hover over the top or bottom edge for the corresponding controls, or use Tab to focus them.
   Use Left/Right to seek and Up/Down to browse the current list. Enter opens
   the item, and Space or Esc closes Peek and stops playback. Selecting another single item in the same

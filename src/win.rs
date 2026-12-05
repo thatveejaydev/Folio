@@ -1091,6 +1091,16 @@ mod imp {
         unsafe {
             let _ = SetWindowPos(HWND(hwnd as *mut c_void), None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
+        repaint_peek_now(hwnd);
+    }
+
+    /// Resizing drops the swap chain's contents; until the next WM_PAINT a shown (transparent)
+    /// Peek would vanish for a frame. Paint the new size right away instead. No-op while hidden.
+    fn repaint_peek_now(hwnd: isize) {
+        use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+        unsafe {
+            let _ = RedrawWindow(Some(HWND(hwnd as *mut c_void)), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
     }
 
     /// Puts a decoded image (first frame, BGRA) on the clipboard as a 32-bit DIB with alpha
@@ -1190,6 +1200,7 @@ mod imp {
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
+        repaint_peek_now(hwnd.0 as isize);
     }
 
     /// Covers the whole monitor the owner is on, taskbar included.
@@ -1206,6 +1217,7 @@ mod imp {
             let _ = SetWindowPos(HWND(hwnd as *mut c_void), None, r.left, r.top, r.right - r.left, r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
+        repaint_peek_now(hwnd);
     }
 
     /// The owner's monitor in logical pixels (full screen), with its scale.

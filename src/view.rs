@@ -2726,8 +2726,14 @@ impl Explorer {
         let picture = if let Some(video) = video {
             let surface = video.surface.clone();
             let shown = self.peek_is_shown();
+            // The video window sits behind Peek and shows through this transparent area. Until
+            // it's placed, fill the area: otherwise switching videos showed the desktop through,
+            // as if Peek had closed and reopened.
+            let placed = state.video_shown;
+            let placeable = self.peek_video_placeable;
             div().id("peek-video").role(Role::Image).aria_label("Video playback").size_full()
-                .when(shown, |d| d.child(canvas(move |bounds, window, _| surface.layout(bounds, window), |_, _, _, _| {}).size_full()))
+                .when(!placed, |d| d.bg(black()).rounded(px(PEEK_CORNER_RADIUS - PEEK_BORDER)))
+                .when(shown && placeable, |d| d.child(canvas(move |bounds, window, _| surface.layout(bounds, window), |_, _, _, _| {}).size_full()))
                 .into_any_element()
         } else if kind == media::Kind::Audio || state.has_video == Some(false) {
             div().size_full().bg(bg).rounded(px(PEEK_CORNER_RADIUS - PEEK_BORDER)).flex().items_center().justify_center().text_color(accent)
@@ -2862,7 +2868,7 @@ impl Explorer {
                 with_peek_border(fit_peek_visual(viewport, *width as f32 / dpi, *height as f32 / dpi, false), viewport)
             }
             Some(PreviewContent::Media(media::Kind::Video)) if self.peek_media_status.has_video != Some(false) => {
-                let (width, height) = self.peek_media_status.video_size.map_or((800., 450.), |(w, h)| (w as f32 / dpi, h as f32 / dpi));
+                let (width, height) = self.peek_video_size().map_or((800., 450.), |(w, h)| (w as f32 / dpi, h as f32 / dpi));
                 with_peek_border(fit_peek_visual(viewport, width, height, true), viewport)
             }
             Some(PreviewContent::Media(_)) => size(px(560.), px(290.)).min(&viewport),
@@ -2901,6 +2907,14 @@ impl Explorer {
         let body = match content {
             Some(PreviewContent::Media(kind)) => self.render_peek_media(index, *kind, show_transport, window.scale_factor(), cx),
             _ => self.render_preview_body(true, window.scale_factor(), cx),
+        };
+        // Each new item fades in. Not video: it plays in a native window GPUI can't fade.
+        let fade = cx.global::<Prefs>().peek_fade && !matches!(content, Some(PreviewContent::Media(_)));
+        let body = match self.preview.as_ref().filter(|_| fade) {
+            Some(preview) => div().size_full().child(body)
+                .with_animation(("peek-fade", preview.key as usize), Animation::new(std::time::Duration::from_millis(140)), |d, t| d.opacity(t))
+                .into_any_element(),
+            None => body,
         };
         let image = matches!(content, Some(PreviewContent::Image { .. }));
         // The thumbnail shown while an image decodes is laid out exactly like the image, so
@@ -3848,6 +3862,8 @@ pub struct PeekWindow {
     explorer: WeakEntity<Explorer>,
     owner: isize,
     device_size: Option<(i32, i32)>,
+    /// The size last actually applied to the window (`device_size` is the one requested).
+    applied_size: Option<(i32, i32)>,
     fullscreen: bool,
     _observer: Subscription,
     _release: Subscription,
@@ -3861,7 +3877,7 @@ impl PeekWindow {
         });
         // The window is reused while its Explorer lives and goes with it.
         let release = cx.observe_release_in(explorer, window, |_, _, window, _| window.remove_window());
-        Self { explorer: explorer.downgrade(), owner, device_size: None, fullscreen: false, _observer: observer, _release: release }
+        Self { explorer: explorer.downgrade(), owner, device_size: None, applied_size: None, fullscreen: false, _observer: observer, _release: release }
     }
 
     fn geometry(&self, window: &Window, cx: &App) -> (Size<Pixels>, f32) {
@@ -3894,6 +3910,8 @@ impl PeekWindow {
         })?;
         let device_size = Self::device_size(size, scale);
         self.device_size = Some(device_size);
+        // Applied before the window is shown.
+        self.applied_size = Some(device_size);
         cx.notify();
         window.refresh();
         Some(device_size)
@@ -3907,12 +3925,28 @@ impl Render for PeekWindow {
             return div().into_any_element();
         };
         let (viewport, scale) = self.geometry(window, cx);
+        let applied = self.applied_size;
         let preview = explorer.update(cx, |this, cx| {
             // Sync first: a new selection in the main window retargets Peek here, whichever
             // window renders first; checking before it would blank Peek for a frame.
             this.sync_preview(window, cx);
-            let index = this.peek_index()?;
+            let Some(index) = this.peek_index() else {
+                crate::explorer::peek_debug_state(|| format!("nothing (peek open {})", this.peek_session().is_some()));
+                return None;
+            };
             this.start_peek_media(window, cx);
+            crate::explorer::peek_debug_state(|| {
+                let content = match this.preview.as_ref().map(|p| &p.content) {
+                    Some(PreviewContent::Media(kind)) => format!("{kind:?}"),
+                    Some(PreviewContent::Loading) => "loading".into(),
+                    Some(PreviewContent::ImagePending { .. }) => "image pending".into(),
+                    Some(PreviewContent::Image { .. }) => "image".into(),
+                    Some(_) => "other".into(),
+                    None => "no preview".into(),
+                };
+                format!("{content}: playback {}, video window shown {}, shown {}",
+                    this.peek_playback.is_some(), this.peek_media_status.video_shown, this.peek_is_shown())
+            });
             if this.peek_resizing && !this.peek_fullscreen {
                 // The system sizing loop is running: what the user drags to is the new size.
                 this.peek_user_size = Some(window.viewport_size());
@@ -3922,6 +3956,7 @@ impl Render for PeekWindow {
             let shown_session = this.shown_peek_session();
             let placement = (this.peek_fullscreen, this.peek_user_moved, this.peek_resizing);
             let size_pending = this.peek_size_pending();
+            this.peek_video_placeable = this.peek_resizing || (!size_pending && applied == Some(size));
             Some((size, name, shown_session, placement, size_pending, this.render_peek(index, window, cx)))
         });
         let Some((size, name, shown_session, (fullscreen, moved, resizing), size_pending, contents)) = preview else {
@@ -3933,6 +3968,7 @@ impl Render for PeekWindow {
         if resizing {
             // Already this size; placing it again would fight the sizing loop.
             self.device_size = Some(size);
+            self.applied_size = Some(size);
             self.fullscreen = fullscreen;
         }
         // While the next item's size is still unknown, keep the current size rather than
@@ -3950,6 +3986,7 @@ impl Render for PeekWindow {
                 {
                     return;
                 }
+                crate::explorer::peek_debug(|| format!("resize {width}x{height}"));
                 if fullscreen {
                     win::fullscreen_peek_hwnd(hwnd, owner);
                 } else if moved {
@@ -3957,6 +3994,11 @@ impl Render for PeekWindow {
                 } else {
                     win::center_peek_hwnd(hwnd, owner, width, height);
                 }
+                // Now the video can go in, at the new size.
+                let _ = view.update(cx, |view, cx| {
+                    view.applied_size = Some(size);
+                    cx.notify();
+                });
             }).detach();
         }
         contents

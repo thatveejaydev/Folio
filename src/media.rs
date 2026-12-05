@@ -41,6 +41,8 @@ pub struct Status {
     pub has_video: Option<bool>,
     pub video_size: Option<(u32, u32)>,
     pub video_size_settled: bool,
+    /// The video window has been placed (shown) behind Peek.
+    pub video_shown: bool,
     pub error: Option<String>,
 }
 
@@ -57,6 +59,7 @@ impl Default for Status {
             has_video: None,
             video_size: None,
             video_size_settled: false,
+            video_shown: false,
             error: None,
         }
     }
@@ -467,6 +470,7 @@ mod native {
                 }
                 if !state.ready {
                     if let Ok(item) = mp.GetMediaItem() {
+                        crate::explorer::peek_debug(|| format!("player ready after {} ms", started.elapsed().as_millis()));
                         state.ready = true;
                         state.repeating = options.repeat;
                         if mp.SetVolume(f32::from(options.volume) / 100.).is_ok() {
@@ -514,6 +518,7 @@ mod native {
                         state.video_size = Some((width, native.cy as u32));
                         state.has_video = Some(true);
                         state.video_size_settled = true;
+                        crate::explorer::peek_debug(|| format!("player video size after {} ms", started.elapsed().as_millis()));
                     } else if video_size_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         state.video_size_settled = true;
                     }
@@ -569,6 +574,10 @@ mod native {
                     if target != rect {
                         if let Some(placement) = target.0 {
                             video.place(placement, target.1, layer, mp);
+                            if !state.video_shown {
+                                crate::explorer::peek_debug(|| format!("player video window shown after {} ms", started.elapsed().as_millis()));
+                            }
+                            state.video_shown = true;
                         }
                         rect = target;
                     }
@@ -576,5 +585,160 @@ mod native {
             }
             *status.lock().unwrap() = state.clone();
         }
+    }
+}
+
+/// The display size of an MP4 / MOV / M4V video, read from its header (`moov/trak/tkhd` of the
+/// video track) without opening a player: Peek sizes itself for the next video at once instead
+/// of waiting for Media Foundation. `None` for other containers, rotated video (Media
+/// Foundation reports those as stored), or anything unexpected; Peek then waits for the player.
+pub fn probe_video_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    // Top-level boxes: find `moov` (at the start or, without "fast start", after the media data).
+    let mut pos = 0u64;
+    for _ in 0..64 {
+        if pos + 8 > len {
+            return None;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut head = [0u8; 16];
+        file.read_exact(&mut head[..8]).ok()?;
+        let (mut size, kind) = (u64::from(u32::from_be_bytes(head[..4].try_into().ok()?)), [head[4], head[5], head[6], head[7]]);
+        let mut header = 8;
+        if size == 1 {
+            file.read_exact(&mut head[8..16]).ok()?;
+            size = u64::from_be_bytes(head[8..16].try_into().ok()?);
+            header = 16;
+        } else if size == 0 {
+            size = len - pos;
+        }
+        if size < header {
+            return None;
+        }
+        if &kind == b"moov" {
+            // Headers only; a huge `moov` (hours of sample tables) isn't worth reading here.
+            let body = size - header;
+            if body > 64 << 20 {
+                return None;
+            }
+            let mut moov = vec![0; body as usize];
+            file.read_exact(&mut moov).ok()?;
+            return video_track_size(&moov);
+        }
+        pos += size;
+    }
+    None
+}
+
+/// Child boxes of `data`: (type, body).
+fn mp4_boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        if rest.len() < 8 {
+            return None;
+        }
+        let size = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        let (size, header) = match size {
+            0 => (rest.len(), 8),
+            1 => (usize::try_from(u64::from_be_bytes(rest.get(8..16)?.try_into().ok()?)).ok()?, 16),
+            n => (n, 8),
+        };
+        if size < header || size > rest.len() {
+            return None;
+        }
+        let item = (&rest[4..8], &rest[header..size]);
+        rest = &rest[size..];
+        Some(item)
+    })
+}
+
+fn video_track_size(moov: &[u8]) -> Option<(u32, u32)> {
+    for (_, trak) in mp4_boxes(moov).filter(|(kind, _)| *kind == b"trak") {
+        let video = mp4_boxes(trak)
+            .filter(|(kind, _)| *kind == b"mdia")
+            .flat_map(|(_, mdia)| mp4_boxes(mdia))
+            .any(|(kind, hdlr)| kind == b"hdlr" && hdlr.get(8..12) == Some(b"vide"));
+        if !video {
+            continue;
+        }
+        let (_, tkhd) = mp4_boxes(trak).find(|(kind, _)| *kind == b"tkhd")?;
+        // Version 1 has 64-bit times: 12 more bytes before the shared tail.
+        let start = if tkhd.first() == Some(&1) { 36 } else { 24 };
+        let tail = tkhd.get(start..start + 60)?;
+        let fixed = |i: usize| i32::from_be_bytes(tail[i..i + 4].try_into().unwrap());
+        // 3×3 matrix after layer, group, volume and reserved (16.16): a, b, _, c, d.
+        let (a, b, c, d) = (fixed(16), fixed(20), fixed(28), fixed(32));
+        if b != 0 || c != 0 || a <= 0 || d <= 0 {
+            return None;
+        }
+        let (width, height) = ((fixed(52) as u32) >> 16, (fixed(56) as u32) >> 16);
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    None
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn tkhd(version: u8, matrix: [i32; 9], width: u32, height: u32) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, 0];
+        body.extend(vec![0; if version == 1 { 32 } else { 20 }]);
+        body.extend([0u8; 16]);
+        for m in matrix {
+            body.extend(m.to_be_bytes());
+        }
+        body.extend((width << 16).to_be_bytes());
+        body.extend((height << 16).to_be_bytes());
+        mp4_box(b"tkhd", &body)
+    }
+
+    fn trak(handler: &[u8; 4], tkhd: Vec<u8>) -> Vec<u8> {
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(handler);
+        hdlr.extend([0u8; 12]);
+        let mdia = mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr));
+        mp4_box(b"trak", &[tkhd, mdia].concat())
+    }
+
+    const IDENTITY: [i32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
+
+    fn write(name: &str, parts: &[Vec<u8>]) -> (crate::fs::tests::TempDir, PathBuf) {
+        let t = crate::fs::tests::TempDir::new("probe");
+        let p = t.0.join(name);
+        std::fs::write(&p, parts.concat()).unwrap();
+        (t, p)
+    }
+
+    #[test]
+    fn reads_the_video_track_size_with_moov_after_the_media() {
+        let audio = trak(b"soun", tkhd(0, IDENTITY, 0, 0));
+        let video = trak(b"vide", tkhd(1, IDENTITY, 1280, 720));
+        let moov = mp4_box(b"moov", &[audio, video].concat());
+        let (_t, p) = write("a.mp4", &[mp4_box(b"ftyp", b"isom"), mp4_box(b"mdat", &[0; 100]), moov]);
+        assert_eq!(probe_video_size(&p), Some((1280, 720)));
+    }
+
+    #[test]
+    fn rotated_and_other_containers_are_left_to_the_player() {
+        let rotated = [0, 0x10000, 0, -0x10000, 0, 0, 0, 0, 0x4000_0000];
+        let moov = mp4_box(b"moov", &trak(b"vide", tkhd(0, rotated, 1920, 1080)));
+        let (_t, p) = write("r.mov", &[moov.clone()]);
+        assert_eq!(probe_video_size(&p), None);
+        let (_t2, p2) = write("a.mkv", &[moov]);
+        assert_eq!(probe_video_size(&p2), None);
     }
 }

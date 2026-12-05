@@ -8,7 +8,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::explorer::{Explorer, FolderSetting, PEEK_BAR_CHOICES, ToggleCommandBar, ToggleDetailsPane, TogglePreview, ToggleHidden, ToggleProtected, hotkey_is_custom};
+use crate::explorer::{Explorer, FolderSetting, ToggleCommandBar, ToggleDetailsPane, TogglePreview, ToggleHidden, ToggleProtected, hotkey_is_custom};
 use crate::fs::{self, DriveKind};
 use crate::prefs::{NewTabTarget, Prefs, Startup, ThemePref};
 
@@ -559,9 +559,8 @@ impl Explorer {
         let excludes = p.index_excludes.clone();
         let exclude_exts = p.index_exclude_exts.clone();
         let (preview_pane, details_pane, show_command_bar) = (p.preview_pane, p.details_pane, p.show_command_bar);
-        let (peek_autoplay, peek_repeat, peek_muted, peek_fullscreen, peek_remember) =
-            (p.peek_autoplay, p.peek_repeat, p.peek_muted, p.peek_fullscreen, p.peek_remember_size);
-        let peek_bar = PEEK_BAR_CHOICES.iter().find(|(s, _)| *s == p.peek_bar_seconds).map_or_else(|| format!("{} seconds", p.peek_bar_seconds), |(_, l)| l.to_string());
+        let (peek_autoplay, peek_repeat, peek_muted, peek_fullscreen, peek_remember, peek_fade) =
+            (p.peek_autoplay, p.peek_repeat, p.peek_muted, p.peek_fullscreen, p.peek_remember_size, p.peek_fade);
         let roots = crate::index::Scope::from_prefs(p).roots;
         let mut sections = Vec::new();
 
@@ -710,7 +709,7 @@ impl Explorer {
 
         // ---- Peek
         let mut cards = Vec::new();
-        let peek_toggles: [(&'static str, &'static str, &'static str, &'static str, bool, fn(&mut Prefs, bool)); 4] = [
+        let peek_toggles: [(&'static str, &'static str, &'static str, &'static str, bool, fn(&mut Prefs, bool)); 5] = [
             ("peek-autoplay", "icons/play.svg", "Play audio and video automatically", "Media starts as soon as Peek opens; otherwise press Play", peek_autoplay, |p, on| {
                 p.peek_autoplay = on
             }),
@@ -721,6 +720,9 @@ impl Explorer {
             ("peek-fullscreen", "icons/maximize-2.svg", "Open in full screen", "Peek fills the screen instead of opening as a window", peek_fullscreen, |p, on| {
                 p.peek_fullscreen = on
             }),
+            ("peek-fade", "icons/blend.svg", "Fade between items", "Images, text and documents fade in as Peek moves to them (not video)", peek_fade, |p, on| {
+                p.peek_fade = on
+            }),
         ];
         for (id, ico, title, desc, value, set) in peek_toggles {
             if hit(&[title, desc, "Peek media"]) {
@@ -730,11 +732,6 @@ impl Explorer {
         }
         if hit(&["Volume", "Peek sound audio"]) {
             let first = row("icons/volume-2.svg", "Volume", "Playback volume; also changes with Peek's volume slider").control(self.volume_slider(self.peek_volume, c, cx));
-            cards.push(card(c, first, Vec::new()));
-        }
-        if hit(&["Hide the playback bar after", "Peek controls transport timer"]) {
-            let first = row("icons/timer.svg", "Hide the playback bar after", "Moving the pointer to the bottom edge shows it again")
-                .control(self.combo("peek-bar", "Hide the playback bar after", peek_bar, true, c, cx));
             cards.push(card(c, first, Vec::new()));
         }
         if hit(&["Remember Peek's size", "Peek window resize"]) {
