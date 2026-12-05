@@ -475,6 +475,17 @@ pub fn parse_extensions(text: &str) -> Vec<String> {
     out
 }
 
+/// The extensions (as stored: lower-case, no dot) matching a search, case-insensitively. A
+/// query with a leading dot (".p") matches the start of the extension, otherwise any part.
+pub fn filter_extensions<'a>(exts: &'a [String], query: &str) -> Vec<&'a String> {
+    let q = query.trim().trim_start_matches('*').to_lowercase();
+    let (q, prefix) = match q.strip_prefix('.') {
+        Some(rest) => (rest.to_string(), true),
+        None => (q, false),
+    };
+    exts.iter().filter(|e| if prefix { e.starts_with(&q) } else { e.contains(&q) }).collect()
+}
+
 /// Splits typed folder names ("node_modules, .git; Build Output") into trimmed, distinct ones
 /// (case-insensitively); names with path or wildcard characters are dropped.
 pub fn parse_folder_names(text: &str) -> Vec<String> {
@@ -921,6 +932,16 @@ mod tests {
     fn parses_typed_extensions() {
         assert_eq!(parse_extensions("pek, .CFA; *.tmp  tar.gz pek"), ["pek", "cfa", "tmp", "tar.gz"]);
         assert!(parse_extensions(" , . *.* a\\b").is_empty());
+    }
+
+    #[test]
+    fn filters_extensions_by_search() {
+        let exts: Vec<String> = ["pek", "cfa", "tmp", "tar.gz", "mp4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(filter_extensions(&exts, ""), exts.iter().collect::<Vec<_>>());
+        assert_eq!(filter_extensions(&exts, " P "), ["pek", "tmp", "mp4"]);
+        assert_eq!(filter_extensions(&exts, ".p"), ["pek"]);
+        assert_eq!(filter_extensions(&exts, "*.TAR"), ["tar.gz"]);
+        assert_eq!(filter_extensions(&exts, ".gz"), Vec::<&String>::new());
     }
 
     #[test]

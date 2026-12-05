@@ -162,9 +162,10 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   folders that changed meanwhile; other drives, a lost journal position or changed drives / exclusions
   mean a full rescan at background priority. Drives to index, "Exclude from Quickdraw" (folder background
   menu), excluded folder names (such as `node_modules, .git`, typed comma-separated; every folder with
-  that name is left out wherever it is, matched case-insensitively against the whole name), excluded file types (extensions such as `.pek, .cfa`, typed comma-separated; matched
-  case-insensitively against the end of file names, never folders) and "Quickdraw: re-index now" are in
-  Settings.
+  that name is left out wherever it is, matched case-insensitively against the whole name), excluded
+  file types (extensions such as `.pek, .cfa`, typed comma-separated; matched case-insensitively against
+  the end of file names, never folders; shown as pills, click one to remove it, with a search field that
+  narrows them: `p` matches any part, `.p` the start) and "Quickdraw: re-index now" are in Settings.
 
 **Drag and drop**
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"

@@ -1168,6 +1168,8 @@ pub struct Explorer {
     pub collection_input: Entity<InputState>,
     /// Settings › Quickdraw › Excluded file types: extensions to add.
     pub exclude_ext_input: Entity<InputState>,
+    /// Settings › Quickdraw › Excluded file types: narrows the listed types.
+    pub exclude_ext_filter: Entity<InputState>,
     /// Settings › Quickdraw › Excluded folder names: names to add.
     pub exclude_name_input: Entity<InputState>,
     /// The collection whose folders Settings is editing (0 or a deleted one = the first).
@@ -1205,6 +1207,7 @@ impl Explorer {
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         let collection_input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let exclude_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".pek, .cfa, …"));
+        let exclude_ext_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search excluded types"));
         let exclude_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("node_modules, .git, …"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
@@ -1229,6 +1232,11 @@ impl Explorer {
             subscribe_input(&collection_input, Self::on_collection_input_event, cx),
             subscribe_input(&exclude_ext_input, Self::on_exclude_ext_input_event, cx),
             subscribe_input(&exclude_name_input, Self::on_exclude_name_input_event, cx),
+            subscribe_input(&exclude_ext_filter, |_, _, event, _, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify()
+                }
+            }, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -1401,6 +1409,7 @@ impl Explorer {
             settings_page: "general",
             collection_input,
             exclude_ext_input,
+            exclude_ext_filter,
             exclude_name_input,
             settings_collection: 0,
             sidebar_scroll: ScrollHandle::new(),

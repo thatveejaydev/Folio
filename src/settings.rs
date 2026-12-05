@@ -902,22 +902,40 @@ impl Explorer {
                 let sub = || h_flex().pl(px(56.)).pr_4().py_2p5().gap_3().bg(c.sub).border_t_1().border_color(c.border).text_sm();
                 if exclude_exts.is_empty() {
                     group = group.child(sub().text_color(c.muted).child("No file types are excluded."));
-                }
-                for (i, ext) in exclude_exts.into_iter().enumerate() {
-                    let label = format!(".{ext}");
-                    let remove = self
-                        .control_style(("exclude-ext-remove", i), c, !locked)
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!("Remove {label}")))
-                        .flex_shrink_0()
-                        .child("Remove")
-                        .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| this.remove_search_exclude_ext(ext.clone(), cx))));
+                } else {
+                    let query = self.exclude_ext_filter.read(cx).value().to_string();
+                    let shown = crate::prefs::filter_extensions(&exclude_exts, &query);
+                    let count = if query.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} of {}", shown.len(), exclude_exts.len())
+                    };
                     group = group.child(
                         sub()
-                            .child(icon("icons/file.svg").small().text_color(c.muted).flex_shrink_0())
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .child(remove),
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.exclude_ext_filter).h(px(32.)).prefix(icon("icons/search.svg").small().text_color(c.muted))))
+                            .child(div().flex_shrink_0().text_color(c.muted).child(count)),
                     );
+                    let mut pills = h_flex().flex_wrap().gap_2();
+                    if shown.is_empty() {
+                        pills = pills.child(div().text_color(c.muted).child(format!("No excluded types match \"{}\".", query.trim())));
+                    }
+                    for (i, ext) in shown.into_iter().enumerate() {
+                        let label = format!(".{ext}");
+                        let ext = ext.clone();
+                        pills = pills.child(
+                            self.control_style(("exclude-ext-remove", i), c, !locked)
+                                .h(px(26.))
+                                .px_2p5()
+                                .gap_1p5()
+                                .rounded_full()
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!("Remove {label}")))
+                                .child(label)
+                                .child(icon("icons/x.svg").xsmall().text_color(c.muted))
+                                .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| this.remove_search_exclude_ext(ext.clone(), cx)))),
+                        );
+                    }
+                    group = group.child(sub().items_start().child(pills));
                 }
                 let typed = !self.exclude_ext_input.read(cx).value().trim().is_empty();
                 group = group.child(
