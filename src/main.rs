@@ -3,6 +3,7 @@
 
 mod apps;
 mod explorer;
+mod filedialog;
 mod fs;
 mod hotkey;
 mod icons;
@@ -313,6 +314,7 @@ fn on_agent_event(event: AgentEvent, cx: &mut App) {
         AgentEvent::Search => launcher::toggle(cx),
         AgentEvent::Settings => open_settings(cx),
         AgentEvent::Quit => quit_app(cx),
+        AgentEvent::DialogJump(dialog) => jump_dialog(dialog, cx),
         AgentEvent::HotkeyRegistered(result) => {
             cx.global_mut::<Resident>().hotkey_error = result.err();
             update_tray_texts(cx);
@@ -359,6 +361,41 @@ pub fn apply_background_prefs(cx: &mut App) {
     if let Err(e) = tray::set_autostart(autostart) {
         eprintln!("folio: {e}");
     }
+    tray::set_dialog_jump(cx.global::<Prefs>().dialog_jump);
+}
+
+/// Applies "Open folders in Folio" (the primary instance only, so a second copy never
+/// repoints it).
+pub fn apply_file_manager_pref(cx: &mut App) -> Result<(), String> {
+    if !cx.global::<Resident>().primary {
+        return Ok(());
+    }
+    tray::set_default_file_manager(cx.global::<Prefs>().default_file_manager)
+}
+
+/// The folder shown in the Explorer window used last, if it shows one.
+fn current_folder(cx: &mut App) -> Option<PathBuf> {
+    let windows = explorer_windows(cx);
+    let hwnds: Vec<isize> = windows.iter().map(|(h, _)| h.update(cx, |_, w, _| win::native_window_id(w)).unwrap_or(0)).collect();
+    let ix = filedialog::topmost_of(&hwnds).or(windows.len().checked_sub(1))?;
+    match &windows[ix].1.read(cx).tab().location {
+        Location::Dir(p) | Location::Search { root: p, .. } => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// Ctrl+G in a file dialog: show the folder open in Folio there.
+fn jump_dialog(dialog: isize, cx: &mut App) {
+    let Some(dir) = current_folder(cx) else {
+        filedialog::beep();
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = filedialog::navigate(dialog, &dir, None) {
+            eprintln!("folio: {e}");
+            filedialog::beep();
+        }
+    });
 }
 
 /// Registers the configured hotkey with the agent (the outcome comes back as an event).
@@ -401,10 +438,19 @@ fn on_forwarded(req: Request, cx: &mut App) {
     open_default_window(cx);
 }
 
+/// Undoes Windows' quoting of a drive root: `"%1"` for `C:\` becomes `"C:\"`, which reads
+/// as `C:"` (the backslash escapes the quote). Quotes can't be in a path, so drop them.
+fn clean_shell_arg(arg: &str) -> String {
+    let arg = arg.trim_end_matches('"');
+    let b = arg.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { format!("{arg}\\") } else { arg.to_string() }
+}
+
 /// Command line: `folio [PATH]`. A folder opens in that folder; a file opens its folder
 /// with the file selected. Relative paths and %VARIABLES% are resolved.
 fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, bool) {
-    if let Some(arg) = req.target() {
+    if let Some(arg) = req.target().map(clean_shell_arg) {
+        let arg = arg.as_str();
         if let Some(server) = fs::bare_server(&fs::expand_env(arg)) {
             return (Location::Server(server), None, true);
         }
@@ -485,6 +531,10 @@ fn main() {
             .detach();
         }
         apply_background_prefs(cx);
+        // Re-applied each start so the entries follow the installed exe.
+        if let Err(e) = apply_file_manager_pref(cx) {
+            eprintln!("folio: {e}");
+        }
         if !background {
             match session {
                 Some((tabs, active)) => open_window_tabs(tabs, active, cx),
@@ -517,6 +567,14 @@ fn main() {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn shell_args_are_unquoted() {
+        assert_eq!(clean_shell_arg(r#"C:""#), r"C:\");
+        assert_eq!(clean_shell_arg(r"D:\Projects"), r"D:\Projects");
+        assert_eq!(clean_shell_arg(r#"D:\Projects""#), r"D:\Projects");
+        assert_eq!(clean_shell_arg("notes.txt"), "notes.txt");
+    }
 
     #[test]
     fn off_screen_windows_are_recovered() {

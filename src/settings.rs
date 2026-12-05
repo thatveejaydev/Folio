@@ -609,6 +609,7 @@ impl Explorer {
         let (restore_tabs, show_ext, show_boxes, show_thumbs) = (p.restore_tabs, p.show_extensions, p.show_checkboxes, p.show_thumbnails);
         let (show_hidden, show_protected, tree_follow, show_network) = (p.show_hidden, p.show_protected && p.show_hidden, p.tree_follow, p.show_network);
         let (background, autostart) = (p.run_in_background, p.start_with_windows && p.run_in_background);
+        let (file_manager, dialog_jump) = (p.default_file_manager, p.dialog_jump);
         let hotkey = if hotkey_is_custom(p) { format!("Custom: {}", p.hotkey) } else { p.hotkey.clone() };
         let excludes = p.index_excludes.clone();
         let exclude_exts = p.index_exclude_exts.clone();
@@ -1041,6 +1042,30 @@ impl Explorer {
             cards.push(card(c, first, nested));
         }
         sections.push(Section { id: "background", title: "Background", cards });
+
+        // ---- Windows integration
+        let mut cards = Vec::new();
+        if hit(&["Open folders in Folio", "default file manager explorer win+e replace folders drives"]) {
+            let first = row("icons/folder-open.svg", "Open folders in Folio", "Win+E and folders opened from other apps open in Folio instead of File Explorer")
+                .enabled(primary)
+                .control(self.switch("default-file-manager", "Open folders in Folio", file_manager, primary, c, cx, |this, on, _, cx| {
+                    this.set_default_file_manager(on, cx)
+                }));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Use Folio in Open and Save dialogs", "file dialog attach upload ctrl+g jump browse"]) {
+            let first = row(
+                "icons/folder-input.svg",
+                "Use Folio in Open and Save dialogs",
+                "In another app's Open or Save dialog, Ctrl+G goes to the folder open in Folio, and Quickdraw results go into the dialog. Needs Folio in the notification area.",
+            )
+            .enabled(primary && background)
+            .control(self.switch("dialog-jump", "Use Folio in Open and Save dialogs", dialog_jump, primary && background, c, cx, |this, on, _, cx| {
+                this.set_dialog_jump(on, cx)
+            }));
+            cards.push(card(c, first, Vec::new()));
+        }
+        sections.push(Section { id: "integration", title: "Windows integration", cards });
 
         // ---- About
         let mut cards = Vec::new();

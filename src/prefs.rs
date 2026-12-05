@@ -436,6 +436,11 @@ pub struct Prefs {
     pub start_with_windows: bool,
     /// The global search shortcut, e.g. "Alt+Space".
     pub hotkey: String,
+    /// Folders, drives and Win+E open in Folio instead of File Explorer.
+    pub default_file_manager: bool,
+    /// In other apps' Open / Save dialogs, Ctrl+G shows the folder open in Folio and Quickdraw
+    /// results go into the dialog.
+    pub dialog_jump: bool,
     /// Drives / folders the search index covers (`None` = every fixed drive).
     pub index_drives: Option<Vec<PathBuf>>,
     /// Folders left out of the search index (besides the built-in system ones).
@@ -510,6 +515,8 @@ impl Default for Prefs {
             run_in_background: true,
             start_with_windows: false,
             hotkey: crate::hotkey::DEFAULT.to_string(),
+            default_file_manager: false,
+            dialog_jump: true,
             index_drives: None,
             index_excludes: Vec::new(),
             index_exclude_exts: Vec::new(),

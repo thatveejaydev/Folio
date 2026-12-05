@@ -26,7 +26,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn run_hooks() {
     // A downloaded update is applied from Settings (or the next "Restart now"), never by a
     // plain launch: that launch may be a second process forwarding to a running Folio.
-    VelopackApp::build().set_auto_apply_on_startup(false).run();
+    VelopackApp::build()
+        .set_auto_apply_on_startup(false)
+        // Folders must not keep opening a Folio that's gone.
+        .on_before_uninstall_fast_callback(|_| {
+            crate::tray::remove_default_file_manager();
+            let _ = crate::tray::set_autostart(false);
+        })
+        .run();
 }
 
 #[derive(Clone, Debug, PartialEq)]

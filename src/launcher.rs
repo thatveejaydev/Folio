@@ -90,6 +90,9 @@ struct Launcher {
     hidden_seq: u64,
     /// Bumped on every settings change that needs a restart, so a burst of them restarts once.
     restart_seq: u64,
+    /// The Open / Save dialog that was in front when Quickdraw opened: Enter on a file or
+    /// folder sends it there instead of opening it.
+    dialog: Option<isize>,
 }
 
 /// How long indexing waits after a drive / exclusion change before restarting, so several
@@ -315,8 +318,11 @@ pub fn toggle(cx: &mut App) {
 }
 
 pub fn show(cx: &mut App) {
+    let dialog = if cx.global::<Prefs>().dialog_jump { crate::filedialog::foreground_dialog() } else { None };
     let Some((handle, palette, hwnd)) = ensure_window(cx) else { return };
-    launcher(cx).visible = true;
+    let l = launcher(cx);
+    l.visible = true;
+    l.dialog = dialog;
     refresh_apps(cx);
     refresh_recent(cx);
     let _ = handle.update(cx, |_, window, cx| palette.update(cx, |p, cx| p.on_show(window, cx)));
@@ -850,6 +856,19 @@ impl Palette {
             HitKind::File { .. } | HitKind::Collection { .. } => None,
         };
         let is_dir = matches!(hit.kind, HitKind::File { is_dir: true });
+        // Opened from a file dialog: Enter fills the dialog in (apps still launch).
+        let dialog = cx.try_global::<Launcher>().and_then(|l| l.dialog);
+        if let (How::Open, Some(dialog), Some(path), None) = (how, dialog, hit.path.clone(), &app) {
+            self.record(&hit, i, cx);
+            cx.defer(hide);
+            std::thread::spawn(move || {
+                if let Err(e) = crate::filedialog::send_path(dialog, &path, is_dir) {
+                    eprintln!("folio: {e}");
+                    crate::filedialog::beep();
+                }
+            });
+            return;
+        }
         // In-process actions.
         match how {
             How::Open if is_dir => {
@@ -972,8 +991,11 @@ impl Palette {
             .into_any_element()
     }
 
-    fn hints(&self) -> &'static str {
+    fn hints(&self, cx: &App) -> &'static str {
+        let dialog = cx.try_global::<Launcher>().is_some_and(|l| l.dialog.is_some());
         match self.hit(self.selected).map(|h| &h.kind) {
+            Some(HitKind::File { is_dir: true }) if dialog => "Enter show in the dialog · Ctrl+Enter show in parent",
+            Some(HitKind::File { .. }) if dialog => "Enter pick in the dialog · Ctrl+Enter show in Folio",
             Some(HitKind::App(_)) => "Enter open · Ctrl+Shift+Enter as admin · Ctrl+Enter file location",
             Some(HitKind::Collection { .. }) => "Enter show in the sidebar · Ctrl+Enter open all in tabs",
             Some(HitKind::File { is_dir: true }) => "Enter open in Folio · Ctrl+Enter show in parent · Ctrl+Shift+C copy path",
@@ -1142,7 +1164,7 @@ impl Render for Palette {
                     .text_xs()
                     .text_color(muted)
                     .child(div().flex_1().min_w_0().truncate().child(status))
-                    .child(div().flex_shrink_0().child(self.hints())),
+                    .child(div().flex_shrink_0().child(self.hints(cx))),
             )
     }
 }

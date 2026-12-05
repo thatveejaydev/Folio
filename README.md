@@ -18,7 +18,7 @@ Rust >= 1.100; no MSVC Build Tools are installed).
 
 Settings live in `%APPDATA%\Folio\settings.json` (override the folder with `FOLIO_CONFIG_DIR`).
 Debug builds default to `%APPDATA%\Folio-dev` instead, which also gives them their own single-instance
-names and never touches the "Start with Windows" entry, so `cargo run` runs beside an installed Folio
+names and never touches the "Start with Windows" or "Open folders in Folio" entries, so `cargo run` runs beside an installed Folio
 without forwarding to it or changing its settings, history or index.
 Set `FOLIO_DEBUG=1` to log drag-and-drop diagnostics to stderr.
 
@@ -125,6 +125,21 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   Folder column. A banner shows the root and query, progress, and Stop / Rerun / Clear search. Folders that
   couldn't be read are reported ("Incomplete", with a list). "Open file location" jumps to the item and Back
   returns to the same results, selection and scroll without searching again.
+
+**Windows integration** (Settings › Windows integration)
+- Open folders in Folio (off by default): Win+E and folders or drives opened from other apps open in Folio.
+  Per user, no admin rights: adds an "Open in Folio" verb to folders and drives in `HKCU\Software\Classes`,
+  makes it their default, and redirects Win+E's "new window" command. Turning it off (or uninstalling) removes
+  only those entries. Re-applied at each start of the primary instance so it follows the installed exe; a
+  shell-quoted drive root (`"C:\"`, which arrives as `C:"`) is read as `C:\`. "Show in folder" commands that
+  call `SHOpenFolderAndSelectItems` still open File Explorer.
+- Use Folio in Open and Save dialogs (on by default, needs the tray): other apps' file dialogs run inside
+  those apps and can't be replaced, so Folio steers them instead. While an Open / Save / folder-picker dialog
+  is in front, Ctrl+G (registered only then) makes it show the folder open in the Folio window used last.
+  Quickdraw opened over such a dialog sends results to it: Enter on a folder shows it there, Enter on a file
+  shows its folder with the name filled in (nothing is confirmed; you press Open / Save). The dialog's typed
+  file name (a Save dialog's suggestion) is put back after jumping. Dialogs of apps running as administrator
+  can't be steered.
 
 **Quickdraw (Alt+Space)**
 - Folio keeps running in the notification area (tray icon: Open, Search, Settings, Quit) so a global
@@ -321,6 +336,7 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
 - `src/apps.rs` – Start-menu apps
 - `src/search.rs` – matching and ranking
 - `src/launcher.rs` – Quickdraw, the search palette window
+- `src/filedialog.rs` – steering other apps' Open / Save dialogs (Ctrl+G, Quickdraw results)
 - `src/update.rs` – Velopack install hooks, update check / download, restart to update
 - `release.ps1` – build, package and publish a release
 - `build.rs` – embeds `assets/ferrule-open-fit.ico` as the application icon (exe, windows, tray); needs

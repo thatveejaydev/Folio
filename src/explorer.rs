@@ -6528,6 +6528,19 @@ impl Explorer {
         crate::apply_background_prefs(cx);
     }
 
+    pub fn set_default_file_manager(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.default_file_manager = on);
+        if let Err(e) = crate::apply_file_manager_pref(cx) {
+            self.update_prefs(cx, |p| p.default_file_manager = !on);
+            self.announce(e);
+        }
+    }
+
+    pub fn set_dialog_jump(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.dialog_jump = on);
+        crate::apply_background_prefs(cx);
+    }
+
     pub fn set_start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_prefs(cx, |p| p.start_with_windows = on);
         crate::apply_background_prefs(cx);
