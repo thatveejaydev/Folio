@@ -2623,6 +2623,31 @@ impl Explorer {
         cx.notify();
     }
 
+    /// The tab already showing `location` (folders compared case-insensitively), active tab first.
+    pub fn tab_showing(&self, location: &Location) -> Option<usize> {
+        let shows = |t: &Tab| match (&t.location, location) {
+            (Location::Dir(a), Location::Dir(b)) => fs::same_path_lexical(a, b),
+            (a, b) => a == b,
+        };
+        if shows(self.tab()) {
+            return Some(self.active);
+        }
+        self.tabs.iter().position(shows)
+    }
+
+    /// Switches to tab `ix` and, when given, selects `select` in it (reloading the listing).
+    pub fn focus_tab_selecting(&mut self, ix: usize, select: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab(ix, window, cx);
+        if select.is_some() {
+            let location = self.tab().location.clone();
+            self.navigate_with(location, select, window, cx);
+        }
+        self.editing_path = false;
+        self.marquee = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
     pub fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;

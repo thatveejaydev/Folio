@@ -150,8 +150,9 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   to the index, never sent anywhere). `cargo test --release replay_pick_log -- --ignored --nocapture`
   replays it on the saved index and prints top-result share, top-3 share and mean reciprocal rank;
   `regression_queries` in `search.rs` holds queries that must keep their top result.
-- Enter opens (folders open in Folio: a new tab in the most recent window, or a new window if none is
-  open), Ctrl+Enter shows the item in Folio (the same way), Ctrl+Shift+Enter runs as
+- Enter opens (folders open in Folio: switches to a tab already showing the folder, in the most recent
+  window that has one, else a new tab in the most recent window, or a new window if none is open),
+  Ctrl+Enter shows the item in Folio (the same way), Ctrl+Shift+Enter runs as
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
   right-click shows the Windows menu; drag a result into other apps. A key pressed before the results for
   the latest typing arrive waits for them (it never opens a result of the previous query).

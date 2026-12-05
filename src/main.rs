@@ -186,6 +186,18 @@ pub fn open_window_with_tab(tab: explorer::ClosedTab, bounds: Bounds<Pixels>, cx
 /// Opens `location` in a new tab of the most recent Explorer window (brought forward), or in
 /// a new window if none is open.
 pub fn open_in_tab(location: Location, select: Option<PathBuf>, cx: &mut App) {
+    // Reuse a tab already showing the location, in the most recent window that has one.
+    let existing = explorer_windows(cx)
+        .into_iter()
+        .rev()
+        .find_map(|(handle, entity)| entity.read(cx).tab_showing(&location).map(|ix| (handle, entity, ix)));
+    if let Some((handle, entity, ix)) = existing {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            entity.update(cx, |e, cx| e.focus_tab_selecting(ix, select, window, cx));
+        });
+        return;
+    }
     let Some((handle, entity)) = explorer_windows(cx).last().cloned() else {
         open_window(location, select, cx);
         return;
