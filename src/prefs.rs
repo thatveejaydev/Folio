@@ -379,6 +379,8 @@ pub struct Prefs {
     pub index_excludes: Vec<PathBuf>,
     /// File extensions left out of the search index (lower-case, no dot, e.g. "pek").
     pub index_exclude_exts: Vec<String>,
+    /// Folder names left out of the search index wherever they are (e.g. "node_modules").
+    pub index_exclude_names: Vec<String>,
     /// Old (lifetime counts without dates). Read for migration, never written.
     #[serde(skip_serializing)]
     pub launch_counts: HashMap<String, u32>,
@@ -447,6 +449,7 @@ impl Default for Prefs {
             index_drives: None,
             index_excludes: Vec::new(),
             index_exclude_exts: Vec::new(),
+            index_exclude_names: Vec::new(),
             launch_counts: HashMap::new(),
             launches: HashMap::new(),
             picks: Vec::new(),
@@ -467,6 +470,22 @@ pub fn parse_extensions(text: &str) -> Vec<String> {
         }
         if !out.contains(&e) {
             out.push(e);
+        }
+    }
+    out
+}
+
+/// Splits typed folder names ("node_modules, .git; Build Output") into trimmed, distinct ones
+/// (case-insensitively); names with path or wildcard characters are dropped.
+pub fn parse_folder_names(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(|c: char| c == ',' || c == ';' || c == '\n') {
+        let n = part.trim().trim_end_matches(|c| c == '\\' || c == '/').trim();
+        if n.is_empty() || n == "." || n == ".." || n.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+            continue;
+        }
+        if !out.iter().any(|o| o.to_lowercase() == n.to_lowercase()) {
+            out.push(n.to_string());
         }
     }
     out
@@ -902,6 +921,12 @@ mod tests {
     fn parses_typed_extensions() {
         assert_eq!(parse_extensions("pek, .CFA; *.tmp  tar.gz pek"), ["pek", "cfa", "tmp", "tar.gz"]);
         assert!(parse_extensions(" , . *.* a\\b").is_empty());
+    }
+
+    #[test]
+    fn parses_typed_folder_names() {
+        assert_eq!(parse_folder_names("node_modules, .git; Build Output\\ ;NODE_MODULES"), ["node_modules", ".git", "Build Output"]);
+        assert!(parse_folder_names(" , . .. a\\b c/d *.tmp").is_empty());
     }
 
     #[test]

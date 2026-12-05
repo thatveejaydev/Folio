@@ -1168,6 +1168,8 @@ pub struct Explorer {
     pub collection_input: Entity<InputState>,
     /// Settings › Quickdraw › Excluded file types: extensions to add.
     pub exclude_ext_input: Entity<InputState>,
+    /// Settings › Quickdraw › Excluded folder names: names to add.
+    pub exclude_name_input: Entity<InputState>,
     /// The collection whose folders Settings is editing (0 or a deleted one = the first).
     pub settings_collection: u64,
     pub sidebar_scroll: ScrollHandle,
@@ -1203,6 +1205,7 @@ impl Explorer {
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         let collection_input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let exclude_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".pek, .cfa, …"));
+        let exclude_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("node_modules, .git, …"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
                                handler: fn(&mut Self, &Entity<InputState>, &InputEvent, &mut Window, &mut Context<Self>),
@@ -1225,6 +1228,7 @@ impl Explorer {
             subscribe_input(&settings_filter, Self::on_settings_filter_event, cx),
             subscribe_input(&collection_input, Self::on_collection_input_event, cx),
             subscribe_input(&exclude_ext_input, Self::on_exclude_ext_input_event, cx),
+            subscribe_input(&exclude_name_input, Self::on_exclude_name_input_event, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -1397,6 +1401,7 @@ impl Explorer {
             settings_page: "general",
             collection_input,
             exclude_ext_input,
+            exclude_name_input,
             settings_collection: 0,
             sidebar_scroll: ScrollHandle::new(),
             sidebar_reveal: Cell::new(None),
@@ -6550,6 +6555,37 @@ impl Explorer {
     pub fn remove_search_exclude_ext(&mut self, ext: String, cx: &mut Context<Self>) {
         self.update_prefs(cx, |p| p.index_exclude_exts.retain(|e| *e != ext));
         self.announce(format!(".{ext} files are back in Quickdraw"));
+        crate::launcher::restart(cx);
+    }
+
+    fn on_exclude_name_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::PressEnter { .. } => self.add_search_exclude_names(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }
+    }
+
+    /// Leaves every folder with the names typed in Settings out of Quickdraw, wherever it is.
+    pub fn add_search_exclude_names(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = crate::prefs::parse_folder_names(&self.exclude_name_input.read(cx).value());
+        let have = &cx.global::<Prefs>().index_exclude_names;
+        let new: Vec<String> = typed.into_iter().filter(|n| !have.iter().any(|h| h.to_lowercase() == n.to_lowercase())).collect();
+        self.exclude_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if new.is_empty() {
+            cx.notify();
+            return;
+        }
+        let list = new.join(", ");
+        self.update_prefs(cx, |p| p.index_exclude_names.extend(new));
+        self.announce(format!("Folders named {list} are left out of Quickdraw"));
+        crate::launcher::restart(cx);
+    }
+
+    /// Puts folders with this name back in Quickdraw.
+    pub fn remove_search_exclude_name(&mut self, name: String, cx: &mut Context<Self>) {
+        self.update_prefs(cx, |p| p.index_exclude_names.retain(|n| *n != name));
+        self.announce(format!("Folders named {name} are back in Quickdraw"));
         crate::launcher::restart(cx);
     }
 

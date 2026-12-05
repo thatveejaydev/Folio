@@ -161,7 +161,8 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   change-journal position (read without administrator rights), so the next start lists again only the
   folders that changed meanwhile; other drives, a lost journal position or changed drives / exclusions
   mean a full rescan at background priority. Drives to index, "Exclude from Quickdraw" (folder background
-  menu), excluded file types (extensions such as `.pek, .cfa`, typed comma-separated; matched
+  menu), excluded folder names (such as `node_modules, .git`, typed comma-separated; every folder with
+  that name is left out wherever it is, matched case-insensitively against the whole name), excluded file types (extensions such as `.pek, .cfa`, typed comma-separated; matched
   case-insensitively against the end of file names, never folders) and "Quickdraw: re-index now" are in
   Settings.
 
