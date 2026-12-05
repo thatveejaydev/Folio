@@ -14,10 +14,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Take, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::fs::{ATTR_HIDDEN, ATTR_REPARSE, ATTR_SYSTEM};
@@ -566,7 +566,10 @@ impl Index {
                 }
             }
         }
-        out.marks = self.marks.iter().filter_map(|m| (map[m.root as usize] != NO_PARENT).then(|| Mark { root: map[m.root as usize], ..*m })).collect();
+        out.marks = self.marks.iter().filter_map(|m| {
+            let &root = map.get(m.root as usize)?;
+            (root != NO_PARENT).then_some(Mark { root, ..*m })
+        }).collect();
         *self = out;
     }
 
@@ -599,54 +602,56 @@ impl Index {
     const MAGIC: &'static [u8; 4] = b"FRIX";
     const VERSION: u32 = 2;
 
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        CacheWriter::claim(path.to_path_buf()).save(self)
+    }
+
+    fn write_snapshot(&self, file: std::fs::File) -> std::io::Result<()> {
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+        w.write_all(Self::MAGIC)?;
+        w.write_all(&Self::VERSION.to_le_bytes())?;
+        w.write_all(&self.scope.to_le_bytes())?;
+        // Names: all lengths, then all bytes.
+        w.write_all(&(self.names.len() as u32).to_le_bytes())?;
+        for id in 0..self.names.len() as u32 {
+            w.write_all(&(self.names.get(id).len() as u16).to_le_bytes())?;
         }
-        let tmp = path.with_extension("bin.tmp");
-        {
-            let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-            w.write_all(Self::MAGIC)?;
-            w.write_all(&Self::VERSION.to_le_bytes())?;
-            w.write_all(&self.scope.to_le_bytes())?;
-            // Names: all lengths, then all bytes.
-            w.write_all(&(self.names.len() as u32).to_le_bytes())?;
-            for id in 0..self.names.len() as u32 {
-                w.write_all(&(self.names.get(id).len() as u16).to_le_bytes())?;
-            }
-            for id in 0..self.names.len() as u32 {
-                w.write_all(self.names.get(id).as_bytes())?;
-            }
-            w.write_all(&(self.nodes.len() as u32).to_le_bytes())?;
-            for n in &self.nodes {
-                w.write_all(&n.name.to_le_bytes())?;
-                w.write_all(&n.parent.to_le_bytes())?;
-                w.write_all(&n.flags.to_le_bytes())?;
-                w.write_all(&n.mtime.to_le_bytes())?;
-            }
-            let ids: Vec<(&(u32, u64), &u32)> = self.ids.iter().filter(|(_, n)| !self.nodes[**n as usize].is_deleted()).collect();
-            w.write_all(&(ids.len() as u32).to_le_bytes())?;
-            for (&(root, id), &node) in ids {
-                w.write_all(&root.to_le_bytes())?;
-                w.write_all(&id.to_le_bytes())?;
-                w.write_all(&node.to_le_bytes())?;
-            }
-            w.write_all(&(self.marks.len() as u32).to_le_bytes())?;
-            for m in &self.marks {
-                w.write_all(&m.root.to_le_bytes())?;
-                w.write_all(&m.journal.to_le_bytes())?;
-                w.write_all(&m.next.to_le_bytes())?;
-            }
-            w.flush()?;
+        for id in 0..self.names.len() as u32 {
+            w.write_all(self.names.get(id).as_bytes())?;
         }
-        std::fs::rename(&tmp, path)
+        w.write_all(&(self.nodes.len() as u32).to_le_bytes())?;
+        for n in &self.nodes {
+            w.write_all(&n.name.to_le_bytes())?;
+            w.write_all(&n.parent.to_le_bytes())?;
+            w.write_all(&n.flags.to_le_bytes())?;
+            w.write_all(&n.mtime.to_le_bytes())?;
+        }
+        let ids: Vec<(&(u32, u64), &u32)> = self.ids.iter().filter(|(_, n)| !self.nodes[**n as usize].is_deleted()).collect();
+        w.write_all(&(ids.len() as u32).to_le_bytes())?;
+        for (&(root, id), &node) in ids {
+            w.write_all(&root.to_le_bytes())?;
+            w.write_all(&id.to_le_bytes())?;
+            w.write_all(&node.to_le_bytes())?;
+        }
+        w.write_all(&(self.marks.len() as u32).to_le_bytes())?;
+        for m in &self.marks {
+            w.write_all(&m.root.to_le_bytes())?;
+            w.write_all(&m.journal.to_le_bytes())?;
+            w.write_all(&m.next.to_le_bytes())?;
+        }
+        w.flush()
     }
 
     pub fn load(path: &Path) -> Option<Index> {
-        let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path).ok()?);
+        let file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut r = BufReader::with_capacity(1 << 20, file).take(len);
+        // Approximate peak memory budget, including decoded tables and their lookup maps.
+        let mut budget = 2usize * 1024 * 1024 * 1024;
         let mut b4 = [0u8; 4];
         let mut b8 = [0u8; 8];
-        let mut u32_ = |r: &mut BufReader<std::fs::File>| -> Option<u32> {
+        let mut u32_ = |r: &mut Take<BufReader<std::fs::File>>| -> Option<u32> {
             r.read_exact(&mut b4).ok()?;
             Some(u32::from_le_bytes(b4))
         };
@@ -659,28 +664,44 @@ impl Index {
         let mut ix = Index { scope: u64::from_le_bytes(b8), ..Index::default() };
         // Names. Reject anything inconsistent rather than trusting it.
         let count = u32_(&mut r)? as usize;
-        ix.names.entries.reserve_exact(count.min(1 << 26));
-        ix.names.noise.reserve_exact(count.min(1 << 26));
-        ix.names.lookup.reserve(count.min(1 << 26));
-        let mut lens = vec![0u8; count.checked_mul(2)?];
-        r.read_exact(&mut lens).ok()?;
-        let total: usize = lens.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).sum();
-        let mut blob = vec![0u8; total];
-        r.read_exact(&mut blob).ok()?;
-        ix.names.bytes.reserve(total + total / 16);
+        let lens_len = count.checked_mul(2)?;
+        if (lens_len as u64).checked_add(12)? > r.limit() {
+            return None;
+        }
+        budget = budget.checked_sub(count.checked_mul(56)?)?;
+        let lens = read_cache_block(&mut r, lens_len, 12)?;
+        let total = lens.chunks_exact(2).try_fold(0usize, |sum, b| {
+            sum.checked_add(u16::from_le_bytes([b[0], b[1]]) as usize)
+        })?;
+        // The on-disk name, its folded form, and the contiguous search buffer.
+        budget = budget.checked_sub(total.checked_mul(8)?)?;
+        let blob = read_cache_block(&mut r, total, 12)?;
+        ix.names.entries.try_reserve_exact(count).ok()?;
+        ix.names.noise.try_reserve_exact(count).ok()?;
+        ix.names.lookup.try_reserve(count).ok()?;
+        ix.names.low_starts.try_reserve_exact(count.checked_add(1)?).ok()?;
+        ix.names.masks.try_reserve_exact(count).ok()?;
+        ix.names.bytes.try_reserve_exact(total).ok()?;
+        ix.names.low.try_reserve_exact(total.checked_add(count)?).ok()?;
         let mut at = 0;
         for b in lens.chunks_exact(2) {
             let len = u16::from_le_bytes([b[0], b[1]]) as usize;
             let s = std::str::from_utf8(&blob[at..at + len]).ok()?;
             at += len;
+            // Reserve ahead of push so growing the arenas can fail cleanly.
+            let folded_capacity = if s.is_ascii() { len } else { len.checked_mul(3)? };
+            ix.names.bytes.try_reserve(if s.is_ascii() { len } else { len.checked_add(folded_capacity)? }).ok()?;
+            ix.names.low.try_reserve(folded_capacity.checked_add(1)?).ok()?;
             let id = ix.names.push(s);
             ix.names.lookup.entry(exact_hash(s.as_bytes())).or_insert(id);
         }
+        drop(lens);
+        drop(blob);
         let count = u32_(&mut r)? as usize;
         let names = ix.names.len() as u32;
-        ix.nodes.reserve_exact(count);
-        let mut block = vec![0u8; count.checked_mul(14)?];
-        r.read_exact(&mut block).ok()?;
+        budget = budget.checked_sub(count.checked_mul(96)?)?;
+        let block = read_cache_block(&mut r, count.checked_mul(14)?, 8)?;
+        ix.nodes.try_reserve_exact(count).ok()?;
         for (i, rec) in block.chunks_exact(14).enumerate() {
             let n = Node {
                 name: u32::from_le_bytes(rec[0..4].try_into().unwrap()),
@@ -693,8 +714,14 @@ impl Index {
             }
             ix.nodes.push(n);
         }
+        drop(block);
         let nodes = ix.nodes.len() as u32;
         let count = u32_(&mut r)? as usize;
+        if (count as u64).checked_mul(16)?.checked_add(4)? > r.limit() {
+            return None;
+        }
+        budget = budget.checked_sub(count.checked_mul(48)?)?;
+        ix.ids.try_reserve(count).ok()?;
         for _ in 0..count {
             let root = u32_(&mut r)?;
             r.read_exact(&mut b8).ok()?;
@@ -705,6 +732,10 @@ impl Index {
             ix.ids.insert((root, u64::from_le_bytes(b8)), node);
         }
         let count = u32_(&mut r)? as usize;
+        if (count as u64).checked_mul(20)? != r.limit() || count.checked_mul(size_of::<Mark>())? > budget {
+            return None;
+        }
+        ix.marks.try_reserve_exact(count).ok()?;
         for _ in 0..count {
             let root = u32_(&mut r)?;
             r.read_exact(&mut b8).ok()?;
@@ -717,6 +748,78 @@ impl Index {
         }
         ix.relink();
         Some(ix)
+    }
+}
+
+/// Read a section only if it fits in the file and leaves room for later headers.
+fn read_cache_block<R: Read>(r: &mut Take<R>, bytes: usize, trailing: u64) -> Option<Vec<u8>> {
+    if (bytes as u64).checked_add(trailing)? > r.limit() {
+        return None;
+    }
+    let mut block = Vec::new();
+    block.try_reserve_exact(bytes).ok()?;
+    block.resize(bytes, 0);
+    r.read_exact(&mut block).ok()?;
+    Some(block)
+}
+
+/// The newest service for a cache path owns publication. An older service can finish
+/// staging its snapshot, but can't publish it after its replacement claims the path.
+struct CacheWriter {
+    path: PathBuf,
+    owner: Arc<Mutex<usize>>,
+    generation: usize,
+}
+
+impl CacheWriter {
+    fn claim(path: PathBuf) -> Self {
+        static OWNERS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<usize>>>>> = OnceLock::new();
+        let mut owners = OWNERS.get_or_init(Default::default).lock().unwrap();
+        owners.retain(|_, owner| owner.strong_count() > 0);
+        let owner = owners.get(&path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let owner = Arc::new(Mutex::new(0));
+            owners.insert(path.clone(), Arc::downgrade(&owner));
+            owner
+        });
+        drop(owners);
+        let generation = {
+            let mut current = owner.lock().unwrap();
+            *current += 1;
+            *current
+        };
+        Self { path, owner, generation }
+    }
+
+    fn save(&self, index: &Index) -> std::io::Result<()> {
+        if *self.owner.lock().unwrap() != self.generation {
+            return Ok(());
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let (temp, file) = loop {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp = self.path.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let result = index.write_snapshot(file).and_then(|()| self.publish(&temp));
+        // The temp file remains if writing failed or a newer writer took over.
+        let _ = std::fs::remove_file(&temp);
+        result
+    }
+
+    fn publish(&self, temp: &Path) -> std::io::Result<()> {
+        // Serialize only publication. Writing the snapshot stays outside the lock.
+        let owner = self.owner.lock().unwrap();
+        if *owner == self.generation {
+            std::fs::rename(temp, &self.path)?;
+        }
+        Ok(())
     }
 }
 
@@ -948,15 +1051,19 @@ pub fn crawl(index: &RwLock<Index>, root: u32, node: u32, root_path: &Path, excl
                     let mut subdirs = Vec::new();
                     {
                         let mut ix = index.write().unwrap();
-                        for item in &listing {
-                            let i = ix.add(node, &item.name, item.flags, item.mtime);
-                            if item.recurse {
-                                ix.set_id(root, item.id, i);
-                                subdirs.push((dir.join(&item.name), i));
+                        // A parent reconciled later in the batch may have deleted
+                        // this node after the crawl was queued.
+                        if !ix.nodes[node as usize].is_deleted() {
+                            for item in &listing {
+                                let i = ix.add(node, &item.name, item.flags, item.mtime);
+                                if item.recurse {
+                                    ix.set_id(root, item.id, i);
+                                    subdirs.push((dir.join(&item.name), i));
+                                }
                             }
+                            progress.fetch_add(listing.len(), Ordering::Relaxed);
                         }
                     }
-                    progress.fetch_add(listing.len(), Ordering::Relaxed);
                     let mut q = queue.lock().unwrap();
                     q.work.extend(subdirs);
                     q.busy -= 1;
@@ -990,6 +1097,10 @@ pub fn reconcile(index: &RwLock<Index>, changed: &HashSet<PathBuf>, excludes: &E
             }
         }
     }
+    // Reconcile parents first so a replacement invalidates old descendants before
+    // we read them. The new parent's crawl will pick up its current contents.
+    let mut dirs: Vec<_> = dirs.into_iter().collect();
+    dirs.sort_unstable_by_key(|(_, path)| path.components().count());
     let mut new_dirs = Vec::new();
     for (dir, path) in &dirs {
         if cancel.load(Ordering::Relaxed) {
@@ -1168,7 +1279,7 @@ impl IndexService {
     /// Loads the saved index, catches up with changes (or rescans; always with `rescan`) and
     /// then follows changes. `changed` is called (from a background thread) when the status or
     /// contents change.
-    pub fn start(scope: Scope, store: Option<PathBuf>, rescan: bool, changed: impl Fn() + Send + Sync + 'static) -> IndexService {
+    pub fn start(scope: impl FnOnce() -> Scope + Send + 'static, store: Option<PathBuf>, rescan: bool, changed: impl Fn() + Send + Sync + 'static) -> IndexService {
         let svc = IndexService {
             index: Arc::new(RwLock::new(Index::default())),
             status: Arc::new(Mutex::new(Status { phase: Phase::Loading, items: 0 })),
@@ -1179,23 +1290,29 @@ impl IndexService {
         let (index, status, progress, stop, generation) =
             (svc.index.clone(), svc.status.clone(), svc.progress.clone(), svc.stop.clone(), svc.generation.clone());
         let changed = Arc::new(changed);
+        let store = store.map(CacheWriter::claim);
         std::thread::Builder::new()
             .name("folio-index".into())
-            .spawn(move || run(scope, store, rescan, index, status, progress, stop, generation, changed))
+            .spawn(move || run(scope(), store, rescan, index, status, progress, stop, generation, changed))
             .expect("spawn index thread");
         svc
     }
 }
 
-/// Each root's current journal position (None where there is no journal).
-fn journal_marks(roots: &[(PathBuf, u32)]) -> Vec<Mark> {
-    roots.iter().filter_map(|(p, r)| volume::journal(p).map(|j| Mark { root: *r, journal: j.id, next: j.next })).collect()
+/// Journal samples are keyed by path until committed. Compaction can change the
+/// node number of a root between sampling its journal and applying that sample.
+fn commit_journal_marks(index: &mut Index, samples: &[(&Path, volume::Journal)]) {
+    for (path, journal) in samples {
+        let Some(root) = index.root_of(path) else { continue };
+        index.marks.retain(|m| m.root != root);
+        index.marks.push(Mark { root, journal: journal.id, next: journal.next });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     scope: Scope,
-    store: Option<PathBuf>,
+    store: Option<CacheWriter>,
     force_rescan: bool,
     live: Arc<RwLock<Index>>,
     status: Arc<Mutex<Status>>,
@@ -1214,7 +1331,7 @@ fn run(
 
     // 1. The saved index (read at normal priority: it's one sequential read), if it was
     //    built for the same roots and exclusions.
-    let saved = store.as_deref().and_then(Index::load).filter(|ix| {
+    let saved = store.as_ref().and_then(|cache| Index::load(&cache.path)).filter(|ix| {
         let roots: Vec<PathBuf> = ix.roots().iter().map(|&r| PathBuf::from(ix.name(r))).collect();
         ix.scope == fingerprint
             && roots.len() == scope.roots.len()
@@ -1331,8 +1448,8 @@ fn run(
         reconcile(&live, &std::mem::take(&mut pending), &excludes, &stop);
     }
     let save = |ix: &Index| {
-        if let Some(path) = &store {
-            if let Err(e) = ix.save(path) {
+        if let Some(cache) = &store {
+            if let Err(e) = cache.save(ix) {
                 eprintln!("folio: couldn't save the search index: {e}");
             }
         }
@@ -1342,22 +1459,21 @@ fn run(
             ix.compact();
         }
     };
-    let roots: Vec<(PathBuf, u32)> = {
+    {
         let mut ix = live.write().unwrap();
         maybe_compact(&mut ix);
         save(&ix);
         set_status(Phase::Ready, ix.len());
-        scope.roots.iter().filter_map(|p| ix.root_of(p).map(|r| (p.clone(), r))).collect()
-    };
+    }
 
     // 4. Follow changes: batch them for a second, then reconcile the touched folders. The
     //    journal position saved with the index lags a cycle behind, so every change before it
     //    has certainly been applied.
     let mut dirty_since_save = false;
     let mut last_save = Instant::now();
-    let mut prev_marks = live.read().unwrap().marks.clone();
+    let mut prev_marks = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let marks_now = journal_marks(&roots);
+        let marks_now = scope.roots.iter().filter_map(|p| volume::journal(p).map(|j| (p.as_path(), j))).collect();
         drain(&mut pending, &mut rescan, Duration::from_secs(1));
         if rescan {
             // The change buffer overflowed: some events were lost. The journal says which
@@ -1366,10 +1482,12 @@ fn run(
             pending.clear();
             set_status(Phase::Scanning { root: String::new() }, live.read().unwrap().len());
             let committed = live.read().unwrap().marks.clone();
-            for (path, root) in &roots {
-                let caught = committed.iter().find(|m| m.root == *root).and_then(|m| catch_up(&live, *root, path, *m, &excludes, &stop));
+            for path in &scope.roots {
+                let root = live.read().unwrap().root_of(path);
+                let Some(root) = root else { continue };
+                let caught = committed.iter().find(|m| m.root == root).and_then(|m| catch_up(&live, root, path, *m, &excludes, &stop));
                 if caught.is_none() && !stop.load(Ordering::Relaxed) {
-                    reconcile_subtree(&live, *root, &excludes, &stop);
+                    reconcile_subtree(&live, root, &excludes, &stop);
                 }
             }
             set_status(Phase::Ready, live.read().unwrap().len());
@@ -1382,12 +1500,8 @@ fn run(
             changed();
             dirty_since_save = true;
         }
-        {
-            let mut ix = live.write().unwrap();
-            for m in &prev_marks {
-                ix.marks.retain(|x| x.root != m.root);
-                ix.marks.push(*m);
-            }
+        if !prev_marks.is_empty() {
+            commit_journal_marks(&mut live.write().unwrap(), &prev_marks);
         }
         prev_marks = marks_now;
         if dirty_since_save && last_save.elapsed() > Duration::from_secs(600) {
@@ -1539,6 +1653,75 @@ mod tests {
     }
 
     #[test]
+    fn queued_crawl_cannot_add_children_to_a_deleted_node() {
+        let t = TempDir::new("index-deleted-crawl");
+        let dir = t.0.join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("current.txt"), "x").unwrap();
+        let index = RwLock::new(Index::default());
+        let (root, stale) = {
+            let mut ix = index.write().unwrap();
+            let root = ix.add_root(&t.0);
+            let stale = ix.add(root, "folder", F_DIR, 0);
+            ix.delete(&[stale]);
+            (root, stale)
+        };
+        let excludes = Excludes::default();
+        let stop = no_cancel();
+        crawl(&index, root, stale, &dir, &excludes, &stop, &AtomicUsize::new(0));
+        assert!(names(&index.read().unwrap()).is_empty());
+
+        reconcile(&index, &[t.0.clone(), dir.clone()].into_iter().collect(), &excludes, &stop);
+        let ix = index.read().unwrap();
+        let current = ix.lookup_dir(&dir).unwrap();
+        assert_ne!(current, stale);
+        assert_eq!(ix.children(current).map(|i| ix.name(i)).collect::<Vec<_>>(), ["current.txt"]);
+        assert_eq!(names(&ix).len(), 2);
+    }
+
+    #[test]
+    fn journal_samples_and_rescan_use_current_roots_after_compaction() {
+        let t = TempDir::new("index-compact-roots");
+        let first = t.0.join("first");
+        let second = t.0.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let mut ix = Index::default();
+        let first_id = ix.add_root(&first);
+        let removed = ix.add(first_id, "removed.txt", 0, 0);
+        let old_second_id = ix.add_root(&second);
+        ix.marks.push(Mark { root: old_second_id, journal: 20, next: 39 });
+
+        // Samples can be in flight when compaction changes the second root's ID.
+        let samples = [
+            (first.as_path(), volume::Journal { id: 10, first: 0, next: 30 }),
+            (second.as_path(), volume::Journal { id: 20, first: 0, next: 40 }),
+        ];
+        ix.delete(&[removed]);
+        ix.compact();
+        let second_id = ix.root_of(&second).unwrap();
+        assert_ne!(second_id, old_second_id);
+        assert_eq!(ix.marks, [Mark { root: second_id, journal: 20, next: 39 }]);
+        commit_journal_marks(&mut ix, &samples);
+
+        let file = t.0.join("index.bin");
+        ix.save(&file).unwrap();
+        let loaded = Index::load(&file).expect("marks refer to valid roots");
+        let first_id = loaded.root_of(&first).unwrap();
+        let second_id = loaded.root_of(&second).unwrap();
+        assert_eq!(loaded.marks, [
+            Mark { root: first_id, journal: 10, next: 30 },
+            Mark { root: second_id, journal: 20, next: 40 },
+        ]);
+        let live = RwLock::new(loaded);
+        std::fs::write(second.join("new.txt"), "x").unwrap();
+        reconcile_subtree(&live, second_id, &Excludes::default(), &no_cancel());
+        let ix = live.read().unwrap();
+        assert_eq!(ix.children(first_id).count(), 0);
+        assert_eq!(ix.children(second_id).map(|i| ix.name(i)).collect::<Vec<_>>(), ["new.txt"]);
+    }
+
+    #[test]
     fn saves_loads_and_compacts() {
         let t = TempDir::new("index-save");
         std::fs::create_dir_all(t.0.as_path().join(r"src\deep")).unwrap();
@@ -1570,6 +1753,53 @@ mod tests {
         // Corrupt files are refused, not trusted.
         std::fs::write(&file, b"FRIX\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff").unwrap();
         assert!(Index::load(&file).is_none());
+    }
+
+    #[test]
+    fn superseded_cache_writer_cannot_publish_a_staged_snapshot() {
+        let t = TempDir::new("index-cache-writer");
+        let path = t.0.join("index.bin");
+        let first = CacheWriter::claim(path.clone());
+        let old_index = Index { scope: 1, ..Index::default() };
+        first.save(&old_index).unwrap();
+
+        let staged = t.0.join("retiring.tmp");
+        old_index.write_snapshot(std::fs::File::create(&staged).unwrap()).unwrap();
+        let second = CacheWriter::claim(path.clone());
+        let current_index = Index { scope: 2, ..Index::default() };
+        second.save(&current_index).unwrap();
+
+        first.publish(&staged).unwrap();
+        assert!(staged.exists(), "the old writer did not rename its staged file");
+        first.save(&old_index).unwrap();
+        assert_eq!(Index::load(&path).unwrap().scope, 2);
+        std::fs::remove_file(&staged).unwrap();
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_truncated_cache_sections_and_impossible_counts() {
+        let t = TempDir::new("index-cache-counts");
+        let path = t.0.join("index.bin");
+        let mut valid = Vec::from(*Index::MAGIC);
+        valid.extend(Index::VERSION.to_le_bytes());
+        valid.extend(0u64.to_le_bytes());
+        // An empty cache has a zero count in all four sections.
+        valid.extend([0u8; 16]);
+        std::fs::write(&path, &valid).unwrap();
+        assert!(Index::load(&path).is_some());
+        for offset in [16, 20, 24, 28] {
+            let mut corrupt = valid.clone();
+            corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            std::fs::write(&path, corrupt).unwrap();
+            assert!(Index::load(&path).is_none(), "accepted impossible count at {offset}");
+        }
+
+        let mut truncated_name = valid.clone();
+        truncated_name[16..20].copy_from_slice(&1u32.to_le_bytes());
+        truncated_name.splice(20..20, u16::MAX.to_le_bytes());
+        std::fs::write(&path, truncated_name).unwrap();
+        assert!(Index::load(&path).is_none(), "accepted a truncated name");
     }
 
     #[test]
@@ -1607,12 +1837,13 @@ mod tests {
     }
 
     #[test]
-    fn service_saves_then_catches_up_on_the_next_start() {
+    fn service_rebuilds_corrupt_cache_then_catches_up_on_the_next_start() {
         let t = TempDir::new("index-service");
         let data = t.0.as_path().join("data");
         std::fs::create_dir_all(data.join("docs")).unwrap();
         std::fs::write(data.join(r"docs\first.txt"), "x").unwrap();
         let store = t.0.as_path().join("index.bin");
+        std::fs::write(&store, b"truncated index").unwrap();
         let scope = Scope { roots: vec![data.clone()], excludes: vec![], exclude_exts: vec![], exclude_names: vec![] };
         let wait_ready = |svc: &IndexService| {
             let until = Instant::now() + Duration::from_secs(20);
@@ -1621,14 +1852,16 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        let svc = IndexService::start(scope.clone(), Some(store.clone()), false, || {});
+        let first_scope = scope.clone();
+        let svc = IndexService::start(move || first_scope, Some(store.clone()), false, || {});
         wait_ready(&svc);
         svc.stop();
-        assert!(store.exists(), "saved once ready");
+        let rebuilt = Index::load(&store).expect("the damaged cache was replaced");
+        assert!(names(&rebuilt).iter().any(|p| p.ends_with("first.txt")));
         std::thread::sleep(Duration::from_millis(1500));
 
         std::fs::write(data.join(r"docs\second.txt"), "x").unwrap();
-        let svc = IndexService::start(scope, Some(store.clone()), false, || {});
+        let svc = IndexService::start(move || scope, Some(store.clone()), false, || {});
         wait_ready(&svc);
         let has = |name: &str| {
             let ix = svc.index.read().unwrap();

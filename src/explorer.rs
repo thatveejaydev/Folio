@@ -873,17 +873,12 @@ pub struct HistoryRecord {
 }
 
 impl HistoryRecord {
-    /// Top-level items that didn't fully succeed and can be tried again.
-    pub fn retryable(&self) -> Vec<PathBuf> {
-        if self.kind == Kind::Undo {
-            return Vec::new();
-        }
+    /// Candidates for retry. Existence is checked on a worker when retry is requested.
+    pub fn retryable(&self) -> impl Iterator<Item = &PathBuf> {
         self.results
             .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Failed(_) | Outcome::Partial(_) | Outcome::Cancelled))
-            .filter(|r| r.source.symlink_metadata().is_ok())
-            .map(|r| r.source.clone())
-            .collect()
+            .filter(|r| self.kind != Kind::Undo && matches!(r.outcome, Outcome::Failed(_) | Outcome::Partial(_) | Outcome::Cancelled))
+            .map(|r| &r.source)
     }
 }
 
@@ -949,7 +944,8 @@ pub struct DropHint {
 /// Items dragged inside Folio.
 #[derive(Clone)]
 pub struct DraggedItems {
-    pub paths: Vec<PathBuf>,
+    // GPUI stores the value while drawing, then calls the constructor at drag start.
+    pub paths: std::cell::RefCell<Arc<[PathBuf]>>,
 }
 
 pub struct DragChip {
@@ -1006,8 +1002,11 @@ enum Msg {
     /// Whether collection folders exist (checked off the UI thread).
     FolderStatus(Vec<(PathBuf, bool)>),
     FsChanged(Vec<PathBuf>),
+    QuickAccessReady,
     /// Text for the screen-reader live region, from a worker thread.
     Announce(String),
+    RetryReady { kind: Kind, dest: Option<PathBuf>, items: Vec<PathBuf> },
+    PropsRows { key: u64, rows: Vec<(String, String)>, needs_stats: bool },
     PropsStats { key: u64, stats: DirStats },
     /// The shell drag loop for drag-out `generation` returned (the drop is over).
     DragOutEnded(u64),
@@ -1263,6 +1262,13 @@ impl Explorer {
                 }
             }
         });
+        if fs::cached_quick_access_folders().is_none() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                fs::quick_access_folders();
+                let _ = tx.send(Msg::QuickAccessReady);
+            });
+        }
         let watcher_tx = tx.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
@@ -1963,6 +1969,7 @@ impl Explorer {
                 self.folder_available.extend(list);
                 cx.notify();
             }
+            Msg::QuickAccessReady => cx.notify(),
             Msg::FsChanged(dirs) => {
                 let now = Instant::now();
                 for d in dirs {
@@ -1970,6 +1977,21 @@ impl Explorer {
                 }
             }
             Msg::Announce(text) => self.announce(text),
+            Msg::RetryReady { kind, dest, items } => {
+                if items.is_empty() {
+                    self.announce("Nothing left to retry.");
+                } else {
+                    self.start_op(kind, items, dest, cx);
+                }
+            }
+            Msg::PropsRows { key, rows, needs_stats } => {
+                if let Some(Modal::Properties(info)) = &mut self.modal {
+                    if info.key == key {
+                        info.rows = rows;
+                        info.needs_stats = needs_stats;
+                    }
+                }
+            }
             Msg::PropsStats { key, stats } => {
                 if let Some(Modal::Properties(info)) = &mut self.modal {
                     if info.key == key {
@@ -2797,6 +2819,9 @@ impl Explorer {
 
     pub fn selected_entries(&self) -> Vec<Arc<Entry>> {
         let t = self.tab();
+        if t.selected.is_empty() {
+            return Vec::new();
+        }
         t.entries.iter().filter(|e| t.selected.contains(&e.path)).cloned().collect()
     }
 
@@ -2937,11 +2962,11 @@ impl Explorer {
         let mut results: Vec<ops::ItemResult> = info
             .skipped
             .iter()
-            .map(|(p, why)| ops::ItemResult { source: p.clone(), target: None, outcome: Outcome::Skipped(why.clone()), holders: Vec::new() })
+            .map(|(p, why)| ops::ItemResult { source: p.clone(), target: None, outcome: Outcome::Skipped(why.clone()), source_is_dir: true, holders: Vec::new() })
             .collect();
         if info.skipped_count > results.len() {
             let more = info.skipped_count - results.len();
-            results.push(ops::ItemResult { source: PathBuf::from(format!("… and {more} more")), target: None, outcome: Outcome::Skipped(String::new()), holders: Vec::new() });
+            results.push(ops::ItemResult { source: PathBuf::from(format!("… and {more} more")), target: None, outcome: Outcome::Skipped(String::new()), source_is_dir: false, holders: Vec::new() });
         }
         let title = format!("{} folder(s) couldn't be searched, so results may be incomplete.", info.skipped_count);
         self.open_modal(Modal::Results { title, results, record: None }, window, cx);
@@ -3116,15 +3141,26 @@ impl Explorer {
     /// Status bar text for the selection: counts, and file bytes with clear wording when
     /// folders are involved (their contents aren't measured here).
     pub fn selection_summary(&self) -> Option<String> {
-        let sel = self.selected_entries();
-        if sel.is_empty() {
+        let tab = self.tab();
+        if tab.selected.is_empty() {
             return None;
         }
-        let files: Vec<&Arc<Entry>> = sel.iter().filter(|e| !e.is_dir).collect();
-        let folders = sel.len() - files.len();
-        let bytes: u64 = files.iter().map(|e| e.size).sum();
+        let mut files = 0;
+        let mut folders = 0;
+        let mut bytes = 0;
+        for entry in tab.entries.iter().filter(|e| tab.selected.contains(&e.path)) {
+            if entry.is_dir {
+                folders += 1;
+            } else {
+                files += 1;
+                bytes += entry.size;
+            }
+        }
+        if files + folders == 0 {
+            return None;
+        }
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        Some(match (files.len(), folders) {
+        Some(match (files, folders) {
             (1, 0) => format!("1 file selected, {}", fs::format_size(bytes)),
             (f, 0) => format!("{f} files selected, {} total", fs::format_size(bytes)),
             (0, d) => format!("{} selected (open Properties for size)", plural(d, "folder", "folders")),
@@ -3763,7 +3799,7 @@ impl Explorer {
             return;
         }
         let roots: Vec<PathBuf> =
-            fs::quick_access_folders().iter().chain(self.prefs(cx).collections.iter().flat_map(|w| &w.folders)).cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
+            fs::cached_quick_access_folders().unwrap_or_default().iter().chain(self.prefs(cx).collections.iter().flat_map(|w| &w.folders)).cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
         let Some(root) = roots.into_iter().filter(|r| fs::is_within(&cur, r)).max_by_key(|r| r.components().count()) else { return };
         let mut chain: Vec<PathBuf> = cur.ancestors().skip(1).take_while(|a| fs::is_within(a, &root)).map(Path::to_path_buf).collect();
         chain.reverse();
@@ -3779,7 +3815,7 @@ impl Explorer {
         let mut out = Vec::new();
         // Quick access (collapsed: only its heading shows, and the keyboard skips it).
         if prefs.sidebar_quick_open {
-            for f in fs::quick_access_folders() {
+            for f in fs::cached_quick_access_folders().unwrap_or_default() {
                 let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
                 out.push(SidebarTarget { location: Location::Dir(f.clone()), label, depth: 0, pin: None, collection: 0, file: false, hint: None, tree: false, kind: SidebarKind::Quick });
             }
@@ -5658,14 +5694,18 @@ impl Explorer {
 
     pub fn retry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rec) = self.history.get(index) else { return };
-        let items = rec.retryable();
+        let mut items: Vec<_> = rec.retryable().cloned().collect();
         let (kind, dest) = (rec.kind, rec.dest.clone());
         if items.is_empty() {
             self.announce("Nothing left to retry.");
             return;
         }
         self.close_modal(window, cx);
-        self.start_op(kind, items, dest, cx);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            items.retain(|p| p.symlink_metadata().is_ok());
+            let _ = tx.send(Msg::RetryReady { kind, dest, items });
+        });
     }
 
     pub fn show_history(&mut self, _: &ShowHistory, window: &mut Window, cx: &mut Context<Self>) {
@@ -6493,9 +6533,15 @@ impl Explorer {
         crate::apply_background_prefs(cx);
     }
 
+    pub(crate) fn index_roots(&self, prefs: &Prefs) -> Vec<PathBuf> {
+        prefs.index_drives.clone().unwrap_or_else(|| {
+            self.drives.iter().filter(|d| d.kind == fs::DriveKind::Fixed && d.connected).map(|d| d.root.clone()).collect()
+        })
+    }
+
     /// Adds or removes a drive from what Quickdraw indexes.
     pub fn toggle_index_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let mut roots = crate::index::Scope::from_prefs(cx.global::<Prefs>()).roots;
+        let mut roots = self.index_roots(cx.global::<Prefs>());
         if roots.iter().any(|x| fs::same_path_lexical(x, &root)) {
             roots.retain(|x| !fs::same_path_lexical(x, &root));
         } else {
@@ -7245,36 +7291,52 @@ impl Explorer {
                     rows.push(("Free".into(), fs::format_size(f)));
                 }
             } else {
-                match std::fs::metadata(path) {
-                    Ok(md) => {
-                        let is_dir = md.is_dir();
-                        rows.push(("Type".into(), fs::kind_for(&title, is_dir)));
-                        rows.push(("Location".into(), path.parent().map(|p| p.display().to_string()).unwrap_or_default()));
-                        if is_dir {
-                            needs_stats = true;
-                        } else {
-                            rows.push(("Size".into(), fs::size_with_bytes(md.len())));
+                rows.push(("Status".into(), "Loading properties...".into()));
+                let (tx, cancel, path, title) = (self.tx.clone(), cancel.clone(), path.clone(), title.clone());
+                std::thread::spawn(move || {
+                    let mut rows = Vec::new();
+                    let mut needs_stats = false;
+                    match std::fs::metadata(&path) {
+                        Ok(md) => {
+                            let is_dir = md.is_dir();
+                            rows.push(("Type".into(), fs::kind_for(&title, is_dir)));
+                            rows.push(("Location".into(), path.parent().map(|p| p.display().to_string()).unwrap_or_default()));
+                            if is_dir {
+                                needs_stats = true;
+                            } else {
+                                rows.push(("Size".into(), fs::size_with_bytes(md.len())));
+                            }
+                            let t = |r: std::io::Result<std::time::SystemTime>| r.map(fs::format_time).unwrap_or_else(|_| "—".into());
+                            rows.push(("Created".into(), t(md.created())));
+                            rows.push(("Modified".into(), t(md.modified())));
+                            rows.push(("Accessed".into(), t(md.accessed())));
+                            let a = fs::attributes(&std::fs::symlink_metadata(&path).unwrap_or(md));
+                            let attrs: Vec<&str> = [
+                                (fs::ATTR_READONLY, "Read-only"),
+                                (fs::ATTR_HIDDEN, "Hidden"),
+                                (fs::ATTR_SYSTEM, "System"),
+                                (fs::ATTR_ARCHIVE, "Archive"),
+                                (fs::ATTR_REPARSE, "Link / junction"),
+                            ]
+                            .into_iter()
+                            .filter(|(bit, _)| a & bit != 0)
+                            .map(|(_, name)| name)
+                            .collect();
+                            rows.push(("Attributes".into(), if attrs.is_empty() { "None".into() } else { attrs.join(", ") }));
                         }
-                        let t = |r: std::io::Result<std::time::SystemTime>| r.map(fs::format_time).unwrap_or_else(|_| "—".into());
-                        rows.push(("Created".into(), t(md.created())));
-                        rows.push(("Modified".into(), t(md.modified())));
-                        rows.push(("Accessed".into(), t(md.accessed())));
-                        let a = fs::attributes(&std::fs::symlink_metadata(path).unwrap_or(md));
-                        let attrs: Vec<&str> = [
-                            (fs::ATTR_READONLY, "Read-only"),
-                            (fs::ATTR_HIDDEN, "Hidden"),
-                            (fs::ATTR_SYSTEM, "System"),
-                            (fs::ATTR_ARCHIVE, "Archive"),
-                            (fs::ATTR_REPARSE, "Link / junction"),
-                        ]
-                        .into_iter()
-                        .filter(|(bit, _)| a & bit != 0)
-                        .map(|(_, name)| name)
-                        .collect();
-                        rows.push(("Attributes".into(), if attrs.is_empty() { "None".into() } else { attrs.join(", ") }));
+                        Err(e) => rows.push(("Error".into(), e.to_string())),
                     }
-                    Err(e) => rows.push(("Error".into(), e.to_string())),
-                }
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = tx.send(Msg::PropsRows { key, rows, needs_stats });
+                    if needs_stats {
+                        let stats = fs::tree_stats(&path, &cancel);
+                        if !cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(Msg::PropsStats { key, stats });
+                        }
+                    }
+                });
             }
         } else {
             title = format!("{} items", paths.len());

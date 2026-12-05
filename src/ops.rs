@@ -86,6 +86,8 @@ pub struct ItemResult {
     pub source: PathBuf,
     pub target: Option<PathBuf>,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub source_is_dir: bool,
     /// Apps that had the item (or files inside it) open when it failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holders: Vec<win::LockHolder>,
@@ -97,11 +99,17 @@ pub struct Conflict {
     pub target: PathBuf,
     pub source_is_dir: bool,
     pub target_is_dir: bool,
+    pub source_stat: (Option<u64>, Option<SystemTime>),
+    pub target_stat: (Option<u64>, Option<SystemTime>),
     /// Conflicts may still follow this one (offer "apply to all").
     pub more_items: bool,
 }
 
 /// Content summary used to notice edits made after an operation.
+fn conflict_stat(md: &std::fs::Metadata, is_dir: bool) -> (Option<u64>, Option<SystemTime>) {
+    ((!is_dir).then(|| md.len()), md.modified().ok())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fingerprint {
     pub files: u64,
@@ -342,9 +350,12 @@ impl Ctx {
 
     fn push(&self, source: &Path, target: Option<PathBuf>, outcome: Outcome) {
         let (outcome, holders) = self.find_holders(source, target.as_deref(), outcome);
+        let source_is_dir = source.symlink_metadata().map(|md| md.is_dir()).unwrap_or_else(|_| {
+            outcome == Outcome::Done && target.as_deref().is_some_and(|p| p.symlink_metadata().is_ok_and(|md| md.is_dir()))
+        });
         let mut s = self.status.lock().unwrap();
         s.done_items += 1;
-        s.results.push(ItemResult { source: source.to_path_buf(), target, outcome, holders });
+        s.results.push(ItemResult { source: source.to_path_buf(), target, outcome, source_is_dir, holders });
     }
 
     /// For a failure that looks like a file in use (or access denied, which deleting a
@@ -412,10 +423,12 @@ impl Ctx {
 
     fn detail(&self, source: &Path, target: Option<&Path>, outcome: Outcome) {
         let (outcome, holders) = self.find_holders(source, target, outcome);
+        let source_is_dir = source.symlink_metadata().is_ok_and(|md| md.is_dir());
         self.status.lock().unwrap().details.push(ItemResult {
             source: source.to_path_buf(),
             target: target.map(Path::to_path_buf),
             outcome,
+            source_is_dir,
             holders,
         });
     }
@@ -618,6 +631,8 @@ fn transfer(kind: Kind, source: &Path, dest: &Path, more: bool, ctx: &mut Ctx) -
             target: target.clone(),
             source_is_dir: src_is_dir,
             target_is_dir,
+            source_stat: conflict_stat(&src_md, src_is_dir),
+            target_stat: conflict_stat(&tmd, target_is_dir),
             more_items: more || src_is_dir,
         };
         match ctx.resolve(conflict) {
@@ -824,6 +839,8 @@ fn merge_children(
                     target: child_dst.clone(),
                     source_is_dir: src_dir,
                     target_is_dir: dst_dir,
+                    source_stat: conflict_stat(&child_src_md, src_dir),
+                    target_stat: conflict_stat(&cmd, dst_dir),
                     more_items: true,
                 };
                 match ctx.resolve(conflict) {

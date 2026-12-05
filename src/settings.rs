@@ -616,7 +616,7 @@ impl Explorer {
         let (preview_pane, details_pane, show_command_bar) = (p.preview_pane, p.details_pane, p.show_command_bar);
         let (peek_autoplay, peek_repeat, peek_muted, peek_fullscreen, peek_remember, peek_fade) =
             (p.peek_autoplay, p.peek_repeat, p.peek_muted, p.peek_fullscreen, p.peek_remember_size, p.peek_fade);
-        let roots = crate::index::Scope::from_prefs(p).roots;
+        let roots = self.index_roots(p);
         let mut sections = Vec::new();
 
         // ---- General

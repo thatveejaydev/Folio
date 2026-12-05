@@ -1122,49 +1122,42 @@ pub fn icon_for(entry: &Entry) -> &'static str {
     }
 }
 
-/// Well-known folders used as the default pins.
-pub fn default_pins() -> Vec<PathBuf> {
-    [
-        dirs::desktop_dir(),
-        dirs::download_dir(),
-        dirs::document_dir(),
-        dirs::picture_dir(),
-        dirs::video_dir(),
-        dirs::audio_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|p| p.is_dir())
-    .collect()
+static KNOWN_FOLDER_ICONS: std::sync::OnceLock<Vec<(PathBuf, &'static str)>> = std::sync::OnceLock::new();
+
+/// Look up known folders and their icons once, without probing their contents.
+fn known_folder_icons() -> &'static [(PathBuf, &'static str)] {
+    KNOWN_FOLDER_ICONS.get_or_init(|| {
+        [
+            (dirs::desktop_dir(), "icons/monitor.svg"),
+            (dirs::download_dir(), "icons/download.svg"),
+            (dirs::document_dir(), "icons/file-text.svg"),
+            (dirs::picture_dir(), "icons/image.svg"),
+            (dirs::video_dir(), "icons/video.svg"),
+            (dirs::audio_dir(), "icons/music.svg"),
+        ]
+        .into_iter()
+        .filter_map(|(path, icon)| Some((path?, icon)))
+        .collect()
+    })
 }
 
-/// The Quick access folders (Desktop, Downloads, Documents, Pictures, Videos, Music) that
-/// exist, looked up once per run so drawing the sidebar never touches the disk.
+static QUICK_ACCESS_FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// Resolve which Quick access folders exist. May probe storage on first use.
 pub fn quick_access_folders() -> &'static [PathBuf] {
-    static FOLDERS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    FOLDERS.get_or_init(default_pins)
+    QUICK_ACCESS_FOLDERS.get_or_init(|| known_folder_icons().iter().filter(|(p, _)| p.is_dir()).map(|(p, _)| p.clone()).collect())
 }
 
-/// Sidebar icon for a pinned folder.
+pub fn cached_quick_access_folders() -> Option<&'static [PathBuf]> {
+    QUICK_ACCESS_FOLDERS.get().map(Vec::as_slice)
+}
+
+/// Sidebar icon for a pinned folder. Compare paths without opening the folder.
 pub fn pin_icon(p: &Path) -> &'static str {
-    let is = |d: Option<PathBuf>| d.is_some_and(|d| same_path(&d, p));
-    if is(dirs::desktop_dir()) {
-        "icons/monitor.svg"
-    } else if is(dirs::download_dir()) {
-        "icons/download.svg"
-    } else if is(dirs::document_dir()) {
-        "icons/file-text.svg"
-    } else if is(dirs::picture_dir()) {
-        "icons/image.svg"
-    } else if is(dirs::video_dir()) {
-        "icons/video.svg"
-    } else if is(dirs::audio_dir()) {
-        "icons/music.svg"
-    } else if unc_server(p).is_some() {
-        "icons/folder-symlink.svg"
-    } else {
-        "icons/folder.svg"
-    }
+    KNOWN_FOLDER_ICONS.get().into_iter().flatten()
+        .find(|(folder, _)| same_path_lexical(folder, p))
+        .map(|(_, icon)| *icon)
+        .unwrap_or_else(|| if unc_server(p).is_some() { "icons/folder-symlink.svg" } else { "icons/folder.svg" })
 }
 
 #[cfg(test)]

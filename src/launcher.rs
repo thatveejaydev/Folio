@@ -125,8 +125,12 @@ fn start_engine(cx: &mut App, rescan: bool) {
     }
     let (results_tx, results_rx) = async_channel::unbounded::<Results>();
     let (changed_tx, changed_rx) = async_channel::bounded::<()>(1);
-    let scope = index::Scope::from_prefs(cx.global::<Prefs>());
-    debug(|| format!("indexing {:?}", scope.roots));
+    let prefs = cx.global::<Prefs>().clone();
+    let scope = move || {
+        let scope = index::Scope::from_prefs(&prefs);
+        debug(|| format!("indexing {:?}", scope.roots));
+        scope
+    };
     let service = IndexService::start(scope, index::index_path(), rescan, move || {
         let _ = changed_tx.try_send(());
     });

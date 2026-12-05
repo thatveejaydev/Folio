@@ -160,7 +160,8 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   once) loads at start and is kept current by watching each drive. On NTFS it also records the drive's
   change-journal position (read without administrator rights), so the next start lists again only the
   folders that changed meanwhile; other drives, a lost journal position or changed drives / exclusions
-  mean a full rescan at background priority. Drives to index, "Exclude from Quickdraw" (folder background
+  mean a full rescan at background priority. Folio also rebuilds a damaged cache or one that exceeds
+  its loading budget. Drives to index, "Exclude from Quickdraw" (folder background
   menu), excluded folder names (such as `node_modules, .git`, typed comma-separated; every folder with
   that name is left out wherever it is, matched case-insensitively against the whole name), excluded
   file types (extensions such as `.pek, .cfa`, typed comma-separated; matched case-insensitively against
@@ -223,7 +224,7 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   "Show more options". New > Text document, Paste shortcut (real .lnk, never overwriting), Open in Terminal
   (Windows Terminal, else PowerShell, else cmd).
 - Properties: full path, type, size (folders are measured in the background), created / modified / accessed,
-  attributes, plus "Windows Properties…". Open with…, Show in Windows Explorer, Copy as path.
+  attributes, with filesystem details loaded in the background, plus "Windows Properties…". Open with…, Show in Windows Explorer, Copy as path.
 
 **Drives and network**
 - Sidebar and This PC show volume labels, drive type and disconnected network drives (sidebar items have no

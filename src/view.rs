@@ -38,12 +38,12 @@ pub(crate) fn win_accent(cx: &App) -> (Hsla, Hsla) {
 }
 
 /// The details pane's "Quickdraw: Not indexed (…)" row, when Quickdraw is on and skips `path`.
-fn quickdraw_row(path: &Path, is_dir: bool, cx: &App) -> Option<(String, String)> {
+fn quickdraw_row(path: &Path, is_dir: bool, drives: &[fs::DriveInfo], cx: &App) -> Option<(String, String)> {
     let p = cx.global::<Prefs>();
-    if !p.run_in_background {
+    if !p.run_in_background || (p.index_drives.is_none() && drives.is_empty()) {
         return None;
     }
-    let why = crate::index::not_indexed(p, path, is_dir, |root| win::drive_kind(root) == fs::DriveKind::Fixed)?;
+    let why = crate::index::not_indexed(p, path, is_dir, |root| drives.iter().any(|d| d.kind == fs::DriveKind::Fixed && fs::same_path_lexical(&d.root, root)))?;
     Some(("Quickdraw".into(), format!("Not indexed ({})", why.describe())))
 }
 
@@ -522,7 +522,7 @@ impl Explorer {
         };
         el.on_drag_move::<DraggedItems>(cx.listener(move |this, ev: &DragMoveEvent<DraggedItems>, _, cx| {
             if ev.bounds.contains(&ev.event.position) {
-                let paths = ev.drag(cx).paths.clone();
+                let paths = ev.drag(cx).paths.borrow().clone();
                 this.hover_drop(&paths, &d1, ev.event.position, false);
             }
         }))
@@ -532,7 +532,7 @@ impl Explorer {
                 this.hover_drop(&paths, &d2, ev.event.position, true);
             }
         }))
-        .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| this.drop_on(d.paths.clone(), d3.clone(), false, cx)))
+        .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| this.drop_on(d.paths.borrow().to_vec(), d3.clone(), false, cx)))
         .on_drop(cx.listener(move |this, p: &ExternalPaths, _, cx| this.drop_on(p.paths().to_vec(), d4.clone(), true, cx)))
     }
 
@@ -1581,7 +1581,7 @@ impl Explorer {
             .drag_over::<DraggedItems>(move |s, _, _, _| s.bg(drop_bg).border_color(ring))
             .on_drag_move::<DraggedItems>(cx.listener(move |this, ev: &DragMoveEvent<DraggedItems>, _, cx| {
                 if ev.bounds.contains(&ev.event.position) {
-                    let ok = items_of(this, &ev.drag(cx).paths).is_some();
+                    let ok = items_of(this, &ev.drag(cx).paths.borrow()).is_some();
                     let text = if ok { cue1.clone() } else { "These items can't be added to a collection".into() };
                     this.show_drop_hint(PathBuf::new(), text, ok, ev.event.position);
                 }
@@ -1593,7 +1593,7 @@ impl Explorer {
             }))
             .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| {
                 this.clear_drop_hint();
-                match items_of(this, &d.paths) {
+                match items_of(this, &d.paths.borrow()) {
                     Some(items) => this.add_dropped_to_collection(id, items, cx),
                     None => this.announce("These items can't be added to a collection"),
                 }
@@ -1773,17 +1773,28 @@ impl Explorer {
     }
 
     /// Makes an item draggable: a whole Details row, a List line's icon + name, or an icon cell.
-    fn drag_source(&self, el: Stateful<Div>, entry: &Entry, selected: bool, selection: &[PathBuf], renaming: bool) -> Stateful<Div> {
+    fn drag_source(&self, el: Stateful<Div>, entry: &Entry, renaming: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         // Runs before the list's own mouse-down (children first), telling it not to start box selection.
         let pressed = self.press_on_item.clone();
         let el = el.on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true));
         if !entry.is_real() || renaming {
             return el;
         }
-        let paths = if selected { selection.to_vec() } else { vec![entry.path.clone()] };
-        let n = paths.len();
-        let chip = if n == 1 { entry.name.clone() } else { format!("{n} items") };
-        el.on_drag(DraggedItems { paths }, move |_, offset, _, cx: &mut App| cx.new(|_| DragChip { offset, text: chip.clone() }))
+        let explorer = cx.entity().downgrade();
+        let tab = self.tab().id;
+        let path = entry.path.clone();
+        let name = entry.name.clone();
+        el.on_drag(DraggedItems { paths: Default::default() }, move |drag, offset, _, cx: &mut App| {
+            let paths = explorer
+                .upgrade()
+                .map(|e| e.read(cx))
+                .filter(|e| e.tab().id == tab && e.tab().selected.contains(&path))
+                .map(|e| e.selected_paths())
+                .unwrap_or_else(|| vec![path.clone()]);
+            let text = if paths.len() == 1 { name.clone() } else { format!("{} items", paths.len()) };
+            *drag.paths.borrow_mut() = paths.into();
+            cx.new(|_| DragChip { offset, text })
+        })
     }
 
     fn rename_box(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1872,7 +1883,6 @@ impl Explorer {
         let show_ext = cx.global::<Prefs>().show_extensions;
         let cols = self.columns(cx);
         let total = self.tab().entries.len();
-        let selection = self.selected_paths();
         let (entry, selected, is_cursor, renaming, dimmed) = self.row_state(ix, cx);
         let name_cell: AnyElement = if renaming {
             self.rename_box(cx)
@@ -1916,7 +1926,7 @@ impl Explorer {
             .when_some(cols.size, |d, w| d.child(div().w(px(w)).flex_shrink_0().px_2().truncate().text_right().text_color(muted).child(entry.size_text())))
             .child(div().flex_1());
         // The whole row drags; box selection starts only from the space between / below rows.
-        let content = self.drag_source(content, &entry, selected, &selection, renaming);
+        let content = self.drag_source(content, &entry, renaming, cx);
         let row = h_flex()
             .id(("row", ix))
             .group(ROW_GROUP)
@@ -1939,7 +1949,6 @@ impl Explorer {
         let show_ext = cx.global::<Prefs>().show_extensions;
         let checkbox = cx.global::<Prefs>().show_checkboxes;
         let total = self.tab().entries.len();
-        let selection = self.selected_paths();
         let (entry, selected, is_cursor, renaming, dimmed) = self.row_state(ix, cx);
         let name: AnyElement = if renaming {
             self.rename_box(cx)
@@ -1957,7 +1966,7 @@ impl Explorer {
                 .when(dimmed, |d| d.opacity(0.55))
                 .child(self.entry_image(&entry, 16., false, muted))
                 .child(div().min_w_0().truncate().child(entry.display_name(show_ext).to_string()));
-            self.drag_source(el, &entry, selected, &selection, renaming).into_any_element()
+            self.drag_source(el, &entry, renaming, cx).into_any_element()
         };
         let mut row = h_flex()
             .id(("row", ix))
@@ -1986,7 +1995,6 @@ impl Explorer {
         let prefs = cx.global::<Prefs>();
         let (show_ext, checkbox, thumbs) = (prefs.show_extensions, prefs.show_checkboxes, prefs.show_thumbnails);
         let total = self.tab().entries.len();
-        let selection = self.selected_paths();
         let (entry, selected, is_cursor, renaming, dimmed) = self.row_state(ix, cx);
         let small = grid.mode == ViewMode::SmallIcons;
         let label: AnyElement = if renaming {
@@ -2012,7 +2020,7 @@ impl Explorer {
             .when(selected, |d| d.bg(hover))
             .when(!selected, |d| d.hover(move |d| d.bg(hover)))
             .when(dimmed, |d| d.opacity(0.55));
-        let inner = self.drag_source(inner, &entry, selected, &selection, renaming);
+        let inner = self.drag_source(inner, &entry, renaming, cx);
         let mut cell = div()
             .id(("row", ix))
             .relative()
@@ -2353,19 +2361,20 @@ impl Explorer {
     // ---- preview & details panes ---------------------------------------------------------------
 
     fn render_side_pane(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let prefs = cx.global::<Prefs>().clone();
-        if !prefs.preview_pane && !prefs.details_pane {
+        let prefs = cx.global::<Prefs>();
+        let preview_pane = prefs.preview_pane;
+        if !preview_pane && !prefs.details_pane {
             return None;
         }
         let theme = cx.theme();
         let border = theme.border;
         let width = prefs.pane_width.clamp(220., 640.);
-        let body = if prefs.preview_pane {
+        let body = if preview_pane {
             self.render_preview_body(false, self.scale.get(), cx)
         } else {
             self.details_body(&self.selected_entries(), cx)
         };
-        let title = if prefs.preview_pane { "Preview" } else { "Details" };
+        let title = if preview_pane { "Preview" } else { "Details" };
         Some(
             v_flex()
                 .id("side-pane")
@@ -2383,7 +2392,7 @@ impl Explorer {
                     h_flex()
                         .gap_2()
                         .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(self.button("pane-close", Some("icons/x.svg"), None, if prefs.preview_pane { "Hide preview (Alt+P)" } else { "Hide details (Alt+Shift+P)" }, true, cx, |this, _, w, cx| {
+                        .child(self.button("pane-close", Some("icons/x.svg"), None, if preview_pane { "Hide preview (Alt+P)" } else { "Hide details (Alt+Shift+P)" }, true, cx, |this, _, w, cx| {
                             if cx.global::<Prefs>().preview_pane {
                                 this.toggle_preview(&TogglePreview, w, cx)
                             } else {
@@ -3123,7 +3132,7 @@ impl Explorer {
                     rows.push(("Attributes".into(), attrs.join(", ")));
                 }
                 if e.original.is_none() {
-                    rows.extend(quickdraw_row(&e.path, e.is_dir, cx));
+                    rows.extend(quickdraw_row(&e.path, e.is_dir, &self.drives, cx));
                 }
             }
             [] => {
@@ -3132,7 +3141,7 @@ impl Explorer {
                 rows.push(("Items".into(), t.entries.len().to_string()));
                 if let Some(d) = t.location.dir() {
                     rows.push(("Path".into(), d.display().to_string()));
-                    rows.extend(quickdraw_row(d, true, cx));
+                    rows.extend(quickdraw_row(d, true, &self.drives, cx));
                 }
             }
             _ => {
@@ -3522,13 +3531,8 @@ impl Explorer {
             Modal::Conflict { conflict, apply_all, .. } => {
                 let name = conflict.target.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let dest = conflict.target.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                let stat = |p: &Path, is_dir: bool| {
-                    let md = std::fs::metadata(p).ok();
-                    let size = if is_dir { None } else { md.as_ref().map(|m| m.len()) };
-                    (size, md.and_then(|m| m.modified().ok()))
-                };
-                let (src_size, src_time) = stat(&conflict.source, conflict.source_is_dir);
-                let (dst_size, dst_time) = stat(&conflict.target, conflict.target_is_dir);
+                let (src_size, src_time) = conflict.source_stat;
+                let (dst_size, dst_time) = conflict.target_stat;
                 let size_text = |size: Option<u64>, other: Option<u64>, is_dir: bool| -> String {
                     match size {
                         None if is_dir => "Folder".into(),
@@ -3693,7 +3697,7 @@ impl Explorer {
                             .overflow_y_scroll()
                             .children(self.history.iter().enumerate().map(|(i, rec)| {
                                 let problems = rec.results.iter().any(|r| r.outcome.is_problem()) || !rec.details.is_empty();
-                                let retry = !rec.retryable().is_empty();
+                                let retry = rec.retryable().next().is_some();
                                 let summary = outcome_summary(&rec.results);
                                 let when = if summary.is_empty() { rec.when.clone() } else { format!("{} · {summary}", rec.when) };
                                 h_flex()
@@ -3752,7 +3756,7 @@ impl Explorer {
                                     let parent = r.source.parent().map(|p| middle_ellipsis(&p.display().to_string(), 56)).unwrap_or_default();
                                     // A skip's reason reads as part of the location line; a failure's is its own line.
                                     let caption = if !problem && !msg.is_empty() && !parent.is_empty() { format!("{parent} · {msg}") } else { parent };
-                                    let is_dir = r.source.is_dir();
+                                    let is_dir = r.source_is_dir;
                                     v_flex()
                                         .id(("result", i))
                                         .role(Role::ListItem)
@@ -3806,7 +3810,7 @@ impl Explorer {
                     h_flex()
                         .gap_2()
                         .justify_end()
-                        .when_some(record.clone().filter(|rec| self.history.iter().any(|h| h.title == rec.0 && h.when == rec.1 && !h.retryable().is_empty())), |d, rec| {
+                        .when_some(record.clone().filter(|rec| self.history.iter().any(|h| h.title == rec.0 && h.when == rec.1 && h.retryable().next().is_some())), |d, rec| {
                             d.child(self.dialog_button("dlg-retry", "Retry failed", false, false, cx, move |this, _, w, cx| this.retry_record(&rec, w, cx)))
                         })
                         .child(self.dialog_button("dlg-close", "Close", true, true, cx, |this, _, w, cx| this.close_modal(w, cx)))
@@ -4204,7 +4208,7 @@ impl Render for Explorer {
                     eprintln!("drag move {p:?} viewport {size:?}");
                 }
                 if p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height {
-                    let paths = ev.drag(cx).paths.clone();
+                    let paths = ev.drag(cx).paths.borrow().to_vec();
                     this.drag_out(paths, window, cx);
                 }
             }))
