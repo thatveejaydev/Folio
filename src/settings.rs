@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -47,7 +47,7 @@ impl Palette {
                 border: c(0x2e2e2e),
                 fg: t.foreground,
                 muted: t.muted_foreground,
-                accent: c(0x4cc2ff),
+                accent: crate::view::accent_color(cx),
                 on_accent: c(0x000000),
                 control: c(0x2d2d2d),
                 control_hover: c(0x353535),
@@ -64,7 +64,7 @@ impl Palette {
                 border: c(0xe5e5e5),
                 fg: t.foreground,
                 muted: t.muted_foreground,
-                accent: c(0x0067c0),
+                accent: crate::view::accent_color(cx),
                 on_accent: c(0xffffff),
                 control: c(0xffffff),
                 control_hover: c(0xf6f6f6),
@@ -162,7 +162,60 @@ struct Section {
     cards: Vec<AnyElement>,
 }
 
+/// An indented row under an expanded setting.
+fn indented(c: Palette) -> Div {
+    h_flex().pl(px(56.)).pr_4().py_2p5().gap_3().bg(c.sub).border_t_1().border_color(c.border).text_sm()
+}
+
+/// A searchable set of removable pills (excluded folder names / file types).
+struct PillList<'a> {
+    /// Element ID prefix.
+    id: &'static str,
+    filter: &'a Entity<InputState>,
+    /// (label, value passed to `remove`) of the items matching the search.
+    shown: Vec<(String, String)>,
+    total: usize,
+    query: &'a str,
+    /// Shown when there is nothing at all.
+    none: &'static str,
+    /// "types", "names": for "No excluded types match …".
+    noun: &'static str,
+    remove: fn(&mut Explorer, String, &mut Context<Explorer>),
+}
+
 impl Explorer {
+    /// The search row and the pills of a [`PillList`] (or the "none" line).
+    fn pill_list(&self, list: PillList, locked: bool, c: Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if list.total == 0 {
+            return vec![indented(c).text_color(c.muted).child(list.none).into_any_element()];
+        }
+        let count = if list.query.trim().is_empty() { String::new() } else { format!("{} of {}", list.shown.len(), list.total) };
+        let search = Input::new(list.filter).h(px(32.)).prefix(icon("icons/search.svg").small().text_color(c.muted));
+        let search_row = indented(c)
+            .child(div().flex_1().min_w_0().key_context("PillSearch").child(self.fluent_input(search, list.filter, window, cx)))
+            .child(div().flex_shrink_0().text_color(c.muted).child(count));
+        let mut pills = h_flex().flex_wrap().gap_2();
+        if list.shown.is_empty() {
+            pills = pills.child(div().text_color(c.muted).child(format!("No excluded {} match \"{}\".", list.noun, list.query.trim())));
+        }
+        let remove = list.remove;
+        for (i, (label, value)) in list.shown.into_iter().enumerate() {
+            pills = pills.child(
+                self.control_style((list.id, i), c, !locked)
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .rounded_full()
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Remove {label}")))
+                    .child(label)
+                    .child(icon("icons/x.svg").xsmall().text_color(c.muted))
+                    .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| remove(this, value.clone(), cx)))),
+            );
+        }
+        vec![search_row.into_any_element(), indented(c).items_start().child(pills).into_any_element()]
+    }
+
     fn control_style(&self, id: impl Into<ElementId>, c: Palette, enabled: bool) -> Stateful<Div> {
         h_flex()
             .id(id.into())
@@ -541,7 +594,7 @@ impl Explorer {
         vec![list.into_any_element(), group.into_any_element()]
     }
 
-    pub fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Palette::new(cx);
         let query = self.settings_query(cx);
         let hit = |texts: &[&str]| query.is_empty() || texts.iter().any(|t| t.to_lowercase().contains(&query));
@@ -552,6 +605,7 @@ impl Explorer {
         let startup = p.startup.clone();
         let new_tab = p.new_tab.clone();
         let theme = p.theme;
+        let accent = p.accent;
         let (restore_tabs, show_ext, show_boxes, show_thumbs) = (p.restore_tabs, p.show_extensions, p.show_checkboxes, p.show_thumbnails);
         let (show_hidden, show_protected, tree_follow, show_network) = (p.show_hidden, p.show_protected && p.show_hidden, p.tree_follow, p.show_network);
         let (background, autostart) = (p.run_in_background, p.start_with_windows && p.run_in_background);
@@ -617,6 +671,45 @@ impl Explorer {
             let first = row("icons/palette.svg", "App theme", "Light, dark, or follow Windows' app mode")
                 .control(self.combo("theme", "App theme", value.into(), true, c, cx));
             cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Accent color", "colour highlight toggle blue teal green purple pink red orange yellow graphite"]) {
+            let dark = cx.theme().mode.is_dark();
+            let first = row("icons/paintbrush.svg", "Accent color", "Toggles, focused text boxes and other highlights");
+            let mut swatches = h_flex().flex_wrap().gap_2();
+            for (i, a) in crate::prefs::AccentColor::ALL.into_iter().enumerate() {
+                let selected = a == accent;
+                let fill: Hsla = rgb(a.rgb(dark)).into();
+                swatches = swatches.child(
+                    div()
+                        .id(("accent", i))
+                        .focusable()
+                        .tab_stop(true)
+                        .role(Role::RadioButton)
+                        .aria_label(a.label())
+                        .aria_selected(selected)
+                        .size(px(32.))
+                        .p(px(2.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if selected { c.fg } else { gpui::transparent_black() })
+                        .cursor_pointer()
+                        .focus_visible(move |s| s.border_color(c.ring))
+                        .tooltip(crate::view::tip(a.label()))
+                        .child(
+                            h_flex()
+                                .size_full()
+                                .rounded_full()
+                                .justify_center()
+                                .bg(fill)
+                                .when(selected, |d| d.child(icon("icons/check.svg").xsmall().text_color(c.on_accent))),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_prefs(cx, |p| p.accent = a);
+                            this.announce(format!("Accent color: {}", a.label()));
+                        })),
+                );
+            }
+            cards.push(card(c, first, vec![indented(c).child(swatches).into_any_element()]));
         }
         let toggles: [(&'static str, &'static str, &'static str, &'static str, bool, fn(&mut Prefs, bool)); 3] = [
             ("show-ext", "icons/file-type.svg", "Show file name extensions", "Display .txt, .jpg and other extensions after file names", show_ext, |p, on| {
@@ -861,30 +954,24 @@ impl Explorer {
             let header = self.expander("excluded-names", row("icons/folder-x.svg", "Excluded folder names", "Folders Quickdraw leaves out wherever they are").enabled(!locked), summary, c, cx);
             let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(header);
             if self.settings_expanded.contains("excluded-names") {
-                let sub = || h_flex().pl(px(56.)).pr_4().py_2p5().gap_3().bg(c.sub).border_t_1().border_color(c.border).text_sm();
-                if exclude_names.is_empty() {
-                    group = group.child(sub().text_color(c.muted).child("No folder names are excluded."));
-                }
-                for (i, name) in exclude_names.into_iter().enumerate() {
-                    let label = name.clone();
-                    let remove = self
-                        .control_style(("exclude-name-remove", i), c, !locked)
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!("Remove {label}")))
-                        .flex_shrink_0()
-                        .child("Remove")
-                        .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| this.remove_search_exclude_name(name.clone(), cx))));
-                    group = group.child(
-                        sub()
-                            .child(icon("icons/folder.svg").small().text_color(c.muted).flex_shrink_0())
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .child(remove),
-                    );
-                }
+                let query = self.exclude_name_filter.read(cx).value().to_string();
+                let shown: Vec<(String, String)> =
+                    crate::prefs::filter_names(&exclude_names, &query).into_iter().map(|n| (n.clone(), n.clone())).collect();
+                let pills = PillList {
+                    id: "exclude-name",
+                    filter: &self.exclude_name_filter,
+                    shown,
+                    total: exclude_names.len(),
+                    query: &query,
+                    none: "No folder names are excluded.",
+                    noun: "names",
+                    remove: Self::remove_search_exclude_name,
+                };
+                group = group.children(self.pill_list(pills, locked, c, window, cx));
                 let typed = !self.exclude_name_input.read(cx).value().trim().is_empty();
                 group = group.child(
-                    sub()
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.exclude_name_input).h(px(32.)).disabled(locked)))
+                    indented(c)
+                        .child(div().flex_1().min_w_0().child(self.fluent_input(Input::new(&self.exclude_name_input).h(px(32.)).disabled(locked), &self.exclude_name_input, window, cx)))
                         .child(self.settings_button("exclude-name-add", "Add", !locked && typed, c, cx, |this, w, cx| this.add_search_exclude_names(w, cx))),
                 );
             }
@@ -899,48 +986,24 @@ impl Explorer {
             let header = self.expander("excluded-exts", row("icons/file-x.svg", "Excluded file types", "Files Quickdraw leaves out by extension").enabled(!locked), summary, c, cx);
             let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(header);
             if self.settings_expanded.contains("excluded-exts") {
-                let sub = || h_flex().pl(px(56.)).pr_4().py_2p5().gap_3().bg(c.sub).border_t_1().border_color(c.border).text_sm();
-                if exclude_exts.is_empty() {
-                    group = group.child(sub().text_color(c.muted).child("No file types are excluded."));
-                } else {
-                    let query = self.exclude_ext_filter.read(cx).value().to_string();
-                    let shown = crate::prefs::filter_extensions(&exclude_exts, &query);
-                    let count = if query.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} of {}", shown.len(), exclude_exts.len())
-                    };
-                    group = group.child(
-                        sub()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.exclude_ext_filter).h(px(32.)).prefix(icon("icons/search.svg").small().text_color(c.muted))))
-                            .child(div().flex_shrink_0().text_color(c.muted).child(count)),
-                    );
-                    let mut pills = h_flex().flex_wrap().gap_2();
-                    if shown.is_empty() {
-                        pills = pills.child(div().text_color(c.muted).child(format!("No excluded types match \"{}\".", query.trim())));
-                    }
-                    for (i, ext) in shown.into_iter().enumerate() {
-                        let label = format!(".{ext}");
-                        let ext = ext.clone();
-                        pills = pills.child(
-                            self.control_style(("exclude-ext-remove", i), c, !locked)
-                                .h(px(26.))
-                                .px_2p5()
-                                .gap_1p5()
-                                .rounded_full()
-                                .role(Role::Button)
-                                .aria_label(SharedString::from(format!("Remove {label}")))
-                                .child(label)
-                                .child(icon("icons/x.svg").xsmall().text_color(c.muted))
-                                .when(!locked, |d| d.on_click(cx.listener(move |this, _, _, cx| this.remove_search_exclude_ext(ext.clone(), cx)))),
-                        );
-                    }
-                    group = group.child(sub().items_start().child(pills));
-                }
+                let query = self.exclude_ext_filter.read(cx).value().to_string();
+                let shown: Vec<(String, String)> =
+                    crate::prefs::filter_extensions(&exclude_exts, &query).into_iter().map(|e| (format!(".{e}"), e.clone())).collect();
+                let pills = PillList {
+                    id: "exclude-ext",
+                    filter: &self.exclude_ext_filter,
+                    shown,
+                    total: exclude_exts.len(),
+                    query: &query,
+                    none: "No file types are excluded.",
+                    noun: "types",
+                    remove: Self::remove_search_exclude_ext,
+                };
+                group = group.children(self.pill_list(pills, locked, c, window, cx));
                 let typed = !self.exclude_ext_input.read(cx).value().trim().is_empty();
                 group = group.child(
-                    sub()
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.exclude_ext_input).h(px(32.)).disabled(locked)))
+                    indented(c)
+                        .child(div().flex_1().min_w_0().child(self.fluent_input(Input::new(&self.exclude_ext_input).h(px(32.)).disabled(locked), &self.exclude_ext_input, window, cx)))
                         .child(self.settings_button("exclude-ext-add", "Add", !locked && typed, c, cx, |this, w, cx| this.add_search_exclude_exts(w, cx))),
                 );
             }
@@ -1059,7 +1122,12 @@ impl Explorer {
             .px_3()
             .gap_1()
             .child(div().px_1().pb_3().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .child(div().pb_2().child(Input::new(&self.settings_filter).prefix(icon("icons/search.svg").small().text_color(c.muted))))
+            .child(div().pb_2().child(self.fluent_input(
+                Input::new(&self.settings_filter).prefix(icon("icons/search.svg").small().text_color(c.muted)),
+                &self.settings_filter,
+                window,
+                cx,
+            )))
             .children(nav);
 
         // The open category, or every match while searching (each under its heading).

@@ -58,6 +58,67 @@ pub enum ThemePref {
     Dark,
 }
 
+/// The colour of toggles, focus lines, the Settings page marker and other highlights
+/// (Windows 11's accent palette).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentColor {
+    #[default]
+    Blue,
+    Teal,
+    Green,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Graphite,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 9] = [
+        AccentColor::Blue,
+        AccentColor::Teal,
+        AccentColor::Green,
+        AccentColor::Purple,
+        AccentColor::Pink,
+        AccentColor::Red,
+        AccentColor::Orange,
+        AccentColor::Yellow,
+        AccentColor::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentColor::Blue => "Blue",
+            AccentColor::Teal => "Teal",
+            AccentColor::Green => "Green",
+            AccentColor::Purple => "Purple",
+            AccentColor::Pink => "Pink",
+            AccentColor::Red => "Red",
+            AccentColor::Orange => "Orange",
+            AccentColor::Yellow => "Yellow",
+            AccentColor::Graphite => "Graphite",
+        }
+    }
+
+    /// RGB of the accent: a light shade on dark themes, a deep one on light themes (as Windows
+    /// does, so text drawn on it stays readable: black on dark themes, white on light ones).
+    pub fn rgb(self, dark: bool) -> u32 {
+        let (on_dark, on_light) = match self {
+            AccentColor::Blue => (0x4cc2ff, 0x0067c0),
+            AccentColor::Teal => (0x3fd0c4, 0x00786f),
+            AccentColor::Green => (0x6ccb5f, 0x107c10),
+            AccentColor::Purple => (0xc19bff, 0x744da9),
+            AccentColor::Pink => (0xff8fc8, 0xbf0077),
+            AccentColor::Red => (0xff99a4, 0xc42b1c),
+            AccentColor::Orange => (0xffb36b, 0xb5480b),
+            AccentColor::Yellow => (0xffd34d, 0x8a5200),
+            AccentColor::Graphite => (0xc5c5c5, 0x5d5a58),
+        };
+        if dark { on_dark } else { on_light }
+    }
+}
+
 /// Where Ctrl+T / + opens a new tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NewTabTarget {
@@ -349,6 +410,8 @@ pub struct Prefs {
     pub new_tab: NewTabTarget,
     #[serde(default = "dark")]
     pub theme: ThemePref,
+    /// Colour of toggles, focus lines and other highlights.
+    pub accent: AccentColor,
     pub window: Option<WindowPlacement>,
     /// Peek's playback volume, 0–100.
     pub peek_volume: u8,
@@ -442,6 +505,7 @@ impl Default for Prefs {
             show_command_bar: true,
             new_tab: NewTabTarget::CurrentFolder,
             theme: ThemePref::System,
+            accent: AccentColor::Blue,
             window: None,
             run_in_background: true,
             start_with_windows: false,
@@ -484,6 +548,12 @@ pub fn filter_extensions<'a>(exts: &'a [String], query: &str) -> Vec<&'a String>
         None => (q, false),
     };
     exts.iter().filter(|e| if prefix { e.starts_with(&q) } else { e.contains(&q) }).collect()
+}
+
+/// The folder names matching a search: any part, case-insensitively.
+pub fn filter_names<'a>(names: &'a [String], query: &str) -> Vec<&'a String> {
+    let q = query.trim().to_lowercase();
+    names.iter().filter(|n| n.to_lowercase().contains(&q)).collect()
 }
 
 /// Splits typed folder names ("node_modules, .git; Build Output") into trimmed, distinct ones
@@ -942,6 +1012,15 @@ mod tests {
         assert_eq!(filter_extensions(&exts, ".p"), ["pek"]);
         assert_eq!(filter_extensions(&exts, "*.TAR"), ["tar.gz"]);
         assert_eq!(filter_extensions(&exts, ".gz"), Vec::<&String>::new());
+    }
+
+    #[test]
+    fn filters_folder_names_by_search() {
+        let names: Vec<String> = ["node_modules", ".git", "Build Output"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(filter_names(&names, " "), names.iter().collect::<Vec<_>>());
+        assert_eq!(filter_names(&names, "OD"), ["node_modules"]);
+        assert_eq!(filter_names(&names, "D O"), ["Build Output"]);
+        assert_eq!(filter_names(&names, ".g"), [".git"]);
     }
 
     #[test]

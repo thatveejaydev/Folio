@@ -741,10 +741,40 @@ pub struct Excludes {
     relative: Vec<(String, String)>,
     /// Lower-case full paths (`d:\games\cache`), and the same with `\`.
     full: Vec<(String, String)>,
+    /// The user's excluded folders as given (same order as `full`).
+    full_given: Vec<PathBuf>,
     /// Lower-case file name endings with the dot (`.pek`, `.tar.gz`); folders never match.
     exts: Vec<String>,
-    /// Lower-case folder names (`node_modules`) left out wherever they are.
-    names: Vec<String>,
+    /// Lower-case folder names (`node_modules`) left out wherever they are, and as typed.
+    names: Vec<(String, String)>,
+}
+
+/// Why a path is left out of the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotIndexed {
+    /// A Windows system folder that is never indexed (`Windows\WinSxS`).
+    System(&'static str),
+    /// A folder the user excluded (the path itself or one of its parents).
+    Folder(PathBuf),
+    /// A folder on the way has an excluded name (as the user typed it).
+    Name(String),
+    /// A file with an excluded extension (`.pek`).
+    FileType(String),
+    /// Not on a drive (or folder) Quickdraw indexes.
+    OutsideRoots,
+}
+
+impl NotIndexed {
+    /// "excluded by name node_modules" (for the details pane).
+    pub fn describe(&self) -> String {
+        match self {
+            NotIndexed::System(r) => format!("Windows system folder ({r}), always skipped"),
+            NotIndexed::Folder(p) => format!("excluded folder {}", p.display()),
+            NotIndexed::Name(n) => format!("excluded by name {n}"),
+            NotIndexed::FileType(e) => format!("excluded file type {e}"),
+            NotIndexed::OutsideRoots => "not on a drive Quickdraw indexes".to_string(),
+        }
+    }
 }
 
 impl Excludes {
@@ -755,7 +785,7 @@ impl Excludes {
         };
         let relative = DEFAULT_EXCLUDES.iter().map(|s| pair(s.to_lowercase())).collect();
         let full = user.iter().map(|p| pair(p.to_string_lossy().trim_end_matches('\\').to_lowercase())).collect();
-        Excludes { relative, full, exts: Vec::new(), names: Vec::new() }
+        Excludes { relative, full, full_given: user.to_vec(), exts: Vec::new(), names: Vec::new() }
     }
 
     /// Also leaves out files with these extensions (as stored in prefs: lower-case, no dot).
@@ -766,39 +796,95 @@ impl Excludes {
 
     /// Also leaves out every folder with one of these names, wherever it is.
     pub fn with_names(mut self, names: &[String]) -> Self {
-        self.names = names.iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
+        self.names = names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).map(|n| (n.to_lowercase(), n.to_string())).collect();
         self
+    }
+
+    /// The extension rule (`.pek`) leaving out a file named `name`.
+    fn file_rule(&self, name: &str) -> Option<&str> {
+        if self.exts.is_empty() {
+            return None;
+        }
+        let name = name.to_lowercase();
+        self.exts.iter().find(|e| name.len() > e.len() && name.ends_with(e.as_str())).map(|e| e.as_str())
     }
 
     /// A file named `name` is left out by its extension.
     pub fn excluded_file(&self, name: &str) -> bool {
-        if self.exts.is_empty() {
-            return false;
-        }
-        let name = name.to_lowercase();
-        self.exts.iter().any(|e| name.len() > e.len() && name.ends_with(e.as_str()))
+        self.file_rule(name).is_some()
     }
 
-    pub fn excluded(&self, path: &Path) -> bool {
+    /// The folder rule leaving out `path` (a folder, or anything inside an excluded folder).
+    /// `skip_last` ignores the last component for name rules (it is a file, not a folder).
+    fn folder_rule(&self, path: &Path, skip_last: bool) -> Option<NotIndexed> {
         let s = path.to_string_lossy().to_lowercase();
         let s = s.trim_end_matches('\\');
-        if self.full.iter().any(|(f, fs)| s == f || s.starts_with(fs.as_str())) {
-            return true;
+        if let Some(i) = self.full.iter().position(|(f, fs)| s == f || s.starts_with(fs.as_str())) {
+            return Some(NotIndexed::Folder(self.full_given[i].clone()));
         }
         // Any folder on the way named like an excluded one (past the drive or \\server\share).
         if !self.names.is_empty() {
             let skip = if s.starts_with(r"\\") { 4 } else { 1 };
-            if s.split('\\').skip(skip).any(|part| self.names.iter().any(|n| n == part)) {
-                return true;
+            let mut parts = s.split('\\').skip(skip).peekable();
+            while let Some(part) = parts.next() {
+                if skip_last && parts.peek().is_none() {
+                    break;
+                }
+                if let Some((_, given)) = self.names.iter().find(|(n, _)| n == part) {
+                    return Some(NotIndexed::Name(given.clone()));
+                }
             }
         }
         // "C:\Windows\WinSxS" -> "windows\winsxs"
         let rest = match s.as_bytes() {
             [_, b':', b'\\', ..] => &s[3..],
-            _ => return false,
+            _ => return None,
         };
-        self.relative.iter().any(|(r, rs)| rest == r || rest.starts_with(rs.as_str()))
+        let i = self.relative.iter().position(|(r, rs)| rest == r || rest.starts_with(rs.as_str()))?;
+        Some(NotIndexed::System(DEFAULT_EXCLUDES[i]))
     }
+
+    pub fn excluded(&self, path: &Path) -> bool {
+        self.folder_rule(path, false).is_some()
+    }
+
+    /// Why `path` (a folder when `is_dir`) is left out by these rules, if it is.
+    pub fn reason(&self, path: &Path, is_dir: bool) -> Option<NotIndexed> {
+        if let Some(r) = self.folder_rule(path, !is_dir) {
+            return Some(r);
+        }
+        if is_dir {
+            return None;
+        }
+        let name = path.file_name()?.to_string_lossy();
+        self.file_rule(&name).map(|e| NotIndexed::FileType(e.to_string()))
+    }
+}
+
+/// Why Quickdraw doesn't index `path` with these settings (`None`: it does, or should once
+/// a scan reaches it). `fixed` says whether a drive root is a fixed drive (indexed when the
+/// user hasn't chosen drives).
+pub fn not_indexed(p: &crate::prefs::Prefs, path: &Path, is_dir: bool, fixed: impl Fn(&Path) -> bool) -> Option<NotIndexed> {
+    let under = |root: &Path| {
+        let r = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
+        let s = path.to_string_lossy().to_lowercase();
+        s == r || s.starts_with(&format!("{r}\\"))
+    };
+    let in_roots = match &p.index_drives {
+        Some(list) => list.iter().any(|r| under(r)),
+        None => path.components().next().is_some_and(|c| match c {
+            std::path::Component::Prefix(pre) if matches!(pre.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)) => {
+                let mut root = PathBuf::from(pre.as_os_str());
+                root.push("\\");
+                fixed(&root)
+            }
+            _ => false,
+        }),
+    };
+    if !in_roots {
+        return Some(NotIndexed::OutsideRoots);
+    }
+    Excludes::new(&p.index_excludes).with_extensions(&p.index_exclude_exts).with_names(&p.index_exclude_names).reason(path, is_dir)
 }
 
 /// One directory entry for the index.
@@ -1604,6 +1690,36 @@ mod tests {
         assert!(!e.excluded(Path::new(r"D:\Projects\my_node_modules\x")));
         assert!(!e.excluded(Path::new(r"\\node_modules\share")));
         assert!(!Excludes::new(&[]).excluded(Path::new(r"D:\a\node_modules")));
+    }
+
+    #[test]
+    fn explains_why_a_path_is_not_indexed() {
+        let e = Excludes::new(&[PathBuf::from(r"D:\Games\Cache")])
+            .with_names(&["Node_Modules".into()])
+            .with_extensions(&["pek".into()]);
+        let r = |p: &str, dir: bool| e.reason(Path::new(p), dir);
+        assert_eq!(r(r"d:\games\cache\x", true), Some(NotIndexed::Folder(PathBuf::from(r"D:\Games\Cache"))));
+        assert_eq!(r(r"D:\app\node_modules\react", true), Some(NotIndexed::Name("Node_Modules".into())));
+        assert_eq!(r(r"C:\Windows\WinSxS\amd64", true), Some(NotIndexed::System(r"Windows\WinSxS")));
+        assert_eq!(r(r"D:\voice\a.PEK", false), Some(NotIndexed::FileType(".pek".into())));
+        // Name rules are for folders: a file called like one is still indexed.
+        assert_eq!(r(r"D:\app\node_modules", false), None);
+        assert_eq!(r(r"D:\app\src", true), None);
+        assert_eq!(r(r"D:\app\a.pek", true), None);
+    }
+
+    #[test]
+    fn not_indexed_checks_the_indexed_drives() {
+        let mut p = crate::prefs::Prefs::default();
+        let fixed = |root: &Path| root == Path::new(r"C:\");
+        assert_eq!(not_indexed(&p, Path::new(r"C:\Users"), true, fixed), None);
+        assert_eq!(not_indexed(&p, Path::new(r"E:\Photos"), true, fixed), Some(NotIndexed::OutsideRoots));
+        assert_eq!(not_indexed(&p, Path::new(r"\\server\share\x"), true, fixed), Some(NotIndexed::OutsideRoots));
+        p.index_drives = Some(vec![PathBuf::from(r"E:\")]);
+        assert_eq!(not_indexed(&p, Path::new(r"E:\Photos"), true, fixed), None);
+        assert_eq!(not_indexed(&p, Path::new(r"C:\Users"), true, fixed), Some(NotIndexed::OutsideRoots));
+        p.index_exclude_names = vec!["Photos".into()];
+        assert_eq!(not_indexed(&p, Path::new(r"E:\Photos\2026"), true, fixed), Some(NotIndexed::Name("Photos".into())));
     }
 
     #[test]

@@ -164,8 +164,10 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   menu), excluded folder names (such as `node_modules, .git`, typed comma-separated; every folder with
   that name is left out wherever it is, matched case-insensitively against the whole name), excluded
   file types (extensions such as `.pek, .cfa`, typed comma-separated; matched case-insensitively against
-  the end of file names, never folders; shown as pills, click one to remove it, with a search field that
-  narrows them: `p` matches any part, `.p` the start) and "Quickdraw: re-index now" are in Settings.
+  the end of file names, never folders) and "Quickdraw: re-index now" are in Settings. Excluded names and
+  types show as pills (click one to remove it) with a search field that narrows them (for types, `p`
+  matches any part, `.p` the start; Esc clears it). Indexing restarts 1.5 s after the last drive /
+  exclusion change, so several changes in a row cost one rescan.
 
 **Drag and drop**
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"
@@ -195,10 +197,15 @@ repository's GitHub Releases (`thatveejaydev/folio`). Folio 0.1.0–0.1.2 used t
   the item, and Space or Esc closes Peek and stops playback. Selecting another single item in the same
   folder while Peek is open shows it in Peek; selecting several items, none, or another folder closes it.
   Page Up/Page Down scrolls text.
-- Preview pane (Alt+P: images, text, shell thumbnails) and Details pane (Alt+Shift+P).
+- Preview pane (Alt+P: images, text, shell thumbnails) and Details pane (Alt+Shift+P). While Quickdraw is
+  on, the Details pane adds "Quickdraw: Not indexed (…)" for an item or open folder Quickdraw skips, naming
+  why: an excluded folder or folder name, an excluded file type, a Windows system folder, or a drive it
+  doesn't index.
 - Ctrl+Shift+B shows or hides the command bar (New, Cut, Copy, … Sort, View); also in the View menu and
   Settings → Appearance. Its commands stay available from the right-click menu and shortcuts.
-- Theme: System / Light / Dark (View menu).
+- Theme: System / Light / Dark (View menu). Accent color (Settings › Appearance): Blue, Teal, Green,
+  Purple, Pink, Red, Orange, Yellow or Graphite, used for toggles, focused text boxes, the Settings page
+  marker and other highlights (a lighter shade on dark themes, a deeper one on light themes).
 
 **Selection**
 - Box selection by dragging from empty space (Ctrl/Shift adds). Ctrl+arrows move the focus without selecting,

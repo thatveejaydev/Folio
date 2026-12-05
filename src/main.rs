@@ -48,6 +48,9 @@ pub fn apply_theme(t: ThemePref, window: Option<&mut Window>, cx: &mut App) {
     Theme::update(cx, |t| {
         t.danger_foreground = gpui::white();
         t.button_danger_foreground = gpui::white();
+        // Focused inputs (and other kit controls) get a thin 1px border in the ring colour
+        // instead of the thick translucent halo drawn around them.
+        t.focus_ring = false;
     });
 }
 

@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, FocusableExt as _, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -23,6 +23,45 @@ use crate::win;
 
 fn icon(path: &'static str) -> Icon {
     Icon::new(IconName::File).path(path)
+}
+
+/// The accent chosen in Settings › Appearance (lighter on dark themes).
+pub(crate) fn accent_color(cx: &App) -> Hsla {
+    win_accent(cx).0
+}
+
+/// The accent chosen in Settings › Appearance and the text drawn on it.
+pub(crate) fn win_accent(cx: &App) -> (Hsla, Hsla) {
+    let dark = cx.theme().mode.is_dark();
+    let accent = cx.try_global::<Prefs>().map(|p| p.accent).unwrap_or_default();
+    (rgb(accent.rgb(dark)).into(), rgb(if dark { 0x000000 } else { 0xffffff }).into())
+}
+
+/// The details pane's "Quickdraw: Not indexed (…)" row, when Quickdraw is on and skips `path`.
+fn quickdraw_row(path: &Path, is_dir: bool, cx: &App) -> Option<(String, String)> {
+    let p = cx.global::<Prefs>();
+    if !p.run_in_background {
+        return None;
+    }
+    let why = crate::index::not_indexed(p, path, is_dir, |root| win::drive_kind(root) == fs::DriveKind::Fixed)?;
+    Some(("Quickdraw".into(), format!("Not indexed ({})", why.describe())))
+}
+
+/// A text box the Windows 11 way: no focus ring, a 2px accent line along its bottom edge
+/// while it has focus.
+pub(crate) fn fluent_box(input: Input, focused: bool, cx: &App) -> Div {
+    let (accent, radius) = (accent_color(cx), cx.theme().radius);
+    div().relative().w_full().child(input.focus_ring(false)).when(focused, |d| {
+        d.child(div().absolute().left(px(1.)).right(px(1.)).bottom_0().h(px(2.)).rounded_b(radius).bg(accent))
+    })
+}
+
+impl Explorer {
+    /// [`fluent_box`] for an input whose focus is tracked by `state`.
+    pub(crate) fn fluent_input(&self, input: Input, state: &Entity<InputState>, window: &Window, cx: &App) -> Div {
+        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        fluent_box(input, focused, cx)
+    }
 }
 
 pub(crate) fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -126,11 +165,6 @@ fn time_left(started: std::time::SystemTime, done: u64, total: u64) -> String {
         n => format!("~{} h {} min", n / 3600, (n % 3600) / 60),
     };
     format!(" · {text} left")
-}
-
-/// The Windows 11 accent (default blue) and the text drawn on it, as Settings uses.
-fn win_accent(cx: &App) -> (Hsla, Hsla) {
-    if cx.theme().mode.is_dark() { (rgb(0x4cc2ff).into(), rgb(0x000000).into()) } else { (rgb(0x0067c0).into(), rgb(0xffffff).into()) }
 }
 
 /// "UTF-8 · 1,234 lines · beginning of the file" under a text preview.
@@ -1763,7 +1797,8 @@ impl Explorer {
             // Keep presses inside the editor (caret moves, selection, its context menu) from reaching the
             // row/list handlers, which would move focus away and commit the rename on blur.
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            .child(Input::new(&self.rename_input).small())
+            // Renaming ends when the editor loses focus, so it always shows as focused.
+            .child(fluent_box(Input::new(&self.rename_input).small(), true, cx))
             .when_some(err, |d, e| {
                 d.child(
                     deferred(
@@ -3087,6 +3122,9 @@ impl Explorer {
                 if !attrs.is_empty() {
                     rows.push(("Attributes".into(), attrs.join(", ")));
                 }
+                if e.original.is_none() {
+                    rows.extend(quickdraw_row(&e.path, e.is_dir, cx));
+                }
             }
             [] => {
                 let t = self.tab();
@@ -3094,6 +3132,7 @@ impl Explorer {
                 rows.push(("Items".into(), t.entries.len().to_string()));
                 if let Some(d) = t.location.dir() {
                     rows.push(("Path".into(), d.display().to_string()));
+                    rows.extend(quickdraw_row(d, true, cx));
                 }
             }
             _ => {
@@ -3786,7 +3825,7 @@ impl Explorer {
                         .gap_1p5()
                         .text_sm()
                         .child(div().text_xs().text_color(muted).child("Name"))
-                        .child(div().key_context("CollectionName").child(Input::new(&self.collection_input)))
+                        .child(div().key_context("CollectionName").child(self.fluent_input(Input::new(&self.collection_input), &self.collection_input, window, cx)))
                         .child(
                             div()
                                 .id("collection-name-error")
@@ -4110,6 +4149,7 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::tab_last))
             .on_action(cx.listener(Self::duplicate_tab_action))
             .on_action(cx.listener(Self::cancel_collection_name))
+            .on_action(cx.listener(Self::clear_pill_search))
             .on_action(cx.listener(Self::focus_next_pane))
             .on_action(cx.listener(Self::focus_prev_pane))
             .on_action(cx.listener(Self::toggle_preview))
@@ -4192,7 +4232,7 @@ impl Render for Explorer {
         let header = (!is_settings && !self.grid().tiles && self.tab().mode == ViewMode::Details).then(|| self.render_header(cx).into_any_element());
         let side = if is_settings { None } else { self.render_side_pane(cx) };
         let main = if is_settings {
-            self.render_settings(cx).into_any_element()
+            self.render_settings(window, cx).into_any_element()
         } else {
             self.render_list(window, cx).into_any_element()
         };

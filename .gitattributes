@@ -1,0 +1,8 @@
+# Text files are stored and checked out with LF, whatever core.autocrlf says.
+* text=auto eol=lf
+
+# Read by Windows Explorer, which expects CRLF.
+desktop.ini text eol=crlf
+
+*.ico binary
+*.png binary

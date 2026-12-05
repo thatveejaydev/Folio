@@ -88,7 +88,13 @@ struct Launcher {
     engine: Option<Engine>,
     /// Bumped on every hide, so an idle trim only runs if the palette stayed hidden.
     hidden_seq: u64,
+    /// Bumped on every settings change that needs a restart, so a burst of them restarts once.
+    restart_seq: u64,
 }
+
+/// How long indexing waits after a drive / exclusion change before restarting, so several
+/// changes in a row cost one rescan.
+const RESTART_DELAY: Duration = Duration::from_millis(1500);
 
 /// How long Quickdraw stays hidden before its cached icons are released.
 const IDLE_TRIM: Duration = Duration::from_secs(30);
@@ -156,19 +162,37 @@ fn start_engine(cx: &mut App, rescan: bool) {
 
 /// Stops indexing (background mode off, or before restarting with a new scope).
 pub fn stop(cx: &mut App) {
+    // A restart still waiting is moot: the next start reads the current settings.
+    launcher(cx).restart_seq += 1;
     if let Some(engine) = launcher(cx).engine.take() {
         engine.index.stop();
     }
 }
 
-/// Restarts indexing with the current settings (drives / exclusions changed). The saved
-/// index is reused when it still fits.
+/// Restarts indexing with the current settings (drives / exclusions changed) once they
+/// have stopped changing for [`RESTART_DELAY`]. The saved index is reused when it still fits.
 pub fn restart(cx: &mut App) {
-    restart_engine(cx, false);
+    let l = launcher(cx);
+    if l.engine.is_none() {
+        return;
+    }
+    l.restart_seq += 1;
+    let seq = l.restart_seq;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(RESTART_DELAY).await;
+        cx.update(|cx| {
+            if launcher(cx).restart_seq == seq {
+                restart_engine(cx, false);
+            }
+        });
+    })
+    .detach();
 }
 
 /// "Re-index now": walks every drive again (searches use the saved index meanwhile).
 pub fn reindex(cx: &mut App) {
+    // Also covers any restart still waiting.
+    launcher(cx).restart_seq += 1;
     restart_engine(cx, true);
 }
 

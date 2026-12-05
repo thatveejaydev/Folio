@@ -1318,6 +1318,9 @@ mod imp_fallback {
     pub fn logical_drive_mask() -> u32 {
         0
     }
+    pub fn drive_kind(_: &Path) -> DriveKind {
+        DriveKind::Fixed
+    }
     pub fn drives() -> Vec<DriveInfo> {
         vec![DriveInfo {
             root: PathBuf::from("/"),

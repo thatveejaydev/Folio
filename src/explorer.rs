@@ -27,7 +27,7 @@ actions!(
         ExtendPrev, SelectFirst, SelectLast, ExtendFirst, ExtendLast, PageDown, PageUp, ExtendPageDown,
         ExtendPageUp, SelectAll, ClearSelection, Rename, Delete, DeletePermanently, Copy, Cut, CopyPath,
         Properties, ContextMenu, CompletionNext, CompletionPrev, AcceptCompletion, CancelEdit, ClearFilter,
-        CancelRename, MenuNext, MenuPrev, MenuConfirm, MenuClose, MenuOpenSub, MenuCloseSub, DialogCancel, Undo, ReopenClosedTab, ShowHistory,
+        ClearPillSearch, CancelRename, MenuNext, MenuPrev, MenuConfirm, MenuClose, MenuOpenSub, MenuCloseSub, DialogCancel, Undo, ReopenClosedTab, ShowHistory,
         SelectLeft, SelectRight, ExtendLeft, ExtendRight, CursorNext, CursorPrev, CursorLeft, CursorRight, CursorFirst,
         CursorLast, CursorPageDown, CursorPageUp, ToggleCursorSelection, ViewLarger, ViewSmaller, ViewDetails, ViewList,
         ViewSmallIcons, ViewMediumIcons, ViewLargeIcons, ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4,
@@ -441,6 +441,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", FocusList, Some("FilterBox > Input")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox > Input")),
         KeyBinding::new("escape", CancelCollectionName, Some("CollectionName > Input")),
+        KeyBinding::new("escape", ClearPillSearch, Some("PillSearch > Input")),
         KeyBinding::new("down", MenuNext, Some("Menu")),
         KeyBinding::new("up", MenuPrev, Some("Menu")),
         KeyBinding::new("enter", MenuConfirm, Some("Menu")),
@@ -1172,6 +1173,8 @@ pub struct Explorer {
     pub exclude_ext_filter: Entity<InputState>,
     /// Settings › Quickdraw › Excluded folder names: names to add.
     pub exclude_name_input: Entity<InputState>,
+    /// Settings › Quickdraw › Excluded folder names: narrows the listed names.
+    pub exclude_name_filter: Entity<InputState>,
     /// The collection whose folders Settings is editing (0 or a deleted one = the first).
     pub settings_collection: u64,
     pub sidebar_scroll: ScrollHandle,
@@ -1208,6 +1211,7 @@ impl Explorer {
         let collection_input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let exclude_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".pek, .cfa, …"));
         let exclude_ext_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search excluded types"));
+        let exclude_name_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search excluded names"));
         let exclude_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("node_modules, .git, …"));
         let owner = window.window_handle();
         let subscribe_input = |input: &Entity<InputState>,
@@ -1232,11 +1236,8 @@ impl Explorer {
             subscribe_input(&collection_input, Self::on_collection_input_event, cx),
             subscribe_input(&exclude_ext_input, Self::on_exclude_ext_input_event, cx),
             subscribe_input(&exclude_name_input, Self::on_exclude_name_input_event, cx),
-            subscribe_input(&exclude_ext_filter, |_, _, event, _, cx| {
-                if let InputEvent::Change = event {
-                    cx.notify()
-                }
-            }, cx),
+            subscribe_input(&exclude_ext_filter, Self::on_pill_search_event, cx),
+            subscribe_input(&exclude_name_filter, Self::on_pill_search_event, cx),
             cx.observe_global::<Prefs>(Self::on_prefs_changed),
             // Follow Windows' light / dark setting when the theme is "System".
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -1411,6 +1412,7 @@ impl Explorer {
             exclude_ext_input,
             exclude_ext_filter,
             exclude_name_input,
+            exclude_name_filter,
             settings_collection: 0,
             sidebar_scroll: ScrollHandle::new(),
             sidebar_reveal: Cell::new(None),
@@ -6565,6 +6567,22 @@ impl Explorer {
         self.update_prefs(cx, |p| p.index_exclude_exts.retain(|e| *e != ext));
         self.announce(format!(".{ext} files are back in Quickdraw"));
         crate::launcher::restart(cx);
+    }
+
+    fn on_pill_search_event(&mut self, _: &Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let InputEvent::Change = event {
+            cx.notify();
+        }
+    }
+
+    /// Esc in a Settings pill search: empties it (the focused one).
+    pub fn clear_pill_search(&mut self, _: &ClearPillSearch, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [self.exclude_ext_filter.clone(), self.exclude_name_filter.clone()] {
+            if input.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
+        cx.notify();
     }
 
     fn on_exclude_name_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
