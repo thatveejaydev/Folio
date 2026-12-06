@@ -370,6 +370,132 @@ mod imp {
         Ok(unsafe { WaitForSingleObject(proc.0, 5000) } == WAIT_OBJECT_0)
     }
 
+    /// The program a `shell:AppsFolder` entry runs and whether it passes arguments: the
+    /// shortcut's target, or the entry's own path (`{known folder}\rest`) for unlinked programs.
+    fn app_program(id: &str, target: Option<&Path>) -> (Option<PathBuf>, bool) {
+        /// `System.Link.Arguments`.
+        const PKEY_LINK_ARGUMENTS: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows::core::GUID::from_u128(0x436f2667_14e2_4feb_b30a_146c53b5b674),
+            pid: 100,
+        };
+        let w = wide(format!(r"shell:AppsFolder\{id}"));
+        let args = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(PCWSTR(w.as_ptr()), None) }
+            .ok()
+            .and_then(|item| unsafe { item.GetString(&PKEY_LINK_ARGUMENTS) }.ok())
+            .is_some_and(|p| {
+                let s = unsafe { p.to_string() }.unwrap_or_default();
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _)) };
+                !s.trim().is_empty()
+            });
+        let exe = target.map(Path::to_path_buf).or_else(|| {
+            let rest = id.strip_prefix('{')?;
+            let (guid, tail) = rest.split_once("}\\")?;
+            let guid = windows::core::GUID::try_from(guid).ok()?;
+            let base = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None) }.ok()?;
+            let dir = unsafe { base.to_string() }.ok();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(base.0 as *const _)) };
+            Some(PathBuf::from(dir?).join(tail))
+        });
+        (exe, args)
+    }
+
+    /// The AppUserModelID set on a window (Store app frames, browsers and other apps that
+    /// group their own taskbar buttons).
+    fn window_app_id(hwnd: HWND) -> Option<String> {
+        use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+        use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+        /// `System.AppUserModel.ID`.
+        const PKEY_APP_ID: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+            pid: 5,
+        };
+        unsafe {
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+            let value = store.GetValue(&PKEY_APP_ID).ok()?;
+            let p = PropVariantToStringAlloc(&value).ok()?;
+            let s = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            s.filter(|s| !s.is_empty())
+        }
+    }
+
+    /// A process's AppUserModelID (packaged apps only) and program.
+    fn process_identity(pid: u32) -> (Option<String>, Option<PathBuf>) {
+        use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return (None, None) };
+        let h = OwnedHandle(h);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let aumid = (unsafe { GetApplicationUserModelId(h.0, &mut len, Some(PWSTR(buf.as_mut_ptr()))) } == ERROR_SUCCESS)
+            .then(|| from_wide(&buf))
+            .filter(|s| !s.is_empty());
+        let mut len = buf.len() as u32;
+        let image = unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }
+            .ok()
+            .map(|()| PathBuf::from(from_wide(&buf[..len as usize])));
+        (aumid, image)
+    }
+
+    /// Brings forward the most recently used open window of a Start menu app (`id` in
+    /// `shell:AppsFolder`, `target` its shortcut's program), restoring it if minimized.
+    /// `false`: no window was recognised as the app's (launch it instead). Needs COM.
+    pub fn activate_app_window(id: &str, target: Option<&Path>) -> bool {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        com_init_thread();
+        let (exe, args) = app_program(id, target);
+        let m = crate::apps::WindowMatch::new(id, exe, args);
+        unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            unsafe { &mut *(lparam.0 as *mut Vec<HWND>) }.push(hwnd);
+            true.into()
+        }
+        // Top-level windows, most recently used first.
+        let mut tops: Vec<HWND> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(&mut tops as *mut _ as isize));
+        }
+        let me = unsafe { GetCurrentProcessId() };
+        let mut processes: std::collections::HashMap<u32, (Option<String>, Option<PathBuf>)> = Default::default();
+        for hwnd in tops {
+            // Windows with a taskbar button: shown, unowned, not tool windows, and not cloaked
+            // (suspended Store apps, other virtual desktops).
+            let shown = unsafe {
+                IsWindowVisible(hwnd).as_bool()
+                    && !GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid())
+                    && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+                    && GetWindowTextLengthW(hwnd) > 0
+            };
+            if !shown {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if cloaked != 0 || pid == 0 || pid == me {
+                continue;
+            }
+            let (process_id, image) = processes.entry(pid).or_insert_with(|| process_identity(pid));
+            let aumid = window_app_id(hwnd).or_else(|| process_id.clone());
+            if !m.matches(aumid.as_deref(), image.as_deref()) {
+                continue;
+            }
+            if std::env::var_os("FOLIO_DEBUG").is_some() {
+                eprintln!("quickdraw: {id} has window {hwnd:?} ({aumid:?}, {image:?}); activating");
+            }
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Gives memory the process isn't using back to Windows: compacts the heap (returning
     /// whole free blocks) and trims the working set. Pages still in use come back on demand,
     /// so this only costs a few soft page faults later. For idle, window-less moments.
@@ -1352,6 +1478,9 @@ mod imp_fallback {
         open_default(Path::new(t))
     }
     pub fn add_to_recent(_: &Path) {}
+    pub fn activate_app_window(_: &str, _: Option<&Path>) -> bool {
+        false
+    }
     pub fn run_as_admin(t: &str) -> Result<(), String> {
         open_default(Path::new(t))
     }

@@ -131,7 +131,10 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
   replays it on the saved index and prints top-result share, top-3 share and mean reciprocal rank;
   `regression_queries` in `search.rs` holds queries that must keep their top result.
 - Enter opens (folders open in Folio: switches to a tab already showing the folder, in the most recent
-  window that has one, else a new tab in the most recent window, or a new window if none is open),
+  window that has one, else a new tab in the most recent window, or a new window if none is open; an app
+  that already has a window brings its most recently used one forward, restored if minimized, else launches.
+  A window counts by its AppUserModelID, or, for apps without one, by its program when the Start menu
+  entry runs it without arguments and it isn't a host like cmd or explorer; when unsure it launches),
   Ctrl+Enter shows the item in Folio (the same way), Ctrl+Shift+Enter runs as
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
   right-click shows the Windows menu; drag a result into other apps. A key pressed before the results for

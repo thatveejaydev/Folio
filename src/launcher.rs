@@ -923,6 +923,8 @@ impl Palette {
             let r = match how {
                 How::Admin => win::run_as_admin(&target),
                 How::OpenWith => win::open_with(Path::new(&target)),
+                // A running app: bring its window forward rather than start another copy.
+                _ if app.as_ref().is_some_and(|a| win::activate_app_window(&a.id, a.target.as_deref())) => Ok(()),
                 _ if target.starts_with("shell:") => win::shell_open(&target),
                 _ => win::open_default(Path::new(&target)),
             };
