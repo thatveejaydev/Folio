@@ -2746,20 +2746,72 @@ impl Explorer {
         snapshot
     }
 
-    /// Moves tab `ix` into a new window placed under the pointer (`position` is where the drag
-    /// was released, relative to this window). The only tab of a window stays put.
+    /// Called when a dragged tab is released outside this window. If another Folio window's
+    /// title bar is under the pointer, the tab joins that window (and this window closes if it
+    /// was its only tab). Otherwise the tab moves into a new window placed under the pointer
+    /// (`position` is where the drag was released, relative to this window); a window's only
+    /// tab then stays put.
     pub fn tear_off_tab(&mut self, ix: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() || self.tabs.len() == 1 {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        let here = window.bounds();
+        let screen = here.origin + position;
+        let me = cx.entity();
+        // Another Folio window whose title bar / tab strip is under the pointer (topmost last).
+        let mut target = None;
+        for (handle, entity) in crate::explorer_windows(cx) {
+            if entity == me {
+                continue;
+            }
+            let Ok(b) = handle.update(cx, |_, w, _| w.bounds()) else { continue };
+            if b.contains(&screen) && screen.y < b.origin.y + px(48.) {
+                target = Some((handle, entity));
+            }
+        }
+        let only = self.tabs.len() == 1;
+        if only && (target.is_none() || self.running_ops() > 0) {
+            return;
+        }
+        if let Some((handle, entity)) = target {
+            let title;
+            let snapshot = if only {
+                let s = self.snapshot_tab(&self.tabs[0]);
+                title = s.location.title();
+                self.save_session(cx);
+                self.close_confirmed = true;
+                s
+            } else {
+                let s = self.remove_tab(ix, window, cx);
+                title = s.location.title();
+                s
+            };
+            self.announce(format!("Moved {title} to another window"));
+            if only {
+                window.remove_window();
+            }
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, w, cx| {
+                    w.activate_window();
+                    entity.update(cx, |e, cx| e.receive_tab(snapshot, w, cx));
+                });
+            });
             return;
         }
         let snapshot = self.remove_tab(ix, window, cx);
         self.announce(format!("Moved {} to a new window", snapshot.location.title()));
-        let here = window.bounds();
         let size = if window.is_maximized() { size(px(1200.), px(780.)) } else { here.size };
         // Keep the tab roughly under the pointer: it sits near the new window's top-left.
-        let origin = here.origin + position - point(px(120.), px(16.));
+        let origin = screen - point(px(120.), px(16.));
         let bounds = Bounds::new(origin, size);
         cx.defer(move |cx| crate::open_window_with_tab(snapshot, bounds, cx));
+    }
+
+    /// Adds a tab dragged in from another window as the last tab, keeping its history,
+    /// filter, selection and scroll.
+    pub fn receive_tab(&mut self, c: ClosedTab, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.tabs.len();
+        self.restore_closed(c, at, window, cx);
     }
 
     /// Replaces this (new) window's only tab with a torn-off one, keeping its history,
