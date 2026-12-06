@@ -253,8 +253,9 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
   item is a file is recorded when it's added, so the sidebar never asks the disk.
 - Reorder a collection's items by dragging, Alt+Shift+Up/Down in the navigation pane, or the item's menu,
   which also has "Remove from <collection>". Dragging an item onto another collection's heading moves it there
-  (onto one of its items: to that position); hold Ctrl to copy instead. Reorder the collections themselves by
-  dragging a heading onto another.
+  (onto one of its items: before or after it, as a line marks; grey where an item would stay put); hold Ctrl to copy instead. Reorder the collections themselves by
+  dragging a heading: a line marks where it will land (above a heading: before it; over a collection's
+  items, or the lower half of a collapsed heading: after it; grey where it would stay put).
 - When two items in a collection have the same name, each shows where it is after its name, faintly: the
   parent folder's name, or its full path when those match too.
 - Renaming or moving an item in Folio (including undoing that) updates every collection that lists it or

@@ -56,6 +56,12 @@ fn tab_drop_marker(at_end: bool, idle: bool, cx: &App) -> AnyElement {
     if at_end { bar.right_0() } else { bar.left_0() }.into_any_element()
 }
 
+/// A horizontal line between sidebar collections marking where a dragged one will land.
+/// Absolutely positioned (`top` from its parent's top edge) so it never shifts the rows.
+fn collection_drop_line(top: Pixels, idle: bool, cx: &App) -> AnyElement {
+    div().absolute().left_1().right_1().top(top).h(px(2.)).rounded_full().bg(tab_marker_color(idle, cx)).into_any_element()
+}
+
 /// The tab drop marker's colour: the accent, or grey where a drop wouldn't move the tab.
 fn tab_marker_color(idle: bool, cx: &App) -> Hsla {
     if idle { cx.theme().muted_foreground.opacity(0.6) } else { accent_color(cx) }
@@ -638,7 +644,7 @@ impl Explorer {
                         }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(ix, window, cx)))
-                    .on_drag(drag, |d: &DraggedTab, offset, _, cx: &mut App| cx.new(|_| DragChip { below: true, offset, text: format!("Move tab “{}”", d.title) }))
+                    .on_drag(drag, |d: &DraggedTab, offset, _, cx: &mut App| cx.new(|_| DragChip { right_of: None, below: true, offset, text: format!("Move tab “{}”", d.title) }))
                     .child(tab_icon)
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
@@ -1187,17 +1193,28 @@ impl Explorer {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, border, muted, hover, ring, drop_bg) = (
+        let (bg, border, muted, hover, ring) = (
             theme.sidebar,
             theme.sidebar_border,
             theme.muted_foreground,
             theme.list_hover,
             theme.ring,
-            theme.drop_target,
         );
         let width = cx.global::<Prefs>().sidebar_width;
         // Shown collections, each its own section: (collection, expanded and empty).
         let shown: Vec<crate::prefs::Collection> = self.shown_collections(cx).cloned().collect();
+        // A collection drag ended while the sidebar marked a spot: move it there (whatever
+        // element the pointer was released over).
+        if !cx.has_active_drag() && self.collection_drop_pending() {
+            cx.defer_in(window, |this, _, cx| this.drop_collection(cx));
+        }
+        // The same for a collection item.
+        if !cx.has_active_drag() && self.pin_drop_pending() {
+            cx.defer_in(window, |this, window, cx| this.drop_pin(window.modifiers().control, cx));
+        }
+        let pin_marker = self.pin_marker_at(cx);
+        let sidebar_width = cx.global::<Prefs>().sidebar_width;
+        let items_in = |id: u64| shown.iter().find(|w| w.id == id).map_or(0, |w| w.folders.len());
         let k = shown.len();
         let heading = |text: &'static str| div().px_3().pt_3().pb_1().text_xs().text_color(muted).child(text);
         let (quick_open, drives_open) = (cx.global::<Prefs>().sidebar_quick_open, cx.global::<Prefs>().sidebar_drives_open);
@@ -1227,9 +1244,16 @@ impl Explorer {
                 .child(text)
                 .into_any_element()
         };
-        let empty_hint = |id: u64| {
+        let empty_hint = |id: u64, cx: &mut Context<Self>| {
             div()
                 .id(("collection-empty", id as usize))
+                // A dragged collection over an empty one's hint goes after it.
+                .on_drag_move::<DraggedCollection>(cx.listener(move |this, ev: &DragMoveEvent<DraggedCollection>, _, cx| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        let dragged = ev.drag(cx).id;
+                        this.collection_drag_over(dragged, id, true, cx);
+                    }
+                }))
                 .mx_1()
                 .px_2()
                 .py_2()
@@ -1301,7 +1325,7 @@ impl Explorer {
                             col
                         } else {
                             children.set(children.get() + 1);
-                            col.child(empty_hint(w.id))
+                            col.child(empty_hint(w.id, cx))
                         }
                     }
                 };
@@ -1435,22 +1459,43 @@ impl Explorer {
             if let (Some(pin), Location::Dir(path)) = (t.pin, &t.location) {
                 let (title, collection_id) = (t.label.clone(), t.collection);
                 row = row
-                    .on_drag(DraggedPin { ix: pin, title, collection: collection_id, path: path.clone() }, |d: &DraggedPin, _, _, cx: &mut App| {
-                        cx.new(|_| DragChip { below: false, offset: Default::default(), text: format!("Move “{}”", d.title) })
-                    })
-                    .drag_over::<DraggedPin>(move |s, _, _, _| s.bg(drop_bg))
-                    .on_drop(cx.listener(move |this, d: &DraggedPin, window, cx| {
-                        if d.collection == collection_id {
-                            this.move_pin(collection_id, d.ix, pin, cx)
-                        } else {
-                            // Into another collection, at this item's place (Ctrl: copy).
-                            this.transfer_pin(d.collection, collection_id, d.path.clone(), Some(pin), window.modifiers().control, cx)
+                    // A dragged collection over this collection's items goes after it.
+                    .on_drag_move::<DraggedCollection>(cx.listener(move |this, ev: &DragMoveEvent<DraggedCollection>, _, cx| {
+                        // Taller by the gap between rows, so the line doesn't flicker off between them.
+                        let b = ev.bounds.dilate(px(1.));
+                        if b.contains(&ev.event.position) {
+                            let dragged = ev.drag(cx).id;
+                            this.collection_drag_over(dragged, collection_id, true, cx);
                         }
-                    }));
+                    }))
+                    .on_drag(DraggedPin { ix: pin, title, collection: collection_id, path: path.clone() }, move |d: &DraggedPin, offset, _, cx: &mut App| {
+                        // Beside the sidebar (rows start 8px in), clear of the drop line across it.
+                        cx.new(|_| DragChip { right_of: Some(px(sidebar_width)), below: false, offset, text: format!("Move “{}”", d.title) })
+                    })
+                    // A dragged item over this one goes before it (upper half) or after it; a
+                    // line marks the spot and the move happens when the drag ends (`drop_pin`).
+                    // Into another collection it's moved there (Ctrl: copied).
+                    .on_drag_move::<DraggedPin>(cx.listener(move |this, ev: &DragMoveEvent<DraggedPin>, _, cx| {
+                        let b = ev.bounds.dilate(px(1.));
+                        if b.contains(&ev.event.position) {
+                            let d = ev.drag(cx);
+                            let at = pin + usize::from(ev.event.position.y > ev.bounds.center().y);
+                            let drop = crate::explorer::PinDrop { from: d.collection, ix: d.ix, path: d.path.clone(), to: collection_id, at };
+                            this.pin_drag_over(drop, cx);
+                        }
+                    }))
+                    .relative()
+                    .when_some(pin_marker.filter(|(c, at, _)| *c == collection_id && *at == pin), |d, (_, _, idle)| {
+                        d.child(collection_drop_line(px(-2.), idle, cx))
+                    })
+                    .when_some(pin_marker.filter(|(c, at, _)| *c == collection_id && *at == pin + 1 && pin + 1 == items_in(collection_id)), |d, (_, _, idle)| {
+                        // After the last item: under it.
+                        d.child(collection_drop_line(px(28.), idle, cx))
+                    });
             } else if matches!(t.kind, SidebarKind::Tree | SidebarKind::Drive) && drive.as_ref().is_none_or(|d| d.connected) {
                 if let Location::Dir(p) = &t.location {
                     let folder = DraggedFolder { path: p.clone(), title: t.label.clone() };
-                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { below: false, offset: Default::default(), text: d.title.clone() }));
+                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { right_of: None, below: false, offset: Default::default(), text: d.title.clone() }));
                 }
             }
             let row = match t.location.dir() {
@@ -1468,6 +1513,10 @@ impl Explorer {
         }
         // Headings of sections with no rows after the last one (collapsed or empty collections).
         col = open_sections(k + 1, col, cx);
+        // A dragged collection going after the last one: the line under the last section.
+        if let Some((_, idle)) = self.collection_marker_at(cx).filter(|(at, _)| *at == shown.len()) {
+            col = col.child(div().relative().h_0().child(collection_drop_line(px(0.), idle, cx)));
+        }
         if self.prefs(cx).show_network {
             col = col.child(heading("Network"));
             col = col.child(
@@ -1520,6 +1569,9 @@ impl Explorer {
         let theme = cx.theme();
         let (muted, hover, drop_bg, ring) = (theme.muted_foreground, theme.list_hover, theme.drop_target, theme.ring);
         let (id, name, count, open) = (w.id, w.name.clone(), w.folders.len(), !w.collapsed);
+        let pos = self.shown_collections(cx).position(|x| x.id == id).unwrap_or(usize::MAX);
+        let sidebar_width = cx.global::<Prefs>().sidebar_width;
+        let marker = self.collection_marker_at(cx);
         let (c_icon, c_tint) = (w.icon_path(), Self::collection_tint(w).unwrap_or(muted));
         let key = id as usize;
         // Items dragged from the file list: real files and folders (all of them, or none).
@@ -1588,16 +1640,25 @@ impl Explorer {
                     this.open_collection_menu(id, ev.position, w, cx)
                 }),
             )
-            // Drag the heading onto another one to reorder the collections.
-            .on_drag(DraggedCollection { id, name: name.clone() }, |d: &DraggedCollection, _, _, cx: &mut App| {
-                cx.new(|_| DragChip { below: false, offset: Default::default(), text: format!("Move “{}”", d.name) })
+            // Drag the heading to reorder the collections (a line marks where it will land).
+            .on_drag(DraggedCollection { id, name: name.clone() }, move |d: &DraggedCollection, offset, _, cx: &mut App| {
+                // Beside the sidebar (the heading starts 12px in from its left edge), so the
+                // chip never covers the drop line drawn across it.
+                cx.new(|_| DragChip { right_of: Some(px(sidebar_width - 4.)), below: false, offset, text: format!("Move “{}”", d.name) })
             })
-            .drag_over::<DraggedCollection>(move |s, d: &DraggedCollection, _, _| if d.id != id { s.bg(drop_bg).border_color(ring) } else { s })
-            .on_drop(cx.listener(move |this, d: &DraggedCollection, _, cx| {
-                if d.id != id {
-                    this.move_collection_onto(d.id, id, cx)
+            // A dragged collection over a heading goes before it (after it: the lower half of a
+            // collapsed one, which has no items below to point at). A line marks the spot; the
+            // move happens when the drag ends (`drop_collection`).
+            .on_drag_move::<DraggedCollection>(cx.listener(move |this, ev: &DragMoveEvent<DraggedCollection>, _, cx| {
+                // Up to the previous section too (the margin above the heading).
+                let b = Bounds::from_corners(ev.bounds.origin - point(px(0.), px(10.)), ev.bounds.bottom_right());
+                if b.contains(&ev.event.position) {
+                    let below = !open && ev.event.position.y > ev.bounds.center().y;
+                    let dragged = ev.drag(cx).id;
+                    this.collection_drag_over(dragged, id, below, cx);
                 }
             }))
+            .when_some(marker.filter(|(at, _)| *at == pos), |d, (_, idle)| d.child(collection_drop_line(px(-6.), idle, cx)))
             // An item from another collection: moved here (Ctrl: copied).
             .drag_over::<DraggedPin>(move |s, d: &DraggedPin, _, _| if d.collection != id { s.bg(drop_bg).border_color(ring) } else { s })
             .on_drag_move::<DraggedPin>(cx.listener(move |this, ev: &DragMoveEvent<DraggedPin>, _, cx| {
@@ -1828,7 +1889,7 @@ impl Explorer {
                 .unwrap_or_else(|| vec![path.clone()]);
             let text = if paths.len() == 1 { name.clone() } else { format!("{} items", paths.len()) };
             *drag.paths.borrow_mut() = paths.into();
-            cx.new(|_| DragChip { below: false, offset, text })
+            cx.new(|_| DragChip { right_of: None, below: false, offset, text })
         })
     }
 
@@ -4250,6 +4311,8 @@ impl Render for Explorer {
             // Tab tear-off: releasing a dragged tab outside the window opens it in a new one.
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.tab_drag = None))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.update_tab_drop_hint(None, window, cx)))
+            .on_drag_move::<DraggedCollection>(cx.listener(|this, _: &DragMoveEvent<DraggedCollection>, _, cx| this.collection_drag_moved(cx)))
+            .on_drag_move::<DraggedPin>(cx.listener(|this, _: &DragMoveEvent<DraggedPin>, _, cx| this.pin_drag_moved(cx)))
             .on_drag_move::<DraggedTab>(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, window, cx| {
                 let ix = ev.drag(cx).ix;
                 if this.tab_drag.replace(ix) != Some(ix) {

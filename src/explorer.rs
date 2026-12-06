@@ -956,6 +956,20 @@ pub struct DragChip {
     /// Drawn under the dragged tab rather than beside the cursor, so it never covers the tab
     /// strip's insertion marker.
     pub below: bool,
+    /// Drawn this far right of the dragged element's left edge, level with the cursor (a
+    /// collection heading: just past the sidebar, so it never covers the sidebar's drop line).
+    pub right_of: Option<Pixels>,
+}
+
+/// Where a dragged collection item would be dropped in the sidebar (see `Explorer::pin_drop`).
+#[derive(Clone, PartialEq)]
+pub struct PinDrop {
+    pub from: u64,
+    pub ix: usize,
+    pub path: PathBuf,
+    pub to: u64,
+    /// Insertion index in `to`'s items (its length: after the last).
+    pub at: usize,
 }
 
 /// A folder's name for messages (the whole path for a drive root or share).
@@ -976,6 +990,10 @@ impl Render for DragChip {
             .border_color(cx.theme().border)
             .text_color(cx.theme().foreground)
             .child(self.text.clone());
+        if let Some(x) = self.right_of {
+            // The preview's origin tracks the dragged element's top-left; centre on the cursor.
+            return div().pl(x).pt((self.offset.y - px(12.)).max(px(0.))).child(chip);
+        }
         if self.below {
             // The preview's origin tracks the dragged tab's top-left (the cursor keeps its press
             // offset), so this clears the 30px tab and sits over the address row.
@@ -1070,6 +1088,16 @@ pub struct Explorer {
     pub tab_drop_at: Option<usize>,
     /// Where one of this window's tabs, being dragged along its tab strip, would be inserted.
     tab_reorder_at: Option<usize>,
+    /// A collection heading being dragged in the sidebar: its id and where it would be
+    /// inserted among the shown collections (0..=n), for the drop line.
+    collection_drop: Option<(u64, usize)>,
+    /// Whether a sidebar collection area handled the current drag move (else the line clears).
+    collection_drop_hit: bool,
+    /// A collection item being dragged in the sidebar and where it would land: the item
+    /// (its collection, index and path) and the target collection and insertion index.
+    pin_drop: Option<PinDrop>,
+    /// Whether a collection item row handled the current drag move (else the line clears).
+    pin_drop_hit: bool,
     /// The window currently showing the drop indicator for a drag that started in this one.
     tab_drop_over: Option<(Entity<Explorer>, usize)>,
     /// Move keyboard focus into the dialog on the next render (dialogs opened from the ticker).
@@ -1351,6 +1379,10 @@ impl Explorer {
             tab_drag: None,
             tab_drop_at: None,
             tab_reorder_at: None,
+            collection_drop: None,
+            collection_drop_hit: false,
+            pin_drop: None,
+            pin_drop_hit: false,
             tab_drop_over: None,
             focus_dialog: false,
             list_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -4096,11 +4128,93 @@ impl Explorer {
         });
     }
 
-    /// Moves collection `dragged` to where collection `onto` is (sidebar heading drag).
-    pub fn move_collection_onto(&mut self, dragged: u64, onto: u64, cx: &mut Context<Self>) {
+    /// A dragged collection heading is over collection `onto`'s area in the sidebar: it would
+    /// be inserted before that collection, or `after` it.
+    pub fn collection_drag_over(&mut self, dragged: u64, onto: u64, after: bool, cx: &mut Context<Self>) {
+        self.collection_drop_hit = true;
+        let Some(pos) = self.shown_collections(cx).position(|w| w.id == onto) else { return };
+        let at = pos + usize::from(after);
+        if self.collection_drop != Some((dragged, at)) {
+            self.collection_drop = Some((dragged, at));
+            cx.notify();
+        }
+    }
+
+    /// After every move of a dragged collection: outside the collection areas, no drop line.
+    pub fn collection_drag_moved(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.collection_drop_hit) && self.collection_drop.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Where the sidebar draws the collection drop line (an index among the shown collections),
+    /// and whether dropping there would leave the collection where it is (drawn grey).
+    pub fn collection_marker_at(&self, cx: &App) -> Option<(usize, bool)> {
+        let (dragged, at) = self.collection_drop.filter(|_| cx.has_active_drag())?;
+        let from = self.shown_collections(cx).position(|w| w.id == dragged)?;
+        Some((at, at == from || at == from + 1))
+    }
+
+    /// Whether a collection drag last marked a spot (the drop is due once the drag ends).
+    pub fn collection_drop_pending(&self) -> bool {
+        self.collection_drop.is_some()
+    }
+
+    /// A dragged collection heading was released: moves it to the marked spot, if any.
+    pub fn drop_collection(&mut self, cx: &mut Context<Self>) {
+        let Some((dragged, at)) = self.collection_drop.take() else { return };
+        cx.notify();
+        let shown: Vec<u64> = self.shown_collections(cx).map(|w| w.id).collect();
         let list = &self.prefs(cx).collections;
-        let (Some(from), Some(to)) = (list.iter().position(|w| w.id == dragged), list.iter().position(|w| w.id == onto)) else { return };
-        self.move_collection(from, to, cx);
+        let index = |id: u64| list.iter().position(|w| w.id == id);
+        let Some(from) = index(dragged) else { return };
+        // The insertion point in the full list (hidden collections included).
+        let ins = match shown.get(at) {
+            Some(&before) => index(before),
+            None => shown.last().and_then(|&last| index(last)).map(|i| i + 1),
+        };
+        let Some(ins) = ins else { return };
+        self.move_collection(from, if ins > from { ins - 1 } else { ins }, cx);
+    }
+
+    /// A dragged collection item is over an item row of collection `to`: it would be inserted at `at`.
+    pub fn pin_drag_over(&mut self, drop: PinDrop, cx: &mut Context<Self>) {
+        self.pin_drop_hit = true;
+        if self.pin_drop.as_ref() != Some(&drop) {
+            self.pin_drop = Some(drop);
+            cx.notify();
+        }
+    }
+
+    /// After every move of a dragged collection item: away from the item rows, no drop line.
+    pub fn pin_drag_moved(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.pin_drop_hit) && self.pin_drop.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Where the sidebar draws the item drop line: the collection, the insertion index, and
+    /// whether dropping there would leave the item where it is (drawn grey).
+    pub fn pin_marker_at(&self, cx: &App) -> Option<(u64, usize, bool)> {
+        let d = self.pin_drop.as_ref().filter(|_| cx.has_active_drag())?;
+        Some((d.to, d.at, d.from == d.to && (d.at == d.ix || d.at == d.ix + 1)))
+    }
+
+    /// Whether an item drag last marked a spot (the drop is due once the drag ends).
+    pub fn pin_drop_pending(&self) -> bool {
+        self.pin_drop.is_some()
+    }
+
+    /// A dragged collection item was released: moves it to the marked spot, if any (into
+    /// another collection: moved, or copied with Ctrl).
+    pub fn drop_pin(&mut self, copy: bool, cx: &mut Context<Self>) {
+        let Some(d) = self.pin_drop.take() else { return };
+        cx.notify();
+        if d.from == d.to {
+            self.move_pin(d.to, d.ix, if d.at > d.ix { d.at - 1 } else { d.at }, cx);
+        } else {
+            self.transfer_pin(d.from, d.to, d.path, Some(d.at), copy, cx);
+        }
     }
 
     /// Moves a folder within a collection (sidebar drag or Alt+Shift+Up / Down).
