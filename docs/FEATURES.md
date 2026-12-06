@@ -234,7 +234,9 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 - A collection is a named, ordered group of files and folders. Every collection that isn't hidden is its own
   sidebar section, so several can be open at once; collapse the ones you don't need right now. Collapsing and
   hiding apply to every window. Collapsed collections are dimmed until pointed at.
-- Clicking a folder in a collection opens it; clicking a file opens it in its app (Enter does the same). A
+- Clicking a folder in a collection (or Enter, or its menu's Open) switches to the tab in this window already
+  showing it, or else opens it in a new active tab; the current tab keeps its location. Open in new tab and
+  middle-click always add a tab. Clicking a collection file opens it in its app (Enter does the same). A
   file's menu has Open, Open with… and Open file location (also middle-click: its folder in a new tab with the
   file selected). Files aren't drop targets.
 - A collection's heading has a ⋯ button (also on right-click): Open all in tabs (a tab per folder after the

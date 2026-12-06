@@ -2705,6 +2705,18 @@ impl Explorer {
         self.tabs.iter().position(shows)
     }
 
+    /// Opens a collection folder: switches to the tab in this window already showing it (the
+    /// active one stays), otherwise opens it in a new active tab, so no tab loses its location.
+    pub fn open_collection_folder(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab_showing(&location) {
+            Some(ix) => {
+                self.activate_tab(ix, window, cx);
+                cx.notify();
+            }
+            None => self.open_tab_at(location, window, cx),
+        }
+    }
+
     /// Switches to tab `ix` and, when given, selects `select` in it (reloading the listing).
     pub fn focus_tab_selecting(&mut self, ix: usize, select: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_tab(ix, window, cx);
@@ -3983,6 +3995,7 @@ impl Explorer {
         if let Some(t) = self.sidebar_targets(cx).get(self.sidebar_cursor).cloned() {
             match (&t.location, t.file) {
                 (Location::Dir(p), true) => self.launch(p.clone()),
+                _ if t.kind == SidebarKind::Pin => self.open_collection_folder(t.location, window, cx),
                 _ => self.navigate(t.location, window, cx),
             }
             window.focus(&self.sidebar_focus, cx);
@@ -6795,7 +6808,7 @@ impl Explorer {
             ]
         } else {
             vec![
-                item("Open", move |this: &mut Explorer, w, cx| this.navigate(Location::Dir(a.clone()), w, cx)),
+                item("Open", move |this: &mut Explorer, w, cx| this.open_collection_folder(Location::Dir(a.clone()), w, cx)),
                 item("Open in new tab", move |this: &mut Explorer, w, cx| this.open_tab_at(Location::Dir(b.clone()), w, cx)).key("Middle-click"),
                 item("Open in new window", move |_: &mut Explorer, _, cx| crate::open_window(Location::Dir(c.clone()), None, cx)),
                 MenuItem::Separator,

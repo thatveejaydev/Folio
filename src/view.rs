@@ -1371,12 +1371,14 @@ impl Explorer {
                 .when(!is_current, |d| d.hover(move |d| d.bg(hover)))
                 .when(missing || drive.as_ref().is_some_and(|d| !d.connected), |d| d.opacity(0.55))
                 .on_click(cx.listener({
-                    let (loc, file) = (loc.clone(), t.file);
+                    let (loc, file, kind) = (loc.clone(), t.file, t.kind);
                     move |this, _, window, cx| {
                         this.sidebar_cursor = i;
                         match (&loc, file) {
                             // Collection files open in their app.
                             (Location::Dir(p), true) => this.launch(p.clone()),
+                            // Collection folders: their tab here, or a new one (never replacing a tab's location).
+                            _ if kind == SidebarKind::Pin => this.open_collection_folder(loc.clone(), window, cx),
                             _ => this.navigate(loc.clone(), window, cx),
                         }
                     }
