@@ -3,7 +3,7 @@
 This file provides guidance to AI coding agents when working with code in this repository.
 
 Folio is a Windows-only file explorer (plus a "Quickdraw" search palette) written in Rust on GPUI via
-`gpui-kit` 0.12 (`gpui-pre` + gpui-component). README.md is the authoritative feature/behaviour spec; keep it
+`gpui-kit` 0.12 (`gpui-pre` + gpui-component). docs/FEATURES.md is the authoritative feature/behaviour spec; keep it
 in sync when behaviour changes.
 
 ## Toolchain and build
@@ -33,7 +33,7 @@ target folder share the installed copy's identity: quit it first or use `--stand
 
 Releases: `.\release.ps1` packages with Velopack into `dist\releases`; `-Publish` publishes a GitHub release
 in this repo (`thatveejaydev/folio`, tag `v<version>`; bump Cargo.toml, commit and push master first). See README
-"Install and update".
+"Quick start" and "Building from source".
 
 ## Architecture
 
@@ -54,7 +54,7 @@ from superseded loads are dropped — preserve this when adding async work. Keyb
 registered globally in `explorer::bind_keys` / `launcher::bind_keys`.
 
 **File operations (`ops.rs`).** Background copy/move/recycle/delete engine with progress, cancel, collision
-prompts and per-item outcomes. Safety invariants documented in README (staging file + single rename,
+prompts and per-item outcomes. Safety invariants documented in docs/FEATURES.md (staging file + single rename,
 never follow links/junctions, only delete sources that were copied unchanged, undo verified by file ID and
 content) are deliberate — don't weaken them.
 
