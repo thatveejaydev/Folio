@@ -50,9 +50,15 @@ fn quickdraw_row(path: &Path, is_dir: bool, drives: &[fs::DriveInfo], cx: &App) 
 /// A thin accent bar between tabs marking where a dragged-in tab will be inserted.
 /// It is absolutely positioned on a tab's edge, so showing it never shifts the tabs (which
 /// would move the drop midpoints under the pointer and make the marker flicker).
-fn tab_drop_marker(at_end: bool, cx: &App) -> AnyElement {
-    let bar = div().absolute().top(px(3.)).bottom(px(3.)).w(px(3.)).rounded_full().bg(accent_color(cx));
+/// `idle`: dropping there wouldn't move the tab, so the bar is grey instead of the accent.
+fn tab_drop_marker(at_end: bool, idle: bool, cx: &App) -> AnyElement {
+    let bar = div().absolute().top(px(3.)).bottom(px(3.)).w(px(3.)).rounded_full().bg(tab_marker_color(idle, cx));
     if at_end { bar.right_0() } else { bar.left_0() }.into_any_element()
+}
+
+/// The tab drop marker's colour: the accent, or grey where a drop wouldn't move the tab.
+fn tab_marker_color(idle: bool, cx: &App) -> Hsla {
+    if idle { cx.theme().muted_foreground.opacity(0.6) } else { accent_color(cx) }
 }
 
 /// A text box the Windows 11 way: no focus ring, a 2px accent line along its bottom edge
@@ -548,9 +554,17 @@ impl Explorer {
 
     fn render_tabs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (active_bg, hover_bg, fg, muted, ring, drop_bg) =
-            (theme.tab_active, theme.list_hover, theme.foreground, theme.muted_foreground, theme.ring, theme.drop_target);
+        let (active_bg, hover_bg, fg, muted, ring) =
+            (theme.tab_active, theme.list_hover, theme.foreground, theme.muted_foreground, theme.ring);
         let count = self.tabs.len();
+        let marker = self.tab_marker_at(cx);
+        // A tab drag of this window ended while the strip marked a spot: move the tab there.
+        // Checked here, after the drag is over, rather than on the release itself, so it works
+        // wherever the pointer was let go (over a tab, a gap, or just below the strip).
+        if !cx.has_active_drag() && self.tab_drop_pending() {
+            cx.defer_in(window, |this, _, cx| this.drop_tab_in_strip(cx));
+        }
+        let dragging = self.tab_drag.filter(|_| cx.has_active_drag());
 
         let strip = h_flex()
             .id("tab-strip")
@@ -606,6 +620,8 @@ impl Explorer {
                     .text_color(if is_active { fg } else { muted })
                     .when(is_active, |d| d.bg(active_bg))
                     .when(!is_active, |d| d.hover(move |d| d.bg(hover_bg)))
+                    // The tab being dragged is dimmed, so it's clear which one is moving.
+                    .when(dragging == Some(ix), |d| d.opacity(0.5))
                     .tooltip(tip(format!("{full}{shortcut}\nDrag to reorder or out to a new window · middle-click to close · right-click for more")))
                     // Stop the title bar from treating clicks on a tab as a window drag.
                     // Occlude the title bar's drag region below; otherwise Windows treats the
@@ -622,9 +638,7 @@ impl Explorer {
                         }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(ix, window, cx)))
-                    .on_drag(drag, |d: &DraggedTab, _, _, cx: &mut App| cx.new(|_| DragChip { offset: Default::default(), text: format!("Move tab “{}”", d.title) }))
-                    .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
-                    .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| this.move_tab(d.ix, ix, cx)))
+                    .on_drag(drag, |d: &DraggedTab, offset, _, cx: &mut App| cx.new(|_| DragChip { below: true, offset, text: format!("Move tab “{}”", d.title) }))
                     .child(tab_icon)
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
@@ -645,10 +659,11 @@ impl Explorer {
                             .child(icon("icons/x.svg").xsmall()),
                     )
                     // Insertion marker on this tab's left edge (or right edge, for the last tab
-                    // when the drop goes at the end) for a tab arriving from another window.
+                    // when the drop goes at the end) for a tab being moved here or arriving from
+                    // another window.
                     .relative()
-                    .when(self.tab_drop_at == Some(ix), |d| d.child(tab_drop_marker(false, cx)))
-                    .when(self.tab_drop_at == Some(count) && ix + 1 == count, |d| d.child(tab_drop_marker(true, cx)));
+                    .when_some(marker.filter(|(at, _)| *at == ix), |d, (_, idle)| d.child(tab_drop_marker(false, idle, cx)))
+                    .when_some(marker.filter(|(at, _)| *at == count && ix + 1 == count), |d, (_, idle)| d.child(tab_drop_marker(true, idle, cx)));
                 let tab_el = match tab.location.dir() {
                     Some(d) => self.drop_target(el, d.to_path_buf(), cx).into_any_element(),
                     None => el.into_any_element(),
@@ -670,9 +685,9 @@ impl Explorer {
             .items_end()
             .gap_1()
             .child(strip)
-            .when(self.tab_drop_at.is_some(), |d| {
-                // A tab from another window is over this one: underline the strip.
-                d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(accent_color(cx)))
+            .when_some(marker, |d, (_, idle)| {
+                // A tab is being dropped into the strip: underline it (grey where it wouldn't move).
+                d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(tab_marker_color(idle, cx)))
             })
             .child(
                 self.button("new-tab", Some("icons/plus.svg"), None, "New tab (Ctrl+T)", true, cx, |this, _, w, cx| this.new_tab(&NewTab, w, cx))
@@ -1421,7 +1436,7 @@ impl Explorer {
                 let (title, collection_id) = (t.label.clone(), t.collection);
                 row = row
                     .on_drag(DraggedPin { ix: pin, title, collection: collection_id, path: path.clone() }, |d: &DraggedPin, _, _, cx: &mut App| {
-                        cx.new(|_| DragChip { offset: Default::default(), text: format!("Move “{}”", d.title) })
+                        cx.new(|_| DragChip { below: false, offset: Default::default(), text: format!("Move “{}”", d.title) })
                     })
                     .drag_over::<DraggedPin>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drop(cx.listener(move |this, d: &DraggedPin, window, cx| {
@@ -1435,7 +1450,7 @@ impl Explorer {
             } else if matches!(t.kind, SidebarKind::Tree | SidebarKind::Drive) && drive.as_ref().is_none_or(|d| d.connected) {
                 if let Location::Dir(p) = &t.location {
                     let folder = DraggedFolder { path: p.clone(), title: t.label.clone() };
-                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { offset: Default::default(), text: d.title.clone() }));
+                    row = row.on_drag(folder, |d: &DraggedFolder, _, _, cx: &mut App| cx.new(|_| DragChip { below: false, offset: Default::default(), text: d.title.clone() }));
                 }
             }
             let row = match t.location.dir() {
@@ -1575,7 +1590,7 @@ impl Explorer {
             )
             // Drag the heading onto another one to reorder the collections.
             .on_drag(DraggedCollection { id, name: name.clone() }, |d: &DraggedCollection, _, _, cx: &mut App| {
-                cx.new(|_| DragChip { offset: Default::default(), text: format!("Move “{}”", d.name) })
+                cx.new(|_| DragChip { below: false, offset: Default::default(), text: format!("Move “{}”", d.name) })
             })
             .drag_over::<DraggedCollection>(move |s, d: &DraggedCollection, _, _| if d.id != id { s.bg(drop_bg).border_color(ring) } else { s })
             .on_drop(cx.listener(move |this, d: &DraggedCollection, _, cx| {
@@ -1813,7 +1828,7 @@ impl Explorer {
                 .unwrap_or_else(|| vec![path.clone()]);
             let text = if paths.len() == 1 { name.clone() } else { format!("{} items", paths.len()) };
             *drag.paths.borrow_mut() = paths.into();
-            cx.new(|_| DragChip { offset, text })
+            cx.new(|_| DragChip { below: false, offset, text })
         })
     }
 
@@ -4236,11 +4251,15 @@ impl Render for Explorer {
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.tab_drag = None))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.update_tab_drop_hint(None, window, cx)))
             .on_drag_move::<DraggedTab>(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, window, cx| {
-                this.tab_drag = Some(ev.drag(cx).ix);
+                let ix = ev.drag(cx).ix;
+                if this.tab_drag.replace(ix) != Some(ix) {
+                    cx.notify(); // dim the dragged tab
+                }
                 let p = ev.event.position;
                 let size = window.viewport_size();
                 let outside = p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height;
                 this.update_tab_drop_hint(outside.then_some(p), window, cx);
+                this.update_tab_reorder_hint((!outside).then_some(p), cx);
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
@@ -4249,9 +4268,11 @@ impl Render for Explorer {
                     let size = window.viewport_size();
                     let outside = p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height;
                     this.update_tab_drop_hint(None, window, cx);
-                    if let Some(ix) = this.tab_drag.take()
-                        && outside
+                    // Only a release outside the window ends here. Over the tabs this fires too
+                    // (they occlude the root), and the tab must stay known for the strip drop.
+                    if outside
                         && cx.has_active_drag()
+                        && let Some(ix) = this.tab_drag.take()
                     {
                         this.tear_off_tab(ix, p, window, cx);
                     }

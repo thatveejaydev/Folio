@@ -953,6 +953,9 @@ pub struct DragChip {
     /// from the cursor, so the chip is shifted by it to sit next to the cursor instead.
     pub offset: Point<Pixels>,
     pub text: String,
+    /// Drawn under the dragged tab rather than beside the cursor, so it never covers the tab
+    /// strip's insertion marker.
+    pub below: bool,
 }
 
 /// A folder's name for messages (the whole path for a drive root or share).
@@ -973,6 +976,11 @@ impl Render for DragChip {
             .border_color(cx.theme().border)
             .text_color(cx.theme().foreground)
             .child(self.text.clone());
+        if self.below {
+            // The preview's origin tracks the dragged tab's top-left (the cursor keeps its press
+            // offset), so this clears the 30px tab and sits over the address row.
+            return div().pl(self.offset.x + px(12.)).pt(px(36.)).child(chip);
+        }
         if self.offset == Point::default() {
             return chip;
         }
@@ -1060,6 +1068,8 @@ pub struct Explorer {
     /// True while a tab dragged out of another Folio window is over this window's title bar,
     /// so the tab strip shows where releasing will insert it (the index it will take).
     pub tab_drop_at: Option<usize>,
+    /// Where one of this window's tabs, being dragged along its tab strip, would be inserted.
+    tab_reorder_at: Option<usize>,
     /// The window currently showing the drop indicator for a drag that started in this one.
     tab_drop_over: Option<(Entity<Explorer>, usize)>,
     /// Move keyboard focus into the dialog on the next render (dialogs opened from the ticker).
@@ -1340,6 +1350,7 @@ impl Explorer {
             resizing: None,
             tab_drag: None,
             tab_drop_at: None,
+            tab_reorder_at: None,
             tab_drop_over: None,
             focus_dialog: false,
             list_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -2775,19 +2786,59 @@ impl Explorer {
             }
             let Ok(b) = handle.update(cx, |_, w, _| w.bounds()) else { continue };
             if b.contains(&screen) && screen.y < b.origin.y + px(48.) {
-                let at = entity.read(cx).tab_insert_index(screen.x);
+                let at = entity.read(cx).tab_insert_index(screen.x - b.origin.x);
                 target = Some((handle, entity, at));
             }
         }
         target
     }
 
-    /// Where a tab dropped at screen x would be inserted: before the first tab whose middle is
-    /// to the right of the pointer, else at the end.
-    fn tab_insert_index(&self, screen_x: Pixels) -> usize {
+    /// Where a tab dropped at `x` (relative to this window) would be inserted: before the
+    /// first tab whose middle is to the right of the pointer, else at the end.
+    fn tab_insert_index(&self, x: Pixels) -> usize {
         (0..self.tabs.len())
-            .find(|&i| self.tab_scroll.bounds_for_item(i).is_some_and(|b| screen_x < b.origin.x + b.size.width / 2.))
+            .find(|&i| self.tab_scroll.bounds_for_item(i).is_some_and(|b| x < b.origin.x + b.size.width / 2.))
             .unwrap_or(self.tabs.len())
+    }
+
+    /// Tracks where tab `from`, dragged within this window, would land if released at
+    /// `position` (window-relative; `None`: outside the window), for the insertion marker.
+    /// Spots that wouldn't move it (either side of itself) get a grey marker (`tab_marker_at`).
+    pub fn update_tab_reorder_hint(&mut self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let at = position.filter(|p| p.y < px(48.)).map(|p| self.tab_insert_index(p.x));
+        if at != self.tab_reorder_at {
+            self.tab_reorder_at = at;
+            cx.notify();
+        }
+    }
+
+    /// Whether a tab drag of this window last marked a spot in the strip (the drop is due once
+    /// the drag ends).
+    pub fn tab_drop_pending(&self) -> bool {
+        self.tab_reorder_at.is_some()
+    }
+
+    /// A dragged tab of this window was released: if the strip marked a spot for it, moves it there.
+    pub fn drop_tab_in_strip(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.tab_reorder_at.take() else { return };
+        cx.notify();
+        let Some(from) = self.tab_drag else { return };
+        if std::env::var_os("FOLIO_DEBUG").is_some() {
+            eprintln!("tab drop: tab {from} at insertion index {at}");
+        }
+        // Either side of itself leaves it where it is (`move_tab` ignores from == to).
+        self.move_tab(from, if at > from { at - 1 } else { at }, cx);
+    }
+
+    /// Where the tab strip marks an incoming tab: one from another window, or (while it's
+    /// still being dragged) one of this window's own. `true` with it: dropping there wouldn't
+    /// move the tab (either side of itself), so the marker is drawn grey.
+    pub fn tab_marker_at(&self, cx: &App) -> Option<(usize, bool)> {
+        if let Some(at) = self.tab_drop_at {
+            return Some((at, false));
+        }
+        let at = self.tab_reorder_at.filter(|_| cx.has_active_drag())?;
+        Some((at, self.tab_drag.is_some_and(|from| at == from || at == from + 1)))
     }
 
     /// Shows or hides the drop indicator on the window under a tab being dragged. `position`

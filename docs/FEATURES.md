@@ -60,7 +60,7 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 ## 🧭 Navigation
 
 - Tabs: Ctrl+T (opens the current folder, Home, This PC or a chosen folder — View menu), Ctrl+W / middle-click,
-  Ctrl+1…8 and Ctrl+9 (last), Ctrl+Tab, drag to reorder (or out of the window to move the tab into a new window), right-click for Duplicate (Ctrl+Shift+K) / Close
+  Ctrl+1…8 and Ctrl+9 (last), Ctrl+Tab, drag to reorder (an accent bar marks where the tab will land, a grey one where it would stay put, the same as when dropping it onto another window's tabs; or out of the window to move the tab into a new window), right-click for Duplicate (Ctrl+Shift+K) / Close
   others / Close tabs to the right. Ctrl+Shift+T reopens a closed tab with its history, filter, selection and
   scroll. Middle-click a folder (list, sidebar, breadcrumb) to open it in a background tab.
 - All tabs (folders, This PC, Recycle Bin, servers, searches), their order and the active tab are restored on the
