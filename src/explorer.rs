@@ -1057,6 +1057,11 @@ pub struct Explorer {
     /// Tab being dragged (set by drag moves, cleared on every press), so a release outside
     /// the window can tear it off into a new window.
     pub tab_drag: Option<usize>,
+    /// True while a tab dragged out of another Folio window is over this window's title bar,
+    /// so the tab strip shows where releasing will insert it (the index it will take).
+    pub tab_drop_at: Option<usize>,
+    /// The window currently showing the drop indicator for a drag that started in this one.
+    tab_drop_over: Option<(Entity<Explorer>, usize)>,
     /// Move keyboard focus into the dialog on the next render (dialogs opened from the ticker).
     pub focus_dialog: bool,
     pub list_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1334,6 +1339,8 @@ impl Explorer {
             hint_cache: None,
             resizing: None,
             tab_drag: None,
+            tab_drop_at: None,
+            tab_drop_over: None,
             focus_dialog: false,
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             name_end: Cell::new(400.),
@@ -2746,6 +2753,53 @@ impl Explorer {
         snapshot
     }
 
+    /// Another Folio window whose title bar / tab strip is under `screen` (topmost last).
+    fn tab_drop_target(&self, screen: Point<Pixels>, cx: &mut Context<Self>) -> Option<(AnyWindowHandle, Entity<Explorer>, usize)> {
+        let me = cx.entity();
+        let mut target = None;
+        for (handle, entity) in crate::explorer_windows(cx) {
+            if entity == me {
+                continue;
+            }
+            let Ok(b) = handle.update(cx, |_, w, _| w.bounds()) else { continue };
+            if b.contains(&screen) && screen.y < b.origin.y + px(48.) {
+                let at = entity.read(cx).tab_insert_index(screen.x);
+                target = Some((handle, entity, at));
+            }
+        }
+        target
+    }
+
+    /// Where a tab dropped at screen x would be inserted: before the first tab whose middle is
+    /// to the right of the pointer, else at the end.
+    fn tab_insert_index(&self, screen_x: Pixels) -> usize {
+        (0..self.tabs.len())
+            .find(|&i| self.tab_scroll.bounds_for_item(i).is_some_and(|b| screen_x < b.origin.x + b.size.width / 2.))
+            .unwrap_or(self.tabs.len())
+    }
+
+    /// Shows or hides the drop indicator on the window under a tab being dragged. `position`
+    /// is the pointer relative to this window; `None` means the drag is back inside it.
+    pub fn update_tab_drop_hint(&mut self, position: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let hovered = position.and_then(|p| self.tab_drop_target(window.bounds().origin + p, cx)).map(|(_, e, at)| (e, at));
+        if hovered == self.tab_drop_over {
+            return;
+        }
+        if let Some((old, _)) = self.tab_drop_over.take() {
+            old.update(cx, |e, cx| {
+                e.tab_drop_at = None;
+                cx.notify();
+            });
+        }
+        if let Some((new, at)) = hovered.clone() {
+            new.update(cx, |e, cx| {
+                e.tab_drop_at = Some(at);
+                cx.notify();
+            });
+        }
+        self.tab_drop_over = hovered;
+    }
+
     /// Called when a dragged tab is released outside this window. If another Folio window's
     /// title bar is under the pointer, the tab joins that window (and this window closes if it
     /// was its only tab). Otherwise the tab moves into a new window placed under the pointer
@@ -2757,23 +2811,12 @@ impl Explorer {
         }
         let here = window.bounds();
         let screen = here.origin + position;
-        let me = cx.entity();
-        // Another Folio window whose title bar / tab strip is under the pointer (topmost last).
-        let mut target = None;
-        for (handle, entity) in crate::explorer_windows(cx) {
-            if entity == me {
-                continue;
-            }
-            let Ok(b) = handle.update(cx, |_, w, _| w.bounds()) else { continue };
-            if b.contains(&screen) && screen.y < b.origin.y + px(48.) {
-                target = Some((handle, entity));
-            }
-        }
+        let target = self.tab_drop_target(screen, cx);
         let only = self.tabs.len() == 1;
         if only && (target.is_none() || self.running_ops() > 0) {
             return;
         }
-        if let Some((handle, entity)) = target {
+        if let Some((handle, entity, at)) = target {
             let title;
             let snapshot = if only {
                 let s = self.snapshot_tab(&self.tabs[0]);
@@ -2793,7 +2836,7 @@ impl Explorer {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, w, cx| {
                     w.activate_window();
-                    entity.update(cx, |e, cx| e.receive_tab(snapshot, w, cx));
+                    entity.update(cx, |e, cx| e.receive_tab(snapshot, at, w, cx));
                 });
             });
             return;
@@ -2807,10 +2850,10 @@ impl Explorer {
         cx.defer(move |cx| crate::open_window_with_tab(snapshot, bounds, cx));
     }
 
-    /// Adds a tab dragged in from another window as the last tab, keeping its history,
+    /// Adds a tab dragged in from another window at index `at`, keeping its history,
     /// filter, selection and scroll.
-    pub fn receive_tab(&mut self, c: ClosedTab, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.tabs.len();
+    pub fn receive_tab(&mut self, c: ClosedTab, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let at = at.min(self.tabs.len());
         self.restore_closed(c, at, window, cx);
     }
 

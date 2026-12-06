@@ -47,6 +47,14 @@ fn quickdraw_row(path: &Path, is_dir: bool, drives: &[fs::DriveInfo], cx: &App) 
     Some(("Quickdraw".into(), format!("Not indexed ({})", why.describe())))
 }
 
+/// A thin accent bar between tabs marking where a dragged-in tab will be inserted.
+/// It is absolutely positioned on a tab's edge, so showing it never shifts the tabs (which
+/// would move the drop midpoints under the pointer and make the marker flicker).
+fn tab_drop_marker(at_end: bool, cx: &App) -> AnyElement {
+    let bar = div().absolute().top(px(3.)).bottom(px(3.)).w(px(3.)).rounded_full().bg(accent_color(cx));
+    if at_end { bar.right_0() } else { bar.left_0() }.into_any_element()
+}
+
 /// A text box the Windows 11 way: no focus ring, a 2px accent line along its bottom edge
 /// while it has focus.
 pub(crate) fn fluent_box(input: Input, focused: bool, cx: &App) -> Div {
@@ -635,11 +643,17 @@ impl Explorer {
                                 this.close_tab_at(ix, window, cx);
                             }))
                             .child(icon("icons/x.svg").xsmall()),
-                    );
-                match tab.location.dir() {
-                    Some(d) => self.drop_target(el, d.to_path_buf(), cx),
-                    None => el,
-                }
+                    )
+                    // Insertion marker on this tab's left edge (or right edge, for the last tab
+                    // when the drop goes at the end) for a tab arriving from another window.
+                    .relative()
+                    .when(self.tab_drop_at == Some(ix), |d| d.child(tab_drop_marker(false, cx)))
+                    .when(self.tab_drop_at == Some(count) && ix + 1 == count, |d| d.child(tab_drop_marker(true, cx)));
+                let tab_el = match tab.location.dir() {
+                    Some(d) => self.drop_target(el, d.to_path_buf(), cx).into_any_element(),
+                    None => el.into_any_element(),
+                };
+                tab_el
             }));
 
         h_flex()
@@ -656,6 +670,10 @@ impl Explorer {
             .items_end()
             .gap_1()
             .child(strip)
+            .when(self.tab_drop_at.is_some(), |d| {
+                // A tab from another window is over this one: underline the strip.
+                d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(accent_color(cx)))
+            })
             .child(
                 self.button("new-tab", Some("icons/plus.svg"), None, "New tab (Ctrl+T)", true, cx, |this, _, w, cx| this.new_tab(&NewTab, w, cx))
                     .occlude()
@@ -4214,13 +4232,21 @@ impl Render for Explorer {
             }))
             // Tab tear-off: releasing a dragged tab outside the window opens it in a new one.
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.tab_drag = None))
-            .on_drag_move::<DraggedTab>(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, _, cx| this.tab_drag = Some(ev.drag(cx).ix)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.update_tab_drop_hint(None, window, cx)))
+            .on_drag_move::<DraggedTab>(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, window, cx| {
+                this.tab_drag = Some(ev.drag(cx).ix);
+                let p = ev.event.position;
+                let size = window.viewport_size();
+                let outside = p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height;
+                this.update_tab_drop_hint(outside.then_some(p), window, cx);
+            }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                     let p = ev.position;
                     let size = window.viewport_size();
                     let outside = p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height;
+                    this.update_tab_drop_hint(None, window, cx);
                     if let Some(ix) = this.tab_drag.take()
                         && outside
                         && cx.has_active_drag()
