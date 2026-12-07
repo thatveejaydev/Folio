@@ -33,7 +33,8 @@ actions!(
         ViewSmallIcons, ViewMediumIcons, ViewLargeIcons, ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4,
         ActivateTab5, ActivateTab6, ActivateTab7, ActivateTab8, ActivateLastTab, DuplicateTab, FocusNextPane,
         FocusPrevPane, TogglePreview, ToggleDetailsPane, ToggleCommandBar, SidebarNext, SidebarPrev, SidebarOpen, SidebarExpand,
-        SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl, CancelCollectionName
+        SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl, CancelCollectionName,
+        WebFieldNext, WebFieldPrev
     ]
 );
 
@@ -441,6 +442,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", FocusList, Some("FilterBox > Input")),
         KeyBinding::new("escape", CancelRename, Some("RenameBox > Input")),
         KeyBinding::new("escape", CancelCollectionName, Some("CollectionName > Input")),
+        KeyBinding::new("escape", CancelCollectionName, Some("WebProvider > Input")),
+        KeyBinding::new("tab", WebFieldNext, Some("WebProvider > Input")),
+        KeyBinding::new("shift-tab", WebFieldPrev, Some("WebProvider > Input")),
         KeyBinding::new("escape", ClearPillSearch, Some("PillSearch > Input")),
         KeyBinding::new("down", MenuNext, Some("Menu")),
         KeyBinding::new("up", MenuPrev, Some("Menu")),
@@ -838,6 +842,14 @@ pub enum Modal {
         add: AddItems,
         error: Option<String>,
     },
+    /// Add (`target: None`) or edit a Quickdraw web search. The text fields are
+    /// `web_title_input`, `web_keyword_input` and `web_url_input`.
+    WebProvider {
+        target: Option<u64>,
+        icon: crate::web::ProviderIcon,
+        enabled: bool,
+        error: Option<String>,
+    },
 }
 
 /// Paths to add to a collection, each with whether it's a file (false: a folder).
@@ -1209,6 +1221,10 @@ pub struct Explorer {
     /// The Settings category shown (its section id).
     pub settings_page: &'static str,
     pub collection_input: Entity<InputState>,
+    /// The web search dialog's fields.
+    pub web_title_input: Entity<InputState>,
+    pub web_keyword_input: Entity<InputState>,
+    pub web_url_input: Entity<InputState>,
     /// Settings › Quickdraw › Excluded file types: extensions to add.
     pub exclude_ext_input: Entity<InputState>,
     /// Settings › Quickdraw › Excluded file types: narrows the listed types.
@@ -1251,6 +1267,9 @@ impl Explorer {
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let settings_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         let collection_input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
+        let web_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("YouTube"));
+        let web_keyword_input = cx.new(|cx| InputState::new(window, cx).placeholder("youtube"));
+        let web_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://www.youtube.com/results?search_query={q}"));
         let exclude_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".pek, .cfa, …"));
         let exclude_ext_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search excluded types"));
         let exclude_name_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search excluded names"));
@@ -1276,6 +1295,9 @@ impl Explorer {
             subscribe_input(&rename_input, Self::on_rename_input_event, cx),
             subscribe_input(&settings_filter, Self::on_settings_filter_event, cx),
             subscribe_input(&collection_input, Self::on_collection_input_event, cx),
+            subscribe_input(&web_title_input, Self::on_web_input_event, cx),
+            subscribe_input(&web_keyword_input, Self::on_web_input_event, cx),
+            subscribe_input(&web_url_input, Self::on_web_input_event, cx),
             subscribe_input(&exclude_ext_input, Self::on_exclude_ext_input_event, cx),
             subscribe_input(&exclude_name_input, Self::on_exclude_name_input_event, cx),
             subscribe_input(&exclude_ext_filter, Self::on_pill_search_event, cx),
@@ -1465,6 +1487,9 @@ impl Explorer {
             settings_scroll: ScrollHandle::new(),
             settings_page: "general",
             collection_input,
+            web_title_input,
+            web_keyword_input,
+            web_url_input,
             exclude_ext_input,
             exclude_ext_filter,
             exclude_name_input,
@@ -6683,6 +6708,7 @@ impl Explorer {
             "new-tab" => ("New tabs open to", self.new_tab_choices(cx)),
             "theme" => ("App theme", self.theme_choices(cx)),
             "hotkey" => ("Quickdraw shortcut", self.hotkey_choices(cx)),
+            "web-fallback" => ("Fallback web search", self.web_fallback_choices(cx)),
             _ => return,
         };
         let position = self.settings_anchors.borrow().get(key).map(|b| b.bottom_left() + point(px(0.), px(4.))).unwrap_or_default();
@@ -7494,6 +7520,205 @@ impl Explorer {
         cx.notify();
     }
 
+    // ---- Quickdraw web searches (Settings) -----------------------------------------------------------
+
+    pub fn prompt_new_web_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_web_provider(None, crate::web::WebProvider::default(), window, cx);
+    }
+
+    pub fn prompt_edit_web_provider(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.prefs(cx).web_provider(id).cloned() else { return };
+        self.open_web_provider(Some(id), p, window, cx);
+    }
+
+    fn open_web_provider(&mut self, target: Option<u64>, p: crate::web::WebProvider, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, value) in [(&self.web_title_input, p.title), (&self.web_keyword_input, p.keyword), (&self.web_url_input, p.url)] {
+            input.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        self.open_modal(Modal::WebProvider { target, icon: p.icon, enabled: p.enabled, error: None }, window, cx);
+        self.web_title_input.update(cx, |s, cx| {
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    /// The provider as typed in the dialog (not yet validated).
+    fn web_provider_draft(&self, cx: &App) -> Option<crate::web::WebProvider> {
+        let Some(Modal::WebProvider { target, icon, enabled, .. }) = &self.modal else { return None };
+        Some(crate::web::WebProvider {
+            id: target.unwrap_or(0),
+            title: self.web_title_input.read(cx).value().to_string(),
+            keyword: self.web_keyword_input.read(cx).value().to_string(),
+            url: self.web_url_input.read(cx).value().to_string(),
+            icon: icon.clone(),
+            enabled: *enabled,
+        })
+    }
+
+    /// Whether every field of the web search dialog has something in it.
+    pub fn web_fields_filled(&self, cx: &App) -> bool {
+        [&self.web_title_input, &self.web_keyword_input, &self.web_url_input].iter().all(|i| !i.read(cx).value().trim().is_empty())
+    }
+
+    fn on_web_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::PressEnter { .. } => self.submit_web_provider(window, cx),
+            InputEvent::Change => {
+                let Some(draft) = self.web_provider_draft(cx) else { return };
+                let Some(Modal::WebProvider { target, error, .. }) = &self.modal else { return };
+                // Blank fields aren't an error until the user tries to save.
+                let now = if self.web_fields_filled(cx) { self.prefs(cx).validate_web_provider(&draft, *target).err() } else { None };
+                if now != *error {
+                    if let Some(Modal::WebProvider { error, .. }) = &mut self.modal {
+                        *error = now;
+                    }
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn web_fields(&self) -> [&Entity<InputState>; 3] {
+        [&self.web_title_input, &self.web_keyword_input, &self.web_url_input]
+    }
+
+    /// Tab / Shift+Tab move between the dialog's text fields.
+    fn step_web_field(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = self.web_fields().map(|f| f.clone());
+        let at = fields.iter().position(|f| f.read(cx).focus_handle(cx).is_focused(window)).unwrap_or(0);
+        let next = if forward { (at + 1) % 3 } else { (at + 2) % 3 };
+        fields[next].update(cx, |s, cx| {
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn web_field_next(&mut self, _: &WebFieldNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_web_field(true, window, cx);
+    }
+
+    pub fn web_field_prev(&mut self, _: &WebFieldPrev, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_web_field(false, window, cx);
+    }
+
+    /// Changes the dialog's icon or Enabled box.
+    pub fn set_web_dialog(&mut self, icon: Option<crate::web::ProviderIcon>, enabled: Option<bool>, cx: &mut Context<Self>) {
+        if let Some(Modal::WebProvider { icon: i, enabled: e, .. }) = &mut self.modal {
+            if let Some(icon) = icon {
+                *i = icon;
+            }
+            if let Some(enabled) = enabled {
+                *e = enabled;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Picks an image file as the dialog's icon.
+    pub fn pick_web_icon_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = win::native_window_id(window);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(win::pick_file(owner, "Choose an image for the web search"));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(file)) = rx.recv().await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if crate::web::is_icon_file(&file) {
+                    this.set_web_dialog(Some(crate::web::ProviderIcon::File(file)), None, cx);
+                } else {
+                    let text = format!("Choose an image: {}.", crate::web::ICON_EXTENSIONS.map(|e| format!(".{e}")).join(", "));
+                    if let Some(Modal::WebProvider { error, .. }) = &mut this.modal {
+                        *error = Some(text.clone());
+                    }
+                    this.announce(text);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Saves the dialog's provider (keeps the dialog open while something is wrong).
+    pub fn submit_web_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.web_provider_draft(cx) else { return };
+        let mut result = Err(String::new());
+        cx.update_global::<Prefs, _>(|p, _| result = p.save_web_provider(&draft));
+        match result {
+            Ok(_) => {
+                cx.global::<Prefs>().save();
+                self.modal = None;
+                window.focus(&self.list_focus, cx);
+                let title = draft.title.trim();
+                self.announce(if draft.id == 0 { format!("Added web search {title}") } else { format!("Saved web search {title}") });
+            }
+            Err(e) => {
+                if let Some(Modal::WebProvider { error, .. }) = &mut self.modal {
+                    *error = Some(e.clone());
+                }
+                self.announce(e);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_web_provider_enabled(&mut self, id: u64, enabled: bool, cx: &mut Context<Self>) {
+        let Some(title) = self.prefs(cx).web_provider(id).map(|p| p.title.clone()) else { return };
+        self.update_prefs(cx, |p| {
+            p.set_web_provider_enabled(id, enabled);
+        });
+        self.announce(format!("{title} {}", if enabled { "on" } else { "off" }));
+    }
+
+    pub fn move_web_provider(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let mut moved = false;
+        self.update_prefs(cx, |p| moved = p.move_web_provider(from, to));
+        if moved {
+            if let Some(title) = self.prefs(cx).web_providers.get(to).map(|p| p.title.clone()) {
+                self.announce(format!("Moved {title} to position {}", to + 1));
+            }
+        }
+    }
+
+    pub fn confirm_delete_web_provider(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.prefs(cx).web_provider(id) else { return };
+        let (title, keyword) = (p.title.clone(), p.keyword.clone());
+        let gone = title.clone();
+        let on_confirm: Handler = Rc::new(move |this: &mut Explorer, _w: &mut Window, cx: &mut Context<Explorer>| {
+            let mut deleted = false;
+            this.update_prefs(cx, |p| deleted = p.delete_web_provider(id));
+            if deleted {
+                this.announce(format!("Deleted web search {gone}"));
+            }
+        });
+        self.open_modal(
+            Modal::Confirm {
+                title: format!("Delete web search “{title}”?"),
+                cancel: "Cancel".into(),
+                detail: None,
+                message: format!("Typing “{keyword}” in Quickdraw will no longer search {title}."),
+                confirm: "Delete".into(),
+                danger: true,
+                on_confirm,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn web_fallback_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let p = cx.global::<Prefs>();
+        let current = p.web_fallback;
+        let mut items = vec![item("Off", |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.web_fallback = None)).checked(current.is_none())];
+        for w in p.web_providers.iter().filter(|w| w.enabled) {
+            let id = w.id;
+            items.push(item(w.title.clone(), move |this: &mut Explorer, _, cx| this.update_prefs(cx, |p| p.web_fallback = Some(id))).checked(current == Some(id)));
+        }
+        items
+    }
+
     // ---- dialogs -----------------------------------------------------------------------------------
 
     pub fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
@@ -7505,6 +7730,8 @@ impl Explorer {
             Modal::Results { title, .. } => title.clone(),
             Modal::CollectionName { target: None, .. } => "New collection. Type a name and press Enter.".into(),
             Modal::CollectionName { .. } => "Rename collection. Type a name and press Enter.".into(),
+            Modal::WebProvider { target: None, .. } => "Add web search. Type a title, keyword and search address.".into(),
+            Modal::WebProvider { .. } => "Edit web search.".into(),
         };
         self.menu = None;
         self.modal = Some(modal);

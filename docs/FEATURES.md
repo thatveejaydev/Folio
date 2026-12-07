@@ -139,6 +139,25 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
   administrator, Shift+Enter Open with, Alt+Enter Properties, Ctrl+Shift+C copies the path, Shift+F10 or
   right-click shows the Windows menu; drag a result into other apps. A key pressed before the results for
   the latest typing arrive waits for them (it never opens a result of the previous query).
+- Web searches: a provider's keyword, a space and a query (`youtube minecraft building tutorial`) shows
+  only "Search YouTube for “…”"; Enter (any action key) opens the address in the default browser, and
+  Ctrl+Shift+C copies it. The keyword matches case-insensitively and needs the space after it; the keyword
+  with nothing after it opens the site's home page. `{q}` in the provider's address is replaced by the
+  query as percent-encoded UTF-8 (spaces as `%20`; everything but letters, digits and `-_.~` encoded), so
+  spaces, `&`, `#`, `+` and non-English text reach the site intact. Settings › Quickdraw › Web searches
+  adds, edits (title, keyword, address with `{q}`, a built-in icon or an image file, enabled),
+  turns on / off, reorders and deletes providers; keywords are unique and can't contain spaces, and
+  addresses must be http(s) and contain `{q}`. Folio comes with Google (`google`), DuckDuckGo (`ddg`),
+  YouTube (`youtube`), GitHub (`github`) and Reddit (`reddit`), added once (also to older settings, after
+  the user's own and skipping keywords already in use), so deleted ones stay deleted. They show the sites
+  logos in full colour (bundled in `assets/brands`: Simple Icons, CC0, with solid fills, and Google's four-colour G; also offered in the
+  icon grid; built-in searches added before the logos existed get theirs once, unless given another icon). A fallback provider
+  (Google by default, set once also for older settings that had none; Off turns it off for good) adds
+  "Search … for “query”" to every search without a keyword: at the end when something matched strongly
+  (an app or collection, or a file or folder whose name equals or starts with the query, `-_.` counting
+  as spaces; queries with filter terms, wildcards or `\` always count), otherwise first, so Enter searches
+  the web. Web searches are
+  never saved in the recent list, usage or pick log.
 - The index (`%LOCALAPPDATA%\Folio\index.bin`, about 30 bytes per item; each distinct name is stored
   once) loads at start and is kept current by watching each drive. On NTFS it also records the drive's
   change-journal position (read without administrator rights), so the next start lists again only the

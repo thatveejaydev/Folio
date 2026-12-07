@@ -23,6 +23,7 @@ mod update;
 mod view;
 mod wic;
 mod volume;
+mod web;
 mod win;
 
 use std::path::PathBuf;
@@ -507,7 +508,7 @@ fn main() {
     }
     let (location, select, explicit) = startup_target(&req, &prefs);
     let session = if explicit { None } else { prefs.session() };
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx: &mut App| {
+    gpui_kit::application().with_assets(web::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         // GPUI hides the pointer on character keys by default, which made it vanish on Space (Peek).
         cx.set_cursor_hide_mode(CursorHideMode::Never);

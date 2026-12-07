@@ -3947,6 +3947,143 @@ impl Explorer {
                         .into_any_element(),
                 )
             }
+            Modal::WebProvider { target, icon, enabled, error } => {
+                let adding = target.is_none();
+                let ok = error.is_none() && self.web_fields_filled(cx);
+                let accent = accent_color(cx);
+                let hover = cx.theme().list_hover;
+                let scale = window.scale_factor();
+                let field = |label: &'static str, state: &Entity<InputState>, hint: Option<&'static str>| {
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child(label))
+                        .child(div().key_context("WebProvider").child(self.fluent_input(Input::new(state), state, window, cx)))
+                        .when_some(hint, |d, h| d.child(div().text_xs().text_color(muted).whitespace_normal().child(h)))
+                };
+                let mut icons = h_flex().flex_wrap().gap_1();
+                for (i, (name, path, label)) in crate::web::icon_choices().enumerate() {
+                    // Unknown names show (and so select) the globe.
+                    let chosen = icon.file().is_none() && icon.asset() == path;
+                    icons = icons.child(
+                        div()
+                            .id(("web-icon", i))
+                            .focusable()
+                            .tab_stop(true)
+                            .role(Role::RadioButton)
+                            .aria_label(SharedString::from(format!("{label} icon")))
+                            .aria_toggled(if chosen { Toggled::True } else { Toggled::False })
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if chosen { accent } else { transparent_black() })
+                            .focus_visible(move |s| s.border_color(accent))
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(hover))
+                            .tooltip(dialog_tip(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_web_dialog(Some(crate::web::ProviderIcon::Builtin(name.to_string())), None, cx)
+                            }))
+                            .child(crate::launcher::builtin_web_icon(path, 16., if chosen { accent } else { muted }, scale, cx)),
+                    );
+                }
+                let file = icon.file().map(Path::to_path_buf);
+                let image_row = h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("web-icon-file")
+                            .focusable()
+                            .tab_stop(true)
+                            .role(Role::Button)
+                            .aria_label("Use an image file as the icon")
+                            .h(px(30.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if file.is_some() { accent } else { border })
+                            .focus_visible(move |s| s.border_color(accent))
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(hover))
+                            .text_sm()
+                            .on_click(cx.listener(|this, _, w, cx| this.pick_web_icon_file(w, cx)))
+                            .child("Image file…"),
+                    )
+                    .when_some(file, |d, f| {
+                        d.child(crate::launcher::web_icon(icon, 20., muted, scale, cx)).child(
+                            div().flex_1().min_w_0().text_xs().text_color(muted).truncate().child(f.display().to_string()),
+                        )
+                    });
+                let on = *enabled;
+                let enabled_box = h_flex()
+                    .id("web-enabled")
+                    .focusable()
+                    .tab_stop(true)
+                    .role(Role::CheckBox)
+                    .aria_label("Enabled")
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .gap_2()
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus_visible(move |s| s.border_color(accent))
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_web_dialog(None, Some(!on), cx)))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .when(on, |d| d.bg(accent).border_color(accent).child(Icon::new(IconName::Check).xsmall().text_color(white())))
+                            .when(!on, |d| d.border_color(muted)),
+                    )
+                    .child("Enabled");
+                (
+                    if adding { "Add web search".into() } else { "Edit web search".into() },
+                    None,
+                    520.,
+                    v_flex()
+                        .gap_3()
+                        .text_sm()
+                        .child(div().text_xs().text_color(muted).whitespace_normal().child(
+                            "Search the site for a test word, copy the address from the browser and replace the word with {q}. \
+                             In Quickdraw, type the keyword, a space and what to search for.",
+                        ))
+                        .child(field("Title", &self.web_title_input, None))
+                        .child(field("Keyword", &self.web_keyword_input, None))
+                        .child(field("Search address", &self.web_url_input, Some("For example https://www.youtube.com/results?search_query={q}")))
+                        .child(v_flex().gap_1().child(div().text_xs().text_color(muted).child("Icon")).child(icons).child(image_row))
+                        .child(enabled_box)
+                        .child(
+                            div()
+                                .id("web-provider-error")
+                                .role(Role::Alert)
+                                .min_h(px(16.))
+                                .text_xs()
+                                .text_color(danger)
+                                .whitespace_normal()
+                                .children(error.clone()),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            self.dialog_button("dlg-web-ok", if adding { "Add" } else { "Save" }, true, false, cx, |this, _, w, cx| this.submit_web_provider(w, cx))
+                                .when(!ok, |d| d.opacity(0.45).cursor_default()),
+                        )
+                        .child(self.dialog_button("dlg-cancel", "Cancel", false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
+                        .into_any_element(),
+                )
+            }
         };
 
         let alert = matches!(modal, Modal::Confirm { .. } | Modal::Conflict { .. });
@@ -4249,6 +4386,8 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::tab_last))
             .on_action(cx.listener(Self::duplicate_tab_action))
             .on_action(cx.listener(Self::cancel_collection_name))
+            .on_action(cx.listener(Self::web_field_next))
+            .on_action(cx.listener(Self::web_field_prev))
             .on_action(cx.listener(Self::clear_pill_search))
             .on_action(cx.listener(Self::focus_next_pane))
             .on_action(cx.listener(Self::focus_prev_pane))

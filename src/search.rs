@@ -46,6 +46,8 @@ pub enum HitKind {
     File { is_dir: bool },
     /// A Folio collection (opens a window showing it).
     Collection { id: u64, icon: &'static str, color: Option<u32> },
+    /// A web search (opens `url` in the browser).
+    Web { provider: u64, url: String, icon: crate::web::ProviderIcon },
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,7 @@ impl Hit {
             HitKind::App(a) => a.key(),
             HitKind::File { .. } => file_key(self.path.as_deref().unwrap_or(Path::new(""))),
             HitKind::Collection { id, .. } => format!("collection:{id}"),
+            HitKind::Web { provider, .. } => format!("web:{provider}"),
         }
     }
 }
@@ -1407,6 +1410,10 @@ pub struct Results {
     pub files: Vec<Hit>,
     /// Weak (fuzzy) app matches, listed after the files.
     pub more_apps: Vec<Hit>,
+    /// Web searches: the keyword's (alone), or the fallback.
+    pub web: Vec<Hit>,
+    /// List `web` first (nothing else matched well, so Enter searches the web).
+    pub web_first: bool,
 }
 
 /// Runs searches off the UI thread; a newer query cancels the one in progress.
@@ -1445,7 +1452,7 @@ impl Searcher {
                     if cancelled() {
                         continue;
                     }
-                    done(Results { query, collections, apps: app_hits, files, more_apps });
+                    done(Results { query, collections, apps: app_hits, files, more_apps, web: Vec::new(), web_first: false });
                 }
             })
             .expect("spawn search thread");

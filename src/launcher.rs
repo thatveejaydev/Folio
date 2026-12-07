@@ -434,6 +434,101 @@ enum Row {
     Hit(usize),
 }
 
+/// A web search provider's icon: its image file (the built-in globe if it can't be read) or
+/// its built-in icon, `size` pixels square.
+pub fn web_icon(icon: &crate::web::ProviderIcon, size: f32, tint: Hsla, scale: f32, cx: &App) -> AnyElement {
+    let asset = icon.asset();
+    match icon.file() {
+        Some(path) => {
+            let logo = logo_for(asset, size, scale, cx);
+            img(path.to_path_buf())
+                .size(px(size))
+                .flex_shrink_0()
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || icon_cell(asset, size, tint, logo.clone()))
+                .into_any_element()
+        }
+        None => builtin_web_icon(asset, size, tint, scale, cx),
+    }
+}
+
+thread_local! {
+    /// Site logos rasterized at the size they're drawn: (asset, device pixels) → image.
+    static LOGOS: std::cell::RefCell<HashMap<(&'static str, u32), Option<Arc<RenderImage>>>> = Default::default();
+}
+
+/// A site logo rendered at exactly `device_px` square. GPUI's own SVG images are rendered
+/// large and shrunk on the GPU, which leaves jagged edges at icon sizes.
+fn logo_image(asset: &'static str, device_px: u32, cx: &App) -> Option<Arc<RenderImage>> {
+    LOGOS.with_borrow_mut(|cache| {
+        cache
+            .entry((asset, device_px))
+            .or_insert_with(|| {
+                let renderer = cx.svg_renderer();
+                let bytes = crate::web::Assets.load(asset).ok().flatten()?;
+                let svg = renderer.parse_svg(&bytes).ok()?;
+                let size = Size { width: DevicePixels(device_px as i32), height: DevicePixels(device_px as i32) };
+                renderer.render_parsed(&svg, SvgSize::Size(size)).ok()
+            })
+            .clone()
+    })
+}
+
+/// A built-in icon in a `size`-pixel box: a site logo in its own colours, anything else
+/// tinted with `tint`.
+pub fn builtin_web_icon(asset: &'static str, size: f32, tint: Hsla, scale: f32, cx: &App) -> AnyElement {
+    icon_cell(asset, size, tint, logo_for(asset, size, scale, cx))
+}
+
+/// Large rows leave a margin around a logo, like the outline icons' own padding.
+fn logo_size(size: f32) -> f32 {
+    if size > 20. { size - 6. } else { size }
+}
+
+/// The rendered logo for `asset` (if it is one) at `size` logical pixels.
+fn logo_for(asset: &'static str, size: f32, scale: f32, cx: &App) -> Option<Arc<RenderImage>> {
+    if !crate::web::is_logo(asset) {
+        return None;
+    }
+    let device = (logo_size(size) * scale).round().max(1.) as u32;
+    logo_image(asset, device, cx)
+}
+
+fn icon_cell(asset: &'static str, size: f32, tint: Hsla, logo: Option<Arc<RenderImage>>) -> AnyElement {
+    let cell = div().size(px(size)).flex().items_center().justify_center().flex_shrink_0();
+    match logo {
+        Some(image) => cell.child(img(image).size(px(logo_size(size)))).into_any_element(),
+        None => cell.child(Icon::new(IconName::File).path(asset).text_color(tint)).into_any_element(),
+    }
+}
+
+/// Whether the results hold something the query clearly meant: an app or collection (only
+/// strong matches are listed there), or a file or folder whose name equals or starts with the
+/// query (`-`, `_` and `.` count as spaces). Queries using filter terms, wildcards or folder
+/// paths are about files, so they count as matched too.
+fn strong_match(r: &Results) -> bool {
+    let norm = |s: &str| s.to_lowercase().replace(['-', '_', '.'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let q = norm(&r.query);
+    if q.is_empty() || !r.collections.is_empty() || !r.apps.is_empty() {
+        return true;
+    }
+    let filtered = r.query.contains(['\\', '*', '?']) || r.query.split_whitespace().any(|w| w.contains(':'));
+    filtered || r.files.iter().any(|h| norm(&h.name).starts_with(&q))
+}
+
+/// The result that searches `provider` for `q` (opens the site for an empty `q`).
+fn web_hit(provider: &crate::web::WebProvider, q: &str) -> Hit {
+    let url = crate::web::search_url(&provider.url, q);
+    Hit {
+        kind: HitKind::Web { provider: provider.id, url: url.clone(), icon: provider.icon.clone() },
+        name: crate::web::label(&provider.title, q),
+        path: None,
+        detail: url,
+        highlight: Vec::new(),
+        score: 0,
+    }
+}
+
 pub struct Palette {
     input: Entity<InputState>,
     focus: FocusHandle,
@@ -512,7 +607,9 @@ impl Palette {
     }
 
     fn hits(&self) -> impl Iterator<Item = &Hit> {
-        self.results.collections.iter().chain(&self.results.apps).chain(&self.results.files).chain(&self.results.more_apps)
+        let r = &self.results;
+        let (first, last): (&[Hit], &[Hit]) = if r.web_first { (&r.web, &[]) } else { (&[], &r.web) };
+        first.iter().chain(&r.collections).chain(&r.apps).chain(&r.files).chain(&r.more_apps).chain(last)
     }
 
     fn hit(&self, i: usize) -> Option<&Hit> {
@@ -520,7 +617,7 @@ impl Palette {
     }
 
     fn hit_count(&self) -> usize {
-        self.results.collections.len() + self.results.apps.len() + self.results.files.len() + self.results.more_apps.len()
+        self.results.collections.len() + self.results.apps.len() + self.results.files.len() + self.results.more_apps.len() + self.results.web.len()
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -535,11 +632,20 @@ impl Palette {
         };
         if self.recent {
             section(&mut rows, "Recent", self.hit_count());
+        } else if self.hit_count() == self.results.web.len() {
+            // A keyword's search (or only the fallback): no heading needed.
+            rows.extend((0..self.results.web.len()).map(Row::Hit));
         } else {
+            if self.results.web_first {
+                section(&mut rows, "Web", self.results.web.len());
+            }
             section(&mut rows, "Collections", self.results.collections.len());
             section(&mut rows, "Apps", self.results.apps.len());
             section(&mut rows, "Files and folders", self.results.files.len());
             section(&mut rows, "More apps", self.results.more_apps.len());
+            if !self.results.web_first {
+                section(&mut rows, "Web", self.results.web.len());
+            }
         }
         rows
     }
@@ -617,6 +723,16 @@ impl Palette {
         if self.query.trim().is_empty() {
             return;
         }
+        // A provider's keyword: only its web search is shown (built here; nothing to wait for).
+        let keyword = {
+            let p = cx.global::<Prefs>();
+            crate::web::match_keyword(&self.query, &p.web_providers).map(|(provider, q)| web_hit(provider, q))
+        };
+        if let Some(hit) = keyword {
+            let results = Results { query: self.query.clone(), web: vec![hit], ..Default::default() };
+            self.on_results(results, cx);
+            return;
+        }
         let ctx = self.search_context(cx);
         if let Some(engine) = cx.try_global::<Launcher>().and_then(|l| l.engine.as_ref()) {
             engine.searcher.search(self.query.clone(), ctx);
@@ -651,9 +767,16 @@ impl Palette {
         self.scroll.scroll_to_item(0);
     }
 
-    fn on_results(&mut self, r: Results, cx: &mut Context<Self>) {
+    fn on_results(&mut self, mut r: Results, cx: &mut Context<Self>) {
         if r.query != self.query {
             return;
+        }
+        if r.web.is_empty() {
+            if let Some(provider) = cx.global::<Prefs>().web_fallback_provider() {
+                r.web.push(web_hit(provider, &r.query));
+                // Nothing worth opening: Enter searches the web instead.
+                r.web_first = !strong_match(&r);
+            }
         }
         // Keep the selected item selected when the same query is refreshed.
         let keep = (!self.recent && r.query == self.results.query).then(|| self.hit(self.selected).map(Hit::key)).flatten();
@@ -742,6 +865,11 @@ impl Palette {
             self.fail("A collection has no single path to copy.", cx);
             return;
         }
+        if let HitKind::Web { url, .. } = &hit.kind {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            cx.defer(hide);
+            return;
+        }
         match &hit.path {
             Some(p) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
@@ -757,7 +885,7 @@ impl Palette {
     }
 
     fn context_menu(&mut self, i: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hit(i).is_some_and(|h| matches!(h.kind, HitKind::Collection { .. })) {
+        if self.hit(i).is_some_and(|h| matches!(h.kind, HitKind::Collection { .. } | HitKind::Web { .. })) {
             return;
         }
         let Some(path) = self.hit(i).and_then(|h| h.path.clone()) else {
@@ -800,7 +928,7 @@ impl Palette {
             path: hit.path.clone(),
             app_id: match &hit.kind {
                 HitKind::App(a) => Some(a.id.clone()),
-                HitKind::File { .. } | HitKind::Collection { .. } => None,
+                HitKind::File { .. } | HitKind::Collection { .. } | HitKind::Web { .. } => None,
             },
             is_dir: matches!(hit.kind, HitKind::File { is_dir: true }),
         };
@@ -813,6 +941,28 @@ impl Palette {
     /// Runs an action on result `i`.
     fn act(&mut self, i: usize, how: How, cx: &mut Context<Self>) {
         let Some(hit) = self.hit(i).cloned() else { return };
+        // Web searches: every action opens the address in the default browser. Never recorded
+        // (recent list, usage or pick log), so search words aren't kept.
+        if let HitKind::Web { url, .. } = &hit.kind {
+            let url = url.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(win::shell_open(&url));
+            });
+            cx.defer(hide);
+            cx.spawn(async move |this, cx| {
+                let Ok(Err(e)) = rx.recv().await else { return };
+                if e == "Cancelled." {
+                    return;
+                }
+                let _ = this.update(cx, |p, cx| {
+                    p.message = Some(format!("Couldn't open the browser: {e}"));
+                    cx.defer(show);
+                });
+            })
+            .detach();
+            return;
+        }
         // Collections: Enter shows the collection in the sidebar; Ctrl+Enter opens all its
         // folders in tabs. Not added to the recent list (that holds files and apps), but the
         // pick still ranks it higher next time.
@@ -853,7 +1003,7 @@ impl Palette {
         }
         let app = match &hit.kind {
             HitKind::App(a) => Some(a.clone()),
-            HitKind::File { .. } | HitKind::Collection { .. } => None,
+            HitKind::File { .. } | HitKind::Collection { .. } | HitKind::Web { .. } => None,
         };
         let is_dir = matches!(hit.kind, HitKind::File { is_dir: true });
         // Opened from a file dialog: Enter fills the dialog in (apps still launch).
@@ -957,7 +1107,7 @@ impl Palette {
         }
     }
 
-    fn icon_for(&mut self, hit: &Hit, scale: f32, muted: Hsla) -> AnyElement {
+    fn icon_for(&mut self, hit: &Hit, scale: f32, muted: Hsla, cx: &App) -> AnyElement {
         if let HitKind::Collection { icon, color, .. } = hit.kind {
             let tint: Hsla = color.map_or(muted, |c| rgb(c).into());
             return div()
@@ -968,6 +1118,9 @@ impl Palette {
                 .flex_shrink_0()
                 .child(Icon::new(IconName::File).path(icon).text_color(tint))
                 .into_any_element();
+        }
+        if let HitKind::Web { icon, .. } = &hit.kind {
+            return web_icon(icon, ICON_SIZE, muted, scale, cx);
         }
         let source = match (&hit.kind, &hit.path) {
             (HitKind::App(a), _) => Some(Source::Item { path: PathBuf::from(a.launch_path()), mode: ImageMode::Icon, modified: None }),
@@ -981,7 +1134,7 @@ impl Palette {
         let name = match hit.kind {
             HitKind::App(_) => IconName::LayoutDashboard,
             HitKind::File { is_dir: true } => IconName::Folder,
-            HitKind::File { is_dir: false } | HitKind::Collection { .. } => IconName::File,
+            HitKind::File { is_dir: false } | HitKind::Collection { .. } | HitKind::Web { .. } => IconName::File,
         };
         div()
             .size(px(ICON_SIZE))
@@ -1000,6 +1153,7 @@ impl Palette {
             Some(HitKind::File { .. }) if dialog => "Enter pick in the dialog · Ctrl+Enter show in Folio",
             Some(HitKind::App(_)) => "Enter open · Ctrl+Shift+Enter as admin · Ctrl+Enter file location",
             Some(HitKind::Collection { .. }) => "Enter show in the sidebar · Ctrl+Enter open all in tabs",
+            Some(HitKind::Web { .. }) => "Enter search in the browser · Ctrl+Shift+C copy address",
             Some(HitKind::File { is_dir: true }) => "Enter open in Folio · Ctrl+Enter show in parent · Ctrl+Shift+C copy path",
             Some(HitKind::File { .. }) => "Enter open · Ctrl+Enter show in Folio · Shift+Enter open with",
             None => "Esc close",
@@ -1038,7 +1192,7 @@ impl Render for Palette {
                 }
                 Row::Hit(i) => {
                     let Some(hit) = self.hit(i).cloned() else { continue };
-                    let icon = self.icon_for(&hit, scale, muted);
+                    let icon = self.icon_for(&hit, scale, muted, cx);
                     let highlights: Vec<_> = hit
                         .highlight
                         .iter()
@@ -1052,6 +1206,7 @@ impl Render for Palette {
                         HitKind::File { is_dir: true } => "Folder",
                         HitKind::File { is_dir: false } => "",
                         HitKind::Collection { .. } => "Collection",
+                        HitKind::Web { .. } => "Web",
                     };
                     let draggable = matches!(hit.kind, HitKind::File { .. }) && hit.path.is_some();
                     list = list.child(
@@ -1173,6 +1328,35 @@ impl Render for Palette {
 
 #[cfg(test)]
 mod tests {
+    use crate::search::{Hit, HitKind, Results};
+
+    #[test]
+    fn web_fallback_goes_first_without_a_strong_match() {
+        let file = |name: &str| Hit {
+            kind: HitKind::File { is_dir: false },
+            name: name.into(),
+            path: None,
+            detail: String::new(),
+            highlight: Vec::new(),
+            score: 0,
+        };
+        let results = |query: &str, files: &[&str]| Results { query: query.into(), files: files.iter().map(|n| file(n)).collect(), ..Default::default() };
+        let strong = |query: &str, files: &[&str]| super::strong_match(&results(query, files));
+        assert!(strong("annual rep", &["Annual-Report_2024.pdf"]));
+        assert!(strong("readme", &["notes.txt", "README.md"]));
+        assert!(!strong("how to boil eggs", &["boil.txt", "eggs-how-to.md"]));
+        assert!(!strong("port", &["report.pdf"]), "a match inside a word isn't strong");
+        assert!(!strong("xyz", &[]));
+        // File searches never put the web first.
+        assert!(strong("ext:pdf tax", &[]));
+        assert!(strong("proj\\readme", &[]));
+        assert!(strong("*.log", &[]));
+        // An app or collection match is strong.
+        let mut r = results("chrom", &[]);
+        r.apps.push(file("Google Chrome"));
+        assert!(super::strong_match(&r));
+    }
+
     #[test]
     fn thousands_separators() {
         assert_eq!(super::thousands(0), "0");

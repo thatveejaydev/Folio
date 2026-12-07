@@ -594,6 +594,75 @@ impl Explorer {
         vec![list.into_any_element(), group.into_any_element()]
     }
 
+    /// Settings › Quickdraw › Web searches: the providers (on / off, reorder, edit, delete) and
+    /// the fallback search.
+    fn web_search_card(&self, locked: bool, c: Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let scale = window.scale_factor();
+        let p = cx.global::<Prefs>();
+        let providers = p.web_providers.clone();
+        let fallback = p.web_fallback_provider().map_or_else(|| "Off".to_string(), |w| w.title.clone());
+        let n = providers.len();
+        let summary = match n {
+            0 => "None".to_string(),
+            1 => "1 site".to_string(),
+            n => format!("{n} sites"),
+        };
+        let header = self.expander(
+            "web-searches",
+            row("icons/globe.svg", "Web searches", "Type a keyword, a space and your search to search a website").enabled(!locked),
+            summary,
+            c,
+            cx,
+        );
+        let mut group = v_flex().bg(c.card).border_1().border_color(c.border).rounded(px(4.)).overflow_hidden().child(header);
+        if !self.settings_expanded.contains("web-searches") {
+            return group.into_any_element();
+        }
+        let sub = || h_flex().pl(px(56.)).pr_4().py_2().gap_2().bg(c.sub).border_t_1().border_color(c.border).text_sm();
+        if providers.is_empty() {
+            group = group.child(sub().text_color(c.muted).child("No web searches yet. Add one for each site you search often."));
+        }
+        for (i, w) in providers.iter().enumerate() {
+            let (id, title) = (w.id, w.title.clone());
+            group = group.child(
+                sub()
+                    .when(locked, |d| d.opacity(0.45))
+                    .child(crate::launcher::web_icon(&w.icon, 16., c.muted, scale, cx))
+                    .child(div().min_w_0().truncate().when(!w.enabled, |d| d.text_color(c.muted)).child(title.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c.muted).child(w.keyword.clone()))
+                    .child(self.switch(("web-enabled", i), &format!("Search {title}"), w.enabled, !locked, c, cx, move |this, on, _, cx| {
+                        this.set_web_provider_enabled(id, on, cx)
+                    }))
+                    .child(self.row_button(("web-up", i), "icons/arrow-up.svg", format!("Move {title} up"), !locked && i > 0, c, cx, move |this, _, cx| {
+                        this.move_web_provider(i, i - 1, cx)
+                    }))
+                    .child(self.row_button(("web-down", i), "icons/arrow-down.svg", format!("Move {title} down"), !locked && i + 1 < n, c, cx, move |this, _, cx| {
+                        this.move_web_provider(i, i + 1, cx)
+                    }))
+                    .child(self.row_button(("web-edit", i), "icons/pencil.svg", format!("Edit {title}"), !locked, c, cx, move |this, w, cx| {
+                        this.prompt_edit_web_provider(id, w, cx)
+                    }))
+                    .child(self.row_button(("web-delete", i), "icons/trash.svg", format!("Delete {title}"), !locked, c, cx, move |this, w, cx| {
+                        this.confirm_delete_web_provider(id, w, cx)
+                    })),
+            );
+        }
+        group = group.child(
+            sub()
+                .child(div().flex_1().min_w_0().text_xs().text_color(c.muted).child("Searches open in your default browser. What you search for isn't saved."))
+                .child(self.settings_button("web-add", "Add web search…", !locked, c, cx, |this, w, cx| this.prompt_new_web_provider(w, cx))),
+        );
+        group = group.child(
+            sub_row("Fallback search", "Offered at the end of every search without a keyword")
+                .enabled(!locked && n > 0)
+                .control(self.combo("web-fallback", "Fallback web search", fallback, !locked && n > 0, c, cx))
+                .render(c, true)
+                .border_t_1()
+                .border_color(c.border),
+        );
+        group.into_any_element()
+    }
+
     pub fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Palette::new(cx);
         let query = self.settings_query(cx);
@@ -857,6 +926,9 @@ impl Explorer {
                 None => Vec::new(),
             };
             cards.push(card(c, first, nested));
+        }
+        if hit(&["Web searches", "Quickdraw web search keyword provider site browser google youtube fallback"]) {
+            cards.push(self.web_search_card(locked, c, window, cx));
         }
         let drives: Vec<_> = self.drives.iter().filter(|d| d.connected && matches!(d.kind, DriveKind::Fixed | DriveKind::Removable)).cloned().collect();
         if hit(&["Indexed locations", "Quickdraw drives index"]) {

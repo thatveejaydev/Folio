@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs::{self, Location, SortKey, Visibility};
+pub use crate::web::WebProvider;
 
 /// How the file pane shows items. Ordered from most detailed / smallest to largest icons
 /// (Ctrl+wheel steps through this order).
@@ -458,6 +459,24 @@ pub struct Prefs {
     pub picks: Vec<Pick>,
     /// Most recent first.
     pub recent_launches: Vec<RecentLaunch>,
+    /// Quickdraw's web searches, in the order Settings lists them. Missing in older files means
+    /// none (the built-in ones are then added by [`Prefs::migrate`]).
+    #[serde(default)]
+    pub web_providers: Vec<WebProvider>,
+    /// The built-in web searches were added (done once, so deleted ones stay deleted).
+    /// Missing in older files means "not yet" (not the default of a fresh install).
+    #[serde(default)]
+    pub web_defaults_added: bool,
+    /// Google was made the fallback search if none was chosen (done once, so turning it off sticks).
+    #[serde(default)]
+    pub web_fallback_defaulted: bool,
+    /// Built-in web searches added with generic icons were given their site logos (done once).
+    #[serde(default)]
+    pub web_logos_added: bool,
+    /// The provider offered with every search without a keyword (`None`: off). Missing in older
+    /// files means off (then Google, once, by [`Prefs::migrate`]).
+    #[serde(default)]
+    pub web_fallback: Option<u64>,
 }
 
 impl Default for Prefs {
@@ -525,6 +544,12 @@ impl Default for Prefs {
             launches: HashMap::new(),
             picks: Vec::new(),
             recent_launches: Vec::new(),
+            web_providers: crate::web::defaults(),
+            web_defaults_added: true,
+            web_fallback_defaulted: true,
+            web_logos_added: true,
+            // Google (the first built-in web search).
+            web_fallback: Some(1),
         }
     }
 }
@@ -613,6 +638,113 @@ impl Prefs {
             self.split_quick_access(fs::quick_access_folders());
         }
         self.repair_collections();
+        if !self.web_defaults_added {
+            self.add_default_web_providers();
+        }
+        if !self.web_logos_added {
+            crate::web::upgrade_default_icons(&mut self.web_providers);
+            self.web_logos_added = true;
+        }
+        if !self.web_fallback_defaulted {
+            if self.web_fallback.is_none() {
+                self.web_fallback = self.web_providers.iter().find(|p| p.keyword.eq_ignore_ascii_case("google")).map(|p| p.id);
+            }
+            self.web_fallback_defaulted = true;
+        }
+        self.repair_web_providers();
+    }
+
+    /// Adds the built-in web searches after the user's own, skipping any whose keyword is
+    /// already taken (done once).
+    pub fn add_default_web_providers(&mut self) {
+        let mut next = self.web_providers.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        for mut d in crate::web::defaults() {
+            if self.web_providers.iter().any(|p| p.keyword.to_lowercase() == d.keyword) {
+                continue;
+            }
+            d.id = next;
+            next += 1;
+            self.web_providers.push(d);
+        }
+        self.web_defaults_added = true;
+    }
+
+    /// Keeps web searches usable whatever the file said: unique non-zero IDs, trimmed fields,
+    /// and a fallback that names an existing provider.
+    pub fn repair_web_providers(&mut self) {
+        let mut ids = HashSet::new();
+        let mut next = self.web_providers.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        for p in &mut self.web_providers {
+            if p.id == 0 || !ids.insert(p.id) {
+                p.id = next;
+                ids.insert(next);
+                next += 1;
+            }
+            p.title = p.title.trim().to_string();
+            p.keyword = p.keyword.trim().to_string();
+            p.url = p.url.trim().to_string();
+        }
+        if self.web_fallback.is_some_and(|id| self.web_provider(id).is_none()) {
+            self.web_fallback = None;
+        }
+    }
+
+    pub fn web_provider(&self, id: u64) -> Option<&WebProvider> {
+        self.web_providers.iter().find(|p| p.id == id)
+    }
+
+    /// The fallback provider, if one is chosen and enabled.
+    pub fn web_fallback_provider(&self) -> Option<&WebProvider> {
+        self.web_fallback.and_then(|id| self.web_provider(id)).filter(|p| p.enabled)
+    }
+
+    /// Checks a provider from the dialog (`except`: the one being edited).
+    pub fn validate_web_provider(&self, draft: &WebProvider, except: Option<u64>) -> Result<WebProvider, String> {
+        crate::web::validate(draft, &self.web_providers, except)
+    }
+
+    /// Adds (`id` 0 or unknown) or replaces a provider after validating it; returns its ID.
+    pub fn save_web_provider(&mut self, draft: &WebProvider) -> Result<u64, String> {
+        let existing = self.web_provider(draft.id).is_some().then_some(draft.id);
+        let mut p = self.validate_web_provider(draft, existing)?;
+        match existing.and_then(|id| self.web_providers.iter_mut().find(|x| x.id == id)) {
+            Some(slot) => *slot = p,
+            None => {
+                p.id = self.web_providers.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+                self.web_providers.push(p);
+            }
+        }
+        Ok(existing.unwrap_or_else(|| self.web_providers.last().map_or(0, |p| p.id)))
+    }
+
+    /// Deletes a provider (and stops using it as the fallback).
+    pub fn delete_web_provider(&mut self, id: u64) -> bool {
+        let before = self.web_providers.len();
+        self.web_providers.retain(|p| p.id != id);
+        if self.web_fallback == Some(id) {
+            self.web_fallback = None;
+        }
+        self.web_providers.len() != before
+    }
+
+    pub fn set_web_provider_enabled(&mut self, id: u64, enabled: bool) -> bool {
+        match self.web_providers.iter_mut().find(|p| p.id == id) {
+            Some(p) => {
+                p.enabled = enabled;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn move_web_provider(&mut self, from: usize, to: usize) -> bool {
+        let n = self.web_providers.len();
+        if from >= n || to >= n || from == to {
+            return false;
+        }
+        let p = self.web_providers.remove(from);
+        self.web_providers.insert(to, p);
+        true
     }
 
     /// Keeps collections usable whatever the file said: unique non-zero IDs, non-empty unique
@@ -1046,6 +1178,83 @@ mod tests {
         q.sort = SortKey::Size;
         let back: Prefs = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
         assert_eq!(back, q);
+    }
+
+    #[test]
+    fn web_providers_round_trip_and_are_edited() {
+        use crate::web::ProviderIcon;
+        let mut p = Prefs::default();
+        p.web_providers.clear();
+        p.web_fallback = None;
+        let draft = |id: u64, keyword: &str| WebProvider {
+            id,
+            title: format!("T {keyword}"),
+            keyword: keyword.into(),
+            url: "https://example.com/s?q={q}".into(),
+            ..Default::default()
+        };
+        let yt = p.save_web_provider(&draft(0, "yt")).unwrap();
+        let wiki = p.save_web_provider(&WebProvider { icon: ProviderIcon::File(PathBuf::from(r"C:\i\w.png")), ..draft(0, "wiki") }).unwrap();
+        assert_ne!(yt, wiki);
+        assert!(p.save_web_provider(&draft(0, "YT")).is_err(), "keywords are unique");
+        // Editing keeps the ID and position.
+        assert_eq!(p.save_web_provider(&WebProvider { title: "YouTube".into(), ..draft(yt, "yt") }), Ok(yt));
+        assert_eq!(p.web_providers[0].title, "YouTube");
+        p.web_fallback = Some(wiki);
+        assert!(p.set_web_provider_enabled(wiki, false));
+        assert!(p.web_fallback_provider().is_none(), "a disabled fallback isn't offered");
+        assert!(p.move_web_provider(1, 0));
+        assert_eq!(p.web_providers[0].id, wiki);
+
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+
+        assert!(p.delete_web_provider(wiki));
+        assert_eq!(p.web_fallback, None, "deleting the fallback turns it off");
+        assert!(!p.delete_web_provider(wiki));
+    }
+
+    #[test]
+    fn web_providers_are_repaired() {
+        let json = r#"{"web_providers":[{"id":3,"title":" A ","keyword":" a ","url":"https://a/{q}"},
+            {"id":3,"title":"B","keyword":"b"},{"title":"C"}],"web_fallback":42,"web_defaults_added":true}"#;
+        let mut p: Prefs = serde_json::from_str(json).unwrap();
+        p.migrate(0);
+        let ids: Vec<u64> = p.web_providers.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [3, 4, 5]);
+        assert_eq!((p.web_providers[0].title.as_str(), p.web_providers[0].keyword.as_str()), ("A", "a"));
+        assert!(p.web_providers.iter().all(|w| w.enabled), "missing enabled means on");
+        assert_eq!(p.web_fallback, None);
+    }
+
+    #[test]
+    fn default_web_searches_are_added_once() {
+        let keywords = |p: &Prefs| p.web_providers.iter().map(|w| w.keyword.clone()).collect::<Vec<_>>();
+        // A fresh install has them, all valid.
+        let fresh = Prefs::default();
+        assert_eq!(keywords(&fresh), ["google", "ddg", "youtube", "github", "reddit"]);
+        for w in &fresh.web_providers {
+            assert!(crate::web::validate(w, &fresh.web_providers, Some(w.id)).is_ok(), "{}", w.title);
+        }
+        assert_eq!(fresh.web_fallback_provider().map(|w| w.keyword.as_str()), Some("google"), "Google is the fallback");
+        // Older settings get them after their own, without taking a keyword already in use.
+        let json = r#"{"web_providers":[{"id":7,"title":"My Tube","keyword":"YouTube","url":"https://y/{q}"}]}"#;
+        let mut p: Prefs = serde_json::from_str(json).unwrap();
+        p.migrate(0);
+        assert_eq!(keywords(&p), ["YouTube", "google", "ddg", "github", "reddit"]);
+        assert_eq!(p.web_providers.iter().map(|w| w.id).collect::<Vec<_>>(), [7, 8, 9, 10, 11]);
+        assert_eq!(p.web_fallback, Some(8), "an unset fallback becomes Google once");
+        // Deleted ones don't come back.
+        p.delete_web_provider(8);
+        let mut back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        back.migrate(0);
+        assert!(!keywords(&back).contains(&"google".to_string()));
+        assert_eq!(back.web_fallback, None, "a fallback turned off stays off");
+        // A fallback the user already chose is kept.
+        let json = r#"{"web_providers":[{"id":4,"title":"B","keyword":"b","url":"https://b/{q}"}],"web_fallback":4}"#;
+        let mut p: Prefs = serde_json::from_str(json).unwrap();
+        p.migrate(0);
+        assert_eq!(p.web_fallback, Some(4));
     }
 
     /// Settings written before views / sessions / themes existed keep their meaning.

@@ -1717,6 +1717,7 @@ dependencies = [
  "image",
  "memchr",
  "notify",
+ "percent-encoding",
  "raw-window-handle",
  "serde",
  "serde_json",
