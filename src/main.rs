@@ -427,11 +427,27 @@ fn on_forwarded(req: Request, cx: &mut App) {
         return;
     }
     if req.target().is_some() {
-        let (location, select, explicit) = startup_target(&req, cx.global::<Prefs>());
-        if explicit {
-            open_window(location, select, cx);
-            return;
-        }
+        // Checking the path touches the disk (a dead network share can take many seconds),
+        // so do it off the UI thread: open windows stay responsive meanwhile.
+        let probe = cx.background_executor().spawn(async move {
+            let target = probe_target(&req);
+            (req, target)
+        });
+        cx.spawn(async move |cx| {
+            let (req, target) = probe.await;
+            cx.update(|cx| finish_forwarded(&req, target, cx));
+        })
+        .detach();
+        return;
+    }
+    finish_forwarded(&req, None, cx);
+}
+
+/// Opens what a forwarded launch asked for, once its target (if any) has been checked.
+fn finish_forwarded(req: &Request, target: Option<(Location, Option<PathBuf>)>, cx: &mut App) {
+    if let Some((location, select)) = target {
+        open_window(location, select, cx);
+        return;
     }
     if req.has_flag("--background") {
         return;
@@ -450,23 +466,31 @@ fn clean_shell_arg(arg: &str) -> String {
 /// Command line: `folio [PATH]`. A folder opens in that folder; a file opens its folder
 /// with the file selected. Relative paths and %VARIABLES% are resolved.
 fn startup_target(req: &Request, prefs: &Prefs) -> (Location, Option<PathBuf>, bool) {
-    if let Some(arg) = req.target().map(clean_shell_arg) {
-        let arg = arg.as_str();
-        if let Some(server) = fs::bare_server(&fs::expand_env(arg)) {
-            return (Location::Server(server), None, true);
-        }
-        let path = fs::resolve_input(arg, req.cwd.as_deref());
-        if path.is_dir() {
-            return (Location::Dir(path), None, true);
-        }
-        if path.is_file() {
-            if let Some(parent) = path.parent() {
-                return (Location::Dir(parent.to_path_buf()), Some(path), true);
-            }
-        }
-        eprintln!("folio: \"{arg}\" was not found; opening the default location");
+    match probe_target(req) {
+        Some((location, select)) => (location, select, true),
+        None => (prefs.startup_location(), None, false),
     }
-    (prefs.startup_location(), None, false)
+}
+
+/// The location (and item to select) the command line names, or `None` when it names
+/// nothing that exists. Touches the disk, so call it off the UI thread once windows are open.
+fn probe_target(req: &Request) -> Option<(Location, Option<PathBuf>)> {
+    let arg = clean_shell_arg(req.target()?);
+    let arg = arg.as_str();
+    if let Some(server) = fs::bare_server(&fs::expand_env(arg)) {
+        return Some((Location::Server(server), None));
+    }
+    let path = fs::resolve_input(arg, req.cwd.as_deref());
+    if path.is_dir() {
+        return Some((Location::Dir(path), None));
+    }
+    if path.is_file() {
+        if let Some(parent) = path.parent() {
+            return Some((Location::Dir(parent.to_path_buf()), Some(path)));
+        }
+    }
+    eprintln!("folio: \"{arg}\" was not found; opening the default location");
+    None
 }
 
 /// Debug builds get their own settings, history, index and single-instance names (all
@@ -575,6 +599,20 @@ mod tests {
         assert_eq!(clean_shell_arg(r"D:\Projects"), r"D:\Projects");
         assert_eq!(clean_shell_arg(r#"D:\Projects""#), r"D:\Projects");
         assert_eq!(clean_shell_arg("notes.txt"), "notes.txt");
+    }
+
+    #[test]
+    fn probe_target_resolves_folders_files_and_missing_paths() {
+        let dir = std::env::temp_dir().join(format!("folio-probe-target-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        let req = |p: &std::path::Path| Request { args: vec![p.display().to_string()], cwd: None };
+        assert_eq!(probe_target(&req(&dir)), Some((Location::Dir(dir.clone()), None)));
+        assert_eq!(probe_target(&req(&file)), Some((Location::Dir(dir.clone()), Some(file.clone()))));
+        assert_eq!(probe_target(&req(&dir.join("missing"))), None);
+        assert_eq!(probe_target(&Request { args: vec!["--background".into()], cwd: None }), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1219,11 +1219,7 @@ impl Scope {
     pub fn from_prefs(p: &crate::prefs::Prefs) -> Scope {
         let roots = match &p.index_drives {
             Some(list) => list.clone(),
-            None => crate::win::drives()
-                .into_iter()
-                .filter(|d| d.kind == crate::fs::DriveKind::Fixed && d.connected)
-                .map(|d| d.root)
-                .collect(),
+            None => crate::win::fixed_drive_roots(),
         };
         Scope { roots, excludes: p.index_excludes.clone(), exclude_exts: p.index_exclude_exts.clone(), exclude_names: p.index_exclude_names.clone() }
     }
@@ -1462,18 +1458,32 @@ fn run(
     {
         let mut ix = live.write().unwrap();
         maybe_compact(&mut ix);
+    }
+    {
+        let ix = live.read().unwrap();
         save(&ix);
         set_status(Phase::Ready, ix.len());
     }
 
     // 4. Follow changes: batch them for a second, then reconcile the touched folders. The
     //    journal position saved with the index lags a cycle behind, so every change before it
-    //    has certainly been applied.
+    //    has certainly been applied. When idle, sample the journal every 45 s so marks stay
+    //    fresh (avoiding journal wrap) without opening every drive handle every second.
+    const IDLE_JOURNAL_POLL: Duration = Duration::from_secs(45);
     let mut dirty_since_save = false;
     let mut last_save = Instant::now();
+    let mut last_journal_poll: Option<Instant> = None;
+    let mut had_activity = false;
     let mut prev_marks = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let marks_now = scope.roots.iter().filter_map(|p| volume::journal(p).map(|j| (p.as_path(), j))).collect();
+        let should_sample = had_activity || last_journal_poll.is_none_or(|t| t.elapsed() >= IDLE_JOURNAL_POLL);
+        let marks_now = if should_sample {
+            last_journal_poll = Some(Instant::now());
+            had_activity = false;
+            scope.roots.iter().filter_map(|p| volume::journal(p).map(|j| (p.as_path(), j))).collect()
+        } else {
+            Vec::new()
+        };
         drain(&mut pending, &mut rescan, Duration::from_secs(1));
         if rescan {
             // The change buffer overflowed: some events were lost. The journal says which
@@ -1492,6 +1502,7 @@ fn run(
             }
             set_status(Phase::Ready, live.read().unwrap().len());
             dirty_since_save = true;
+            had_activity = true;
         }
         if !pending.is_empty() {
             reconcile(&live, &std::mem::take(&mut pending), &excludes, &stop);
@@ -1499,6 +1510,7 @@ fn run(
             generation.fetch_add(1, Ordering::Relaxed);
             changed();
             dirty_since_save = true;
+            had_activity = true;
         }
         if !prev_marks.is_empty() {
             commit_journal_marks(&mut live.write().unwrap(), &prev_marks);

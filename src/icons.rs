@@ -126,8 +126,14 @@ pub fn path_source(path: &Path, is_dir: bool) -> Source {
 }
 
 /// Thumbnail source for a file (cache-only for placeholders so nothing is downloaded).
+/// Skips extensions with no registered Windows thumbnail handler so code/binary folders
+/// never flood the thumbnail worker pool.
 pub fn thumb_source(e: &Entry) -> Option<Source> {
     if e.is_dir || !e.is_real() {
+        return None;
+    }
+    let ext = e.path.extension().map(|x| x.to_string_lossy()).unwrap_or_default();
+    if cfg!(windows) && !shell::has_thumbnail_handler(&ext) {
         return None;
     }
     Some(Source::Item { path: e.path.clone(), mode: ImageMode::Thumbnail { cache_only: e.content_unavailable() }, modified: e.modified })
@@ -169,6 +175,8 @@ type Reply = (Key, Result<Option<Bitmap>, ()>);
 
 pub struct Icons {
     map: HashMap<Key, Slot>,
+    /// Running count of `Slot::Ready` entries with `key.px > LARGE_PX` (avoids O(N) scans on idle ticks).
+    large_ready: usize,
     clock: u64,
     icons: Arc<Queue>,
     thumbs: Arc<Queue>,
@@ -195,7 +203,18 @@ impl Icons {
                 }
             }
         }
-        Self { map: HashMap::new(), clock: 0, icons, thumbs, urgent, urgent_keys: Default::default(), tx, rx, enabled }
+        Self {
+            map: HashMap::new(),
+            large_ready: 0,
+            clock: 0,
+            icons,
+            thumbs,
+            urgent,
+            urgent_keys: Default::default(),
+            tx,
+            rx,
+            enabled,
+        }
     }
 
     /// Like [`Icons::get`], but a miss (or a request still waiting in the bulk queue) goes to
@@ -281,19 +300,30 @@ impl Icons {
                 Ok(_) if matches!(self.map.get(&key), Some(Slot::Ready(..))) => {}
                 Ok(bmp) => {
                     let slot = bmp.and_then(to_image).map(|i| Slot::Ready(i, self.clock)).unwrap_or(Slot::Failed);
-                    self.map.insert(key, slot);
+                    let is_large = key.px > LARGE_PX;
+                    let now_ready = matches!(slot, Slot::Ready(..));
+                    let prev = self.map.insert(key, slot);
+                    if is_large {
+                        let was_ready = matches!(prev, Some(Slot::Ready(..)));
+                        if now_ready && !was_ready {
+                            self.large_ready += 1;
+                        } else if !now_ready && was_ready {
+                            self.large_ready = self.large_ready.saturating_sub(1);
+                        }
+                    }
                 }
             }
         }
         // Preview-sized thumbnails are megabytes each: keep only the few most recently used.
         let large = |k: &Key| k.px > LARGE_PX;
-        if self.map.iter().filter(|(k, s)| large(k) && matches!(s, Slot::Ready(..))).count() > MAX_LARGE {
+        if changed && self.large_ready > MAX_LARGE {
             let mut ready: Vec<(u64, Key)> = self.map.iter()
                 .filter_map(|(k, s)| match s { Slot::Ready(_, used) if large(k) => Some((*used, k.clone())), _ => None })
                 .collect();
             ready.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
             for (_, k) in ready.into_iter().skip(MAX_LARGE) {
                 if let Some(Slot::Ready(img, _)) = self.map.remove(&k) {
+                    self.large_ready = self.large_ready.saturating_sub(1);
                     cx.drop_image(img, Some(window));
                 }
             }
@@ -303,7 +333,11 @@ impl Icons {
                 self.map.iter().filter_map(|(k, s)| if let Slot::Ready(_, used) = s { Some((*used, k.clone())) } else { None }).collect();
             ready.sort_by_key(|(used, _)| *used);
             for (_, k) in ready.into_iter().take(MAX_CACHED / 5) {
+                let is_large = large(&k);
                 if let Some(Slot::Ready(img, _)) = self.map.remove(&k) {
+                    if is_large {
+                        self.large_ready = self.large_ready.saturating_sub(1);
+                    }
                     cx.drop_image(img, Some(window));
                 }
             }
@@ -327,6 +361,7 @@ impl Icons {
                 cx.drop_image(img, Some(window));
             }
         }
+        self.large_ready = 0;
         self.map.shrink_to_fit();
     }
 
@@ -408,5 +443,14 @@ mod tests {
         assert_eq!(bucket(24.5), 32);
         assert_eq!(bucket(1000.0), 256);
         assert!(is_shortcut("Thing.LNK"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thumb_source_checks_registered_thumbnail_handlers() {
+        assert!(thumb_source(&entry("photo.jpg", false, 0)).is_some());
+        assert!(thumb_source(&entry("song.mp3", false, 0)).is_some());
+        assert!(thumb_source(&entry("nope.folio_no_such_ext_xyz", false, 0)).is_none());
+        assert!(thumb_source(&entry("no_extension", false, 0)).is_none());
     }
 }

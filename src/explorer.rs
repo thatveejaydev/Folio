@@ -811,6 +811,15 @@ pub struct PropsInfo {
     pub cancel: Arc<AtomicBool>,
 }
 
+impl Modal {
+    /// A "What happened" dialog over `results`.
+    fn results(title: String, results: Vec<ops::ItemResult>, record: Option<(String, String)>) -> Self {
+        // Rows wrap (error text) and vary in height, so the list measures each as it shows.
+        let list = ListState::new(results.len(), ListAlignment::Top, px(320.));
+        Modal::Results { title, results, record, list }
+    }
+}
+
 pub enum Modal {
     Confirm {
         title: String,
@@ -835,6 +844,8 @@ pub enum Modal {
         results: Vec<ops::ItemResult>,
         /// The History record shown (title, when), so Retry finds it even if newer ones arrived.
         record: Option<(String, String)>,
+        /// Virtual list of `results` (only the rows in view are built).
+        list: ListState,
     },
     /// Name a new collection (`target: None`, then add `add` to it) or rename one.
     CollectionName {
@@ -1019,6 +1030,46 @@ impl Render for DragChip {
     }
 }
 
+/// One dragged item, described once per drag for drop hints.
+struct DragSource {
+    key: String,
+    /// Lexical key of the folder holding it.
+    parent: Option<String>,
+    is_dir: bool,
+    volume: String,
+}
+
+/// The items of a drag, described once so hovering over targets never touches the disk.
+pub(crate) struct DragSources {
+    /// Tells drags apart (the drop hint cache is per drag).
+    id: u64,
+    paths: Vec<PathBuf>,
+    items: Vec<DragSource>,
+}
+
+impl DragSources {
+    fn new(paths: &[PathBuf], is_dir: impl Fn(&Path) -> bool) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let items = paths
+            .iter()
+            .map(|p| DragSource {
+                key: lexical_key(p),
+                parent: p.parent().map(lexical_key),
+                is_dir: is_dir(p),
+                volume: fs::volume_root(p),
+            })
+            .collect();
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), paths: paths.to_vec(), items }
+    }
+}
+
+/// Items this window dragged out to the shell, until that drag ends.
+struct DragOut {
+    generation: u64,
+    len: usize,
+    keys: HashSet<String>,
+}
+
 enum Msg {
     /// Entries streamed while a folder or search is loading (`dir`/`skipped`: search progress).
     Batch { tab: u64, generation: u64, entries: Vec<Entry>, dir: Option<PathBuf>, skipped: usize },
@@ -1049,6 +1100,10 @@ enum Msg {
     /// The shell drag loop for drag-out `generation` returned (the drop is over).
     DragOutEnded(u64),
     DragOutDone,
+    /// History as saved by the History worker (this window's records merged with others').
+    HistorySaved(Vec<HistoryRecord>),
+    /// Search results of `tab` found missing after an operation (dropped if the tab moved on).
+    SearchPruned { tab: u64, generation: u64, gone: Vec<PathBuf> },
 }
 
 pub struct Explorer {
@@ -1078,6 +1133,10 @@ pub struct Explorer {
     pub renaming: Option<Renaming>,
     pub drives: Vec<DriveInfo>,
     drives_loaded: bool,
+    /// A drive probe is running (`refresh_drives` waits for it instead of starting another).
+    drives_loading: bool,
+    /// `refresh_drives` was called during the running probe: probe again when it ends.
+    drives_dirty: bool,
     drive_mask: u32,
     last_drive_poll: Instant,
     last_drive_refresh: Instant,
@@ -1090,7 +1149,8 @@ pub struct Explorer {
     type_time: Instant,
     pub drop_hint: Option<DropHint>,
     hint_next: Option<DropHint>,
-    hint_cache: Option<(PathBuf, (bool, bool, bool), Result<Kind, String>)>,
+    /// The last hint worked out: target, (ctrl, shift, external), `DragSources::id`, result.
+    hint_cache: Option<(PathBuf, (bool, bool, bool), u64, Result<Kind, String>)>,
     pub resizing: Option<Resize>,
     /// Tab being dragged (set by drag moves, cleared on every press), so a release outside
     /// the window can tear it off into a new window.
@@ -1126,7 +1186,11 @@ pub struct Explorer {
     pub tab_scroll: ScrollHandle,
     /// Items in a shell drag started from this window, until that drag ends.
     /// Cleared as soon as the shell drag loop returns, so the next drag-out isn't blocked.
-    dragging_out: Option<(u64, Vec<PathBuf>)>,
+    dragging_out: Option<DragOut>,
+    /// See `render_selection`; cleared at the start of each render.
+    selection_memo: RefCell<Option<Rc<SelectionMemo>>>,
+    /// The sources of the drag being hovered, described once (see `drag_sources`).
+    drag_sources: Option<Rc<DragSources>>,
     drag_out_gen: u64,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -1180,7 +1244,7 @@ pub struct Explorer {
     /// A transport slider being dragged, and the position held after release.
     pub peek_scrub: Option<PeekScrub>,
     /// When the shown animated image started, so frames advance from its first paint.
-    pub peek_image_epoch: Rc<Cell<Option<(ImageId, Instant)>>>,
+    pub peek_image_epoch: Rc<crate::view::AnimClock>,
     pub peek_scrub_hold: Option<(ScrubTrack, f32, Instant)>,
     /// Volume used for new playback (saved in preferences).
     pub peek_volume: u8,
@@ -1384,6 +1448,8 @@ impl Explorer {
             renaming: None,
             drives: Vec::new(),
             drives_loaded: false,
+            drives_loading: false,
+            drives_dirty: false,
             drive_mask: win::logical_drive_mask(),
             last_drive_poll: Instant::now(),
             last_drive_refresh: Instant::now(),
@@ -1414,6 +1480,8 @@ impl Explorer {
             list_focus_visible: Cell::new(false),
             tab_scroll: ScrollHandle::new(),
             dragging_out: None,
+            selection_memo: RefCell::new(None),
+            drag_sources: None,
             drag_out_gen: 0,
             tx,
             rx,
@@ -1459,7 +1527,7 @@ impl Explorer {
             peek_focus: cx.focus_handle(),
             peek_controls: std::array::from_fn(|_| cx.focus_handle()),
             peek_scrub: None,
-            peek_image_epoch: Rc::new(Cell::new(None)),
+            peek_image_epoch: Rc::new(crate::view::AnimClock::default()),
             peek_scrub_hold: None,
             peek_volume: cx.global::<Prefs>().peek_volume.min(100),
             peek_user_moved: false,
@@ -2023,9 +2091,20 @@ impl Explorer {
                 }
             }
             Msg::Drives(drives) => {
+                self.drives_loading = false;
+                let first = !self.drives_loaded;
+                let (roots_changed, shown_changed) = drives_changed(&self.drives, &drives);
                 self.drives = drives;
                 self.drives_loaded = true;
                 self.last_drive_refresh = Instant::now();
+                if self.drives_dirty {
+                    // A refresh was asked for while this probe ran: probe again.
+                    self.refresh_drives();
+                }
+                if !first && !shown_changed {
+                    // Nothing This PC shows changed (the 20 s poll, usually).
+                    return;
+                }
                 let this_pc: Vec<usize> =
                     self.tabs.iter().enumerate().filter(|(_, t)| t.location == Location::ThisPc).map(|(i, _)| i).collect();
                 for ix in this_pc {
@@ -2037,8 +2116,11 @@ impl Explorer {
                     self.tabs[ix].generation += 1;
                     self.apply_listing(ix, entries, false, false, cx);
                 }
-                // A drive came or went: collection folders on it may have too.
-                self.check_collection_folders(true, cx);
+                // A drive came or went (or (dis)connected): collection folders on it may have
+                // too. Free space alone changing doesn't call for re-checking them.
+                if first || roots_changed {
+                    self.check_collection_folders(true, cx);
+                }
             }
             Msg::FolderStatus(list) => {
                 self.folder_available.extend(list);
@@ -2081,7 +2163,7 @@ impl Explorer {
                 }
             }
             Msg::DragOutEnded(generation) => {
-                if self.dragging_out.as_ref().is_some_and(|(g, _)| *g == generation) {
+                if self.dragging_out.as_ref().is_some_and(|out| out.generation == generation) {
                     self.dragging_out = None;
                 }
             }
@@ -2089,10 +2171,30 @@ impl Explorer {
                 let ix = self.active;
                 self.reload_tab(ix, true, cx);
             }
+            Msg::HistorySaved(saved) => {
+                // Keep anything recorded here since that save was queued.
+                self.history = merge_history(&self.history, saved);
+            }
+            Msg::SearchPruned { tab, generation, gone } => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.generation == generation) {
+                    let gone: HashSet<PathBuf> = gone.into_iter().collect();
+                    t.all.retain(|e| !gone.contains(&e.path));
+                    t.refilter();
+                    cx.notify();
+                }
+            }
         }
     }
 
+    /// Re-reads the drive list on a worker thread. While a probe is still running another
+    /// isn't started (a dead network drive can keep one busy); it's re-run once it ends.
     pub fn refresh_drives(&mut self) {
+        if self.drives_loading {
+            self.drives_dirty = true;
+            return;
+        }
+        self.drives_loading = true;
+        self.drives_dirty = false;
         let tx = self.tx.clone();
         self.last_drive_refresh = Instant::now();
         std::thread::spawn(move || {
@@ -3184,7 +3286,7 @@ impl Explorer {
             results.push(ops::ItemResult { source: PathBuf::from(format!("… and {more} more")), target: None, outcome: Outcome::Skipped(String::new()), source_is_dir: false, holders: Vec::new() });
         }
         let title = format!("{} folder(s) couldn't be searched, so results may be incomplete.", info.skipped_count);
-        self.open_modal(Modal::Results { title, results, record: None }, window, cx);
+        self.open_modal(Modal::results(title, results, None), window, cx);
     }
 
     /// Right-click on a sidebar item.
@@ -3356,38 +3458,67 @@ impl Explorer {
     /// Status bar text for the selection: counts, and file bytes with clear wording when
     /// folders are involved (their contents aren't measured here).
     pub fn selection_summary(&self) -> Option<String> {
-        let tab = self.tab();
-        if tab.selected.is_empty() {
-            return None;
-        }
-        let mut files = 0;
-        let mut folders = 0;
-        let mut bytes = 0;
-        for entry in tab.entries.iter().filter(|e| tab.selected.contains(&e.path)) {
-            if entry.is_dir {
-                folders += 1;
-            } else {
-                files += 1;
-                bytes += entry.size;
-            }
-        }
-        if files + folders == 0 {
-            return None;
-        }
-        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        Some(match (files, folders) {
-            (1, 0) => format!("1 file selected, {}", fs::format_size(bytes)),
-            (f, 0) => format!("{f} files selected, {} total", fs::format_size(bytes)),
-            (0, d) => format!("{} selected (open Properties for size)", plural(d, "folder", "folders")),
-            (f, d) => format!(
-                "{} and {} selected · {} in files (folder contents not counted)",
-                plural(f, "file", "files"),
-                plural(d, "folder", "folders"),
-                fs::format_size(bytes)
-            ),
-        })
+        summarize_selection(&self.selected_entries())
     }
 
+    /// The selection (in listing order) and its status text, worked out once per render:
+    /// the command bar, status bar, details pane and Properties pane all ask for it.
+    /// Handlers that just changed the selection use `selected_entries` instead.
+    pub fn render_selection(&self) -> Rc<SelectionMemo> {
+        if let Some(memo) = self.selection_memo.borrow().as_ref() {
+            return memo.clone();
+        }
+        let entries = self.selected_entries();
+        let summary = summarize_selection(&entries);
+        let memo = Rc::new(SelectionMemo { entries, summary });
+        *self.selection_memo.borrow_mut() = Some(memo.clone());
+        memo
+    }
+
+    /// Forgets the memo of `render_selection` (called as each render starts).
+    pub fn reset_selection_memo(&self) {
+        self.selection_memo.borrow_mut().take();
+    }
+}
+
+/// The selection as shown this render (see `Explorer::render_selection`).
+pub struct SelectionMemo {
+    /// Selected entries in listing order.
+    pub entries: Vec<Arc<Entry>>,
+    pub summary: Option<String>,
+}
+
+/// Status bar text for `entries` (the selection, see `Explorer::selection_summary`).
+fn summarize_selection(entries: &[Arc<Entry>]) -> Option<String> {
+    let mut files = 0;
+    let mut folders = 0;
+    let mut bytes = 0;
+    for entry in entries {
+        if entry.is_dir {
+            folders += 1;
+        } else {
+            files += 1;
+            bytes += entry.size;
+        }
+    }
+    if files + folders == 0 {
+        return None;
+    }
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    Some(match (files, folders) {
+        (1, 0) => format!("1 file selected, {}", fs::format_size(bytes)),
+        (f, 0) => format!("{f} files selected, {} total", fs::format_size(bytes)),
+        (0, d) => format!("{} selected (open Properties for size)", plural(d, "folder", "folders")),
+        (f, d) => format!(
+            "{} and {} selected · {} in files (folder contents not counted)",
+            plural(f, "file", "files"),
+            plural(d, "folder", "folders"),
+            fs::format_size(bytes)
+        ),
+    })
+}
+
+impl Explorer {
     fn move_cursor(&mut self, to: isize, mode: CursorMove, cx: &mut Context<Self>) {
         if self.list_keys_blocked() {
             return;
@@ -4013,10 +4144,25 @@ impl Explorer {
         if fs::unc_server(&cur).is_some() {
             return;
         }
+        // Compared lexically: resolving links would touch the disk on every navigation, and
+        // stall on a dead network share. Network shares aren't tree roots.
+        let cur_key = lexical_key(&cur);
         let roots: Vec<PathBuf> =
             fs::cached_quick_access_folders().unwrap_or_default().iter().chain(self.prefs(cx).collections.iter().flat_map(|w| &w.folders)).cloned().chain(self.drives.iter().filter(|d| d.connected).map(|d| d.root.clone())).collect();
-        let Some(root) = roots.into_iter().filter(|r| fs::is_within(&cur, r)).max_by_key(|r| r.components().count()) else { return };
-        let mut chain: Vec<PathBuf> = cur.ancestors().skip(1).take_while(|a| fs::is_within(a, &root)).map(Path::to_path_buf).collect();
+        let Some((_, root_key)) = roots
+            .into_iter()
+            .filter(|r| fs::unc_server(r).is_none())
+            .map(|r| {
+                let key = lexical_key(&r);
+                (r, key)
+            })
+            .filter(|(_, key)| key_within(&cur_key, key))
+            .max_by_key(|(r, _)| r.components().count())
+        else {
+            return;
+        };
+        let mut chain: Vec<PathBuf> =
+            cur.ancestors().skip(1).take_while(|a| key_within(&lexical_key(a), &root_key)).map(Path::to_path_buf).collect();
         chain.reverse();
         for p in chain {
             self.tree.entry(p).or_default().expanded = true;
@@ -5859,13 +6005,10 @@ impl Explorer {
                 details: status.details.clone(),
             },
         );
-        self.history.truncate(50);
-        // Merge with what other windows saved, then persist.
-        let mut saved = load_history();
-        saved.retain(|r| !self.history.iter().any(|h| h.title == r.title && h.when == r.when));
-        self.history.extend(saved);
-        self.history.truncate(50);
-        save_history(&self.history);
+        self.history.truncate(HISTORY_LIMIT);
+        // Merge with what other windows saved and persist, on the History worker; the
+        // merged list comes back as `Msg::HistorySaved`.
+        persist_history(self.history.clone(), self.tx.clone());
         // Collections follow what was moved (undo reports current → original location).
         if matches!(kind, Kind::Move | Kind::Undo) {
             let moves: Vec<(PathBuf, PathBuf)> = status
@@ -5901,24 +6044,41 @@ impl Explorer {
         // Select what landed in the destination, like Explorer.
         let targets: Vec<PathBuf> =
             status.results.iter().filter(|r| r.outcome == Outcome::Done).filter_map(|r| r.target.clone()).collect();
-        let mut affected: Vec<PathBuf> = sources.iter().filter_map(|s| s.parent().map(Path::to_path_buf)).collect();
-        // Undo moves items to their original folders.
-        affected.extend(status.results.iter().filter_map(|r| r.target.as_ref()?.parent().map(Path::to_path_buf)));
-        if let Some(d) = &dest {
-            affected.push(d.clone());
-        }
+        // Folders whose listing changed, as lexical keys: each computed once, and comparing
+        // them never touches the disk (live tabs also reload from the folder watcher).
+        let affected: HashSet<String> = sources
+            .iter()
+            .filter_map(|s| s.parent())
+            // Undo moves items to their original folders.
+            .chain(status.results.iter().filter_map(|r| r.target.as_ref()?.parent()))
+            .chain(dest.as_deref())
+            .map(lexical_key)
+            .collect();
+        let dest_key = dest.as_deref().map(lexical_key);
+        // Only what the operation touched can have vanished from search results.
+        let scope: Vec<String> = {
+            let keys: HashSet<String> = sources.iter().chain(status.results.iter().map(|r| &r.source)).map(|p| lexical_key(p)).collect();
+            keys.into_iter().collect()
+        };
         for ix in 0..self.tabs.len() {
             let Some(dir) = self.tabs[ix].location.dir().map(Path::to_path_buf) else {
-                if matches!(self.tabs[ix].location, Location::Search { .. }) && kind != Kind::Copy {
-                    // Drop vanished search results without re-running the search.
-                    let t = &mut self.tabs[ix];
-                    t.all.retain(|e| e.path.symlink_metadata().is_ok());
-                    t.refilter();
+                if matches!(self.tabs[ix].location, Location::Search { .. }) && kind != Kind::Copy && !scope.is_empty() {
+                    // Drop vanished search results without re-running the search: checked
+                    // on a worker thread, applied by `Msg::SearchPruned` if still current.
+                    let t = &self.tabs[ix];
+                    let (tab, generation, entries, scope, tx) = (t.id, t.generation, t.all.clone(), scope.clone(), self.tx.clone());
+                    std::thread::spawn(move || {
+                        let gone = vanished_results(&entries, &scope);
+                        if !gone.is_empty() {
+                            let _ = tx.send(Msg::SearchPruned { tab, generation, gone });
+                        }
+                    });
                 }
                 continue;
             };
-            if affected.iter().any(|a| fs::same_path(a, &dir)) {
-                if dest.as_deref().is_some_and(|d| fs::same_path(d, &dir)) && !targets.is_empty() {
+            let key = lexical_key(&dir);
+            if affected.contains(&key) {
+                if dest_key.as_ref() == Some(&key) && !targets.is_empty() {
                     self.tabs[ix].pending_view =
                         Some(ViewState { selected: targets.clone(), cursor: targets.first().cloned(), scroll: None });
                 }
@@ -6017,7 +6177,7 @@ impl Explorer {
             let title = rec.title.clone();
             let record = Some((rec.title.clone(), rec.when.clone()));
             self.modal = None;
-            self.open_modal(Modal::Results { title, results, record }, window, cx);
+            self.open_modal(Modal::results(title, results, record), window, cx);
         }
     }
 
@@ -6051,16 +6211,22 @@ impl Explorer {
     /// Decides copy vs move for a drop like Explorer: Ctrl copies, Shift moves, otherwise
     /// same drive moves and different drives copy.
     pub fn drop_kind(sources: &[PathBuf], dest: &Path, external: bool) -> Result<Kind, String> {
-        if sources.is_empty() {
+        let (ctrl, shift) = win::modifier_keys();
+        Self::drop_kind_for(&DragSources::new(sources, |p| p.is_dir()), dest, external, ctrl, shift)
+    }
+
+    /// `drop_kind` for sources described once per drag. Paths are compared lexically (the
+    /// operation itself still refuses a folder inside itself after resolving links).
+    fn drop_kind_for(sources: &DragSources, dest: &Path, external: bool, ctrl: bool, shift: bool) -> Result<Kind, String> {
+        if sources.items.is_empty() {
             return Err("Nothing to drop".into());
         }
-        if sources.iter().any(|s| fs::same_path(s, dest) || (s.is_dir() && fs::is_within(dest, s))) {
+        let dest_key = lexical_key(dest);
+        if sources.items.iter().any(|s| s.key == dest_key || (s.is_dir && key_within(&dest_key, &s.key))) {
             return Err("Can't put a folder inside itself".into());
         }
-        let (ctrl, shift) = win::modifier_keys();
-        let same_volume = sources.iter().all(|s| fs::volume_root(s) == fs::volume_root(dest));
-        // Drops from other apps default to Copy: GPUI always reports "Copy" to the source's
-        // drag cursor, so this keeps the shell's cursor badge and Folio's hint in agreement.
+        let dest_volume = fs::volume_root(dest);
+        let same_volume = sources.items.iter().all(|s| s.volume == dest_volume);
         // Drops from other apps always copy: GPUI reports "Copy" to the source's drag
         // cursor, so the shell badge, Folio's hint and the result always agree.
         let kind = if ctrl || external {
@@ -6070,10 +6236,22 @@ impl Explorer {
         } else {
             Kind::Copy
         };
-        if kind == Kind::Move && sources.iter().all(|s| s.parent().is_some_and(|p| fs::same_path(p, dest))) {
+        if kind == Kind::Move && sources.items.iter().all(|s| s.parent.as_deref() == Some(dest_key.as_str())) {
             return Err("Already in this folder".into());
         }
         Ok(kind)
+    }
+
+    /// What's known about `sources`, worked out once per drag (not on every hover).
+    fn drag_sources(&mut self, sources: &[PathBuf]) -> Rc<DragSources> {
+        if let Some(known) = self.drag_sources.as_ref().filter(|d| d.paths.as_slice() == sources) {
+            return known.clone();
+        }
+        // Folder-ness from the listing when the items are in it (no disk access).
+        let listed: HashMap<&Path, bool> = self.tab().all.iter().map(|e| (e.path.as_path(), e.is_dir)).collect();
+        let made = Rc::new(DragSources::new(sources, |p| listed.get(p).copied().unwrap_or_else(|| p.is_dir())));
+        self.drag_sources = Some(made.clone());
+        made
     }
 
     /// Called by drop targets while dragging over them, to preview what a drop would do.
@@ -6081,11 +6259,12 @@ impl Explorer {
         let external = external && !self.is_own_drag_out(sources);
         let (ctrl, shift) = win::modifier_keys();
         let keys = (ctrl, shift, external);
+        let info = self.drag_sources(sources);
         let result = match &self.hint_cache {
-            Some((p, k, r)) if p == dest && *k == keys => r.clone(),
+            Some((p, k, id, r)) if p == dest && *k == keys && *id == info.id => r.clone(),
             _ => {
-                let r = Self::drop_kind(sources, dest, external);
-                self.hint_cache = Some((dest.to_path_buf(), keys, r.clone()));
+                let r = Self::drop_kind_for(&info, dest, external, ctrl, shift);
+                self.hint_cache = Some((dest.to_path_buf(), keys, info.id, r.clone()));
                 r
             }
         };
@@ -6106,6 +6285,7 @@ impl Explorer {
     pub fn clear_drop_hint(&mut self) {
         self.hint_next = None;
         self.drop_hint = None;
+        self.hint_cache = None;
     }
 
     /// Root-level drag-move handler: commits the hint chosen by targets this frame.
@@ -6130,11 +6310,15 @@ impl Explorer {
         let external = external && !self.is_own_drag_out(&sources);
         // Do exactly what the hint showed for this target, even if a modifier key was
         // released at the same instant as the mouse button.
+        let info = self.drag_sources(&sources);
         let shown = match self.hint_cache.take() {
-            Some((p, _, r)) if p == dest => Some(r),
+            Some((p, _, id, r)) if p == dest && id == info.id => Some(r),
             _ => None,
         };
-        match shown.unwrap_or_else(|| Self::drop_kind(&sources, &dest, external)) {
+        // The drag is over: the next one describes its own sources.
+        self.drag_sources = None;
+        let (ctrl, shift) = win::modifier_keys();
+        match shown.unwrap_or_else(|| Self::drop_kind_for(&info, &dest, external, ctrl, shift)) {
             Ok(kind) => self.start_op(kind, sources, Some(dest), cx),
             Err(e) => {
                 self.announce(e);
@@ -6147,9 +6331,8 @@ impl Explorer {
     /// dragged out of the window and back in. Such drops behave like internal drags (move
     /// within the volume; nothing happens over the items' own folder) instead of copying.
     fn is_own_drag_out(&self, sources: &[PathBuf]) -> bool {
-        self.dragging_out.as_ref().is_some_and(|(_, out)| {
-            out.len() == sources.len() && sources.iter().all(|s| out.iter().any(|o| fs::same_path(o, s)))
-        })
+        // Both lists come from the same drag, so comparing lexical keys is enough.
+        self.dragging_out.as_ref().is_some_and(|out| out.len == sources.len() && sources.iter().all(|s| out.keys.contains(&lexical_key(s))))
     }
 
     pub fn drag_out(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -6163,7 +6346,7 @@ impl Explorer {
         self.drop_hint = None;
         self.drag_out_gen += 1;
         let generation = self.drag_out_gen;
-        self.dragging_out = Some((generation, paths.clone()));
+        self.dragging_out = Some(DragOut { generation, len: paths.len(), keys: paths.iter().map(|p| lexical_key(p)).collect() });
         let (tx, tx2) = (self.tx.clone(), self.tx.clone());
         win::start_drag_out(
             paths,
@@ -7942,6 +8125,17 @@ fn describe_open_error(dir: &Path, e: &std::io::Error) -> String {
     }
 }
 
+/// How a new drive list differs from the old one: `(roots or connected states changed,
+/// anything This PC shows changed)`. Free space alone only counts for the second.
+fn drives_changed(old: &[DriveInfo], new: &[DriveInfo]) -> (bool, bool) {
+    let roots = old.len() != new.len() || old.iter().zip(new).any(|(a, b)| a.root != b.root || a.connected != b.connected);
+    let shown = roots
+        || old.iter().zip(new).any(|(a, b)| {
+            a.label != b.label || a.kind != b.kind || a.total != b.total || a.free != b.free || a.remote != b.remote
+        });
+    (roots, shown)
+}
+
 fn history_path() -> Option<PathBuf> {
     Prefs::path().map(|p| p.with_file_name("history.json"))
 }
@@ -7954,16 +8148,97 @@ fn load_history() -> Vec<HistoryRecord> {
 }
 
 fn save_history(records: &[HistoryRecord]) {
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(path) = history_path() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(json) = serde_json::to_string(records) {
-        let tmp = path.with_extension("json.tmp");
+        // A temp name of its own, so two writers never share (and clobber) one staging file.
+        let n = SAVES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
         if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
+}
+
+/// Most History keeps.
+const HISTORY_LIMIT: usize = 50;
+
+/// `newer` first, then the records of `older` it doesn't already have (same title and
+/// time), capped at `HISTORY_LIMIT`.
+fn merge_history(newer: &[HistoryRecord], older: Vec<HistoryRecord>) -> Vec<HistoryRecord> {
+    let mut out = newer.to_vec();
+    out.truncate(HISTORY_LIMIT);
+    out.extend(older.into_iter().filter(|r| !newer.iter().any(|h| h.title == r.title && h.when == r.when)));
+    out.truncate(HISTORY_LIMIT);
+    out
+}
+
+/// A window's History to merge into `history.json`; the merged list goes back on `reply`.
+struct HistoryJob {
+    records: Vec<HistoryRecord>,
+    reply: mpsc::Sender<Msg>,
+}
+
+/// Merges and saves History on one worker thread shared by every window, so saves never
+/// block the UI and never race each other on `history.json`. Queued saves are folded into
+/// a single read and write (every window's records are kept, not just the latest one's).
+fn persist_history(records: Vec<HistoryRecord>, reply: mpsc::Sender<Msg>) {
+    static WRITER: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<HistoryJob>>> = std::sync::OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<HistoryJob>();
+        let _ = std::thread::Builder::new().name("folio-history".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut jobs = vec![first];
+                jobs.extend(rx.try_iter());
+                let mut merged = load_history();
+                for job in &jobs {
+                    merged = merge_history(&job.records, merged);
+                }
+                save_history(&merged);
+                for job in jobs {
+                    let _ = job.reply.send(Msg::HistorySaved(merged.clone()));
+                }
+            }
+        });
+        std::sync::Mutex::new(tx)
+    });
+    if let Ok(tx) = writer.lock() {
+        let _ = tx.send(HistoryJob { records, reply });
+    }
+}
+
+/// Case-insensitive key for comparing paths without touching the disk (no link
+/// resolution, so a dead network share can't stall it): `.`/`..` resolved, `/` as `\`,
+/// no `\\?\` prefix and no trailing separator.
+pub(crate) fn lexical_key(p: &Path) -> String {
+    let s = fs::normalize(p).to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or(s);
+    let s = s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s);
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// `key` is `ancestor` or inside it (both from `lexical_key`).
+pub(crate) fn key_within(key: &str, ancestor: &str) -> bool {
+    key == ancestor || (key.len() > ancestor.len() && key.starts_with(ancestor) && key.as_bytes()[ancestor.len()] == b'\\')
+}
+
+/// Search results that no longer exist: of `entries`, those inside one of `scope` (lexical
+/// keys of the operation's sources) whose path is gone. Touches the disk.
+fn vanished_results(entries: &[Arc<Entry>], scope: &[String]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|e| {
+            let key = lexical_key(&e.path);
+            scope.iter().any(|s| key_within(&key, s))
+        })
+        .filter(|e| e.path.symlink_metadata().is_err())
+        .map(|e| e.path.clone())
+        .collect()
 }
 
 // ---- sidebar / preview / search helpers -------------------------------------------------------
@@ -8764,5 +9039,116 @@ mod tests {
 
         std::fs::write(&path, "a longer second version").unwrap();
         assert!(!same_preview_entry(&before, &entry()));
+    }
+
+    fn record(title: &str, when: &str) -> HistoryRecord {
+        HistoryRecord { title: title.into(), when: when.into(), kind: Kind::Copy, dest: None, results: Vec::new(), details: Vec::new() }
+    }
+
+    fn test_entry(path: &Path, is_dir: bool, size: u64) -> Arc<Entry> {
+        Arc::new(Entry {
+            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            path: path.to_path_buf(),
+            is_dir,
+            size,
+            modified: None,
+            kind: String::new(),
+            hidden: false,
+            system: false,
+            attrs: 0,
+            original: None,
+            folder: None,
+            drive: None,
+        })
+    }
+
+    #[test]
+    fn lexical_keys_compare_paths_without_the_disk() {
+        assert_eq!(lexical_key(Path::new(r"C:\Users\Me\")), r"c:\users\me");
+        assert_eq!(lexical_key(Path::new("C:/Users/./Me/../Me")), r"c:\users\me");
+        assert_eq!(lexical_key(Path::new(r"\\?\C:\Data")), r"c:\data");
+        assert_eq!(lexical_key(Path::new(r"\\?\UNC\server\share\x")), r"\\server\share\x");
+        assert_eq!(lexical_key(Path::new(r"C:\")), "c:");
+        let k = |p: &str| lexical_key(Path::new(p));
+        assert!(key_within(&k(r"C:\foo\bar"), &k(r"C:\foo")));
+        assert!(key_within(&k(r"C:\foo"), &k(r"c:\FOO\")));
+        assert!(!key_within(&k(r"C:\foobar"), &k(r"C:\foo")), "a longer sibling name isn't inside");
+        assert!(key_within(&k(r"C:\foo"), &k(r"C:\")), "everything on a drive is inside its root");
+        assert!(!key_within(&k(r"D:\foo"), &k(r"C:\")));
+        assert!(key_within(&k(r"\\server\share\a"), &k(r"\\server\share")));
+    }
+
+    #[test]
+    fn history_merge_keeps_newer_first_without_duplicates() {
+        let mine = vec![record("b", "2"), record("a", "1")];
+        let saved = vec![record("c", "3"), record("a", "1"), record("z", "0")];
+        let merged = merge_history(&mine, saved);
+        let titles: Vec<&str> = merged.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["b", "a", "c", "z"]);
+        let many: Vec<HistoryRecord> = (0..60).map(|i| record("x", &i.to_string())).collect();
+        assert_eq!(merge_history(&many, vec![record("y", "y")]).len(), HISTORY_LIMIT);
+        // Folding two windows' saves keeps both windows' new records.
+        let disk = merge_history(&[record("from a", "5")], vec![record("old", "1")]);
+        let disk = merge_history(&[record("from b", "6"), record("old", "1")], disk);
+        let titles: Vec<&str> = disk.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["from b", "old", "from a"]);
+    }
+
+    #[test]
+    fn drive_changes_ignore_free_space_for_folder_checks() {
+        let drive = |root: &str, connected: bool, free: u64| DriveInfo {
+            root: PathBuf::from(root),
+            label: String::new(),
+            kind: fs::DriveKind::Fixed,
+            total: Some(100),
+            free: Some(free),
+            remote: None,
+            connected,
+        };
+        let old = vec![drive(r"C:\", true, 10), drive(r"Z:\", true, 5)];
+        assert_eq!(drives_changed(&old, &[drive(r"C:\", true, 10), drive(r"Z:\", true, 5)]), (false, false));
+        assert_eq!(drives_changed(&old, &[drive(r"C:\", true, 9), drive(r"Z:\", true, 5)]), (false, true));
+        assert_eq!(drives_changed(&old, &[drive(r"C:\", true, 10), drive(r"Z:\", false, 5)]), (true, true));
+        assert_eq!(drives_changed(&old, &[drive(r"C:\", true, 10)]), (true, true));
+    }
+
+    #[test]
+    fn drop_kind_uses_the_drag_description() {
+        let sources = DragSources::new(&[PathBuf::from(r"C:\a\folder"), PathBuf::from(r"C:\a\file.txt")], |p| p.extension().is_none());
+        let kind = |dest: &str, external, ctrl, shift| Explorer::drop_kind_for(&sources, Path::new(dest), external, ctrl, shift);
+        assert_eq!(kind(r"C:\a\folder", false, false, false), Err("Can't put a folder inside itself".into()));
+        assert_eq!(kind(r"c:\A\Folder\sub", false, false, false), Err("Can't put a folder inside itself".into()));
+        assert_eq!(kind(r"C:\a", false, false, false), Err("Already in this folder".into()));
+        assert_eq!(kind(r"C:\a", false, true, false), Ok(Kind::Copy), "Ctrl copies into the same folder");
+        assert_eq!(kind(r"C:\b", false, false, false), Ok(Kind::Move), "same drive moves");
+        assert_eq!(kind(r"D:\b", false, false, false), Ok(Kind::Copy), "another drive copies");
+        assert_eq!(kind(r"D:\b", false, false, true), Ok(Kind::Move), "Shift moves");
+        assert_eq!(kind(r"C:\b", true, false, false), Ok(Kind::Copy), "drops from other apps copy");
+        assert_eq!(kind(r"C:\a\folderx", false, false, false), Ok(Kind::Move), "a sibling isn't inside");
+        let none = DragSources::new(&[], |_| false);
+        assert!(Explorer::drop_kind_for(&none, Path::new(r"C:\"), false, false, false).is_err());
+        assert_ne!(sources.id, none.id, "each drag is told apart");
+    }
+
+    #[test]
+    fn vanished_results_are_limited_to_the_operation() {
+        let t = fs::tests::TempDir::new("vanished");
+        let kept = t.0.join("kept.txt");
+        std::fs::write(&kept, "x").unwrap();
+        let moved = t.0.join("moved");
+        let outside = PathBuf::from(r"Q:\no\such\file.txt");
+        let entries = vec![test_entry(&kept, false, 1), test_entry(&moved.join("inner.txt"), false, 1), test_entry(&outside, false, 1)];
+        let scope = vec![lexical_key(&moved), lexical_key(&kept)];
+        // `outside` is gone too, but the operation didn't touch it.
+        assert_eq!(vanished_results(&entries, &scope), vec![moved.join("inner.txt")]);
+    }
+
+    #[test]
+    fn selection_summary_text() {
+        let e = |p: &str, dir, size| test_entry(Path::new(p), dir, size);
+        assert_eq!(summarize_selection(&[]), None);
+        assert_eq!(summarize_selection(&[e(r"C:\a.txt", false, 2048)]).unwrap(), format!("1 file selected, {}", fs::format_size(2048)));
+        assert_eq!(summarize_selection(&[e(r"C:\d", true, 0), e(r"C:\e", true, 0)]).unwrap(), "2 folders selected (open Properties for size)");
+        assert!(summarize_selection(&[e(r"C:\d", true, 0), e(r"C:\a", false, 1), e(r"C:\b", false, 1)]).unwrap().starts_with("2 files and 1 folder selected"));
     }
 }

@@ -899,6 +899,9 @@ const NO_MATCH: i32 = i32::MIN;
 fn parallel<T: Send>(total: usize, f: impl Fn(Range<usize>) -> Option<T> + Sync) -> Option<Vec<T>> {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
     let threads = if total < 50_000 { 1 } else { threads };
+    if threads <= 1 {
+        return f(0..total).map(|v| vec![v]);
+    }
     let chunk = total.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)

@@ -210,73 +210,17 @@ fn checkerboard(offset: (f32, f32), shown: (f32, f32)) -> impl IntoElement {
     .inset_0()
 }
 
-/// Paints the checkerboard over `visible`, rounding the corners given in `radii`. The
-/// squares start at `visible`'s corner, and none is drawn inside a rounded corner, so
-/// nothing pokes past the curve.
+/// Paints the checkerboard over `visible`, rounding the corners given in `radii`: a grey
+/// quad under GPUI's checkerboard pattern of white squares (two quads, whatever the size).
 fn paint_checker(window: &mut Window, visible: Bounds<Pixels>, radii: Corners<Pixels>) {
     const CELL: f32 = 12.;
     if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
         return;
     }
-    window.paint_quad(fill(visible, rgb(0xffffff)).corner_radii(radii));
-    let (left, top) = (visible.left(), visible.top());
-    let (right, bottom) = (visible.right(), visible.bottom());
-    // The square each rounded corner keeps clear.
-    let corners = [
-        (radii.top_left, left, top, true, true),
-        (radii.top_right, right, top, false, true),
-        (radii.bottom_left, left, bottom, true, false),
-        (radii.bottom_right, right, bottom, false, false),
-    ]
-    .into_iter()
-    .filter(|(r, ..)| *r > px(0.))
-    .map(|(r, x, y, from_left, from_top)| {
-        let x0 = if from_left { x } else { x - r };
-        let y0 = if from_top { y } else { y - r };
-        Bounds::new(point(x0, y0), size(r, r))
-    })
-    .collect::<Vec<_>>();
-    let mut row = 0usize;
-    loop {
-        let y0 = top + px(row as f32 * CELL);
-        if y0 >= bottom {
-            break;
-        }
-        let y1 = (y0 + px(CELL)).min(bottom);
-        let mut col = row % 2;
-        loop {
-            let x0 = left + px(col as f32 * CELL);
-            if x0 >= right {
-                break;
-            }
-            let cell = Bounds::from_corners(point(x0, y0), point((x0 + px(CELL)).min(right), y1));
-            // A cell overlapping a corner square loses that part: what's left is at most an
-            // L, drawn as two rectangles.
-            match corners.iter().find(|c| c.intersects(&cell)) {
-                None => window.paint_quad(fill(cell, rgb(0xd9d9d9))),
-                Some(corner) => {
-                    let outside_x = if corner.left() <= cell.left() {
-                        Bounds::from_corners(point(corner.right().max(cell.left()), cell.top()), cell.bottom_right())
-                    } else {
-                        Bounds::from_corners(cell.origin, point(corner.left().min(cell.right()), cell.bottom()))
-                    };
-                    let (x_lo, x_hi) = (cell.left().max(corner.left()), cell.right().min(corner.right()));
-                    let outside_y = if corner.top() <= cell.top() {
-                        Bounds::from_corners(point(x_lo, corner.bottom().max(cell.top())), point(x_hi, cell.bottom()))
-                    } else {
-                        Bounds::from_corners(point(x_lo, cell.top()), point(x_hi, corner.top().min(cell.bottom())))
-                    };
-                    for part in [outside_x, outside_y] {
-                        if part.size.width > px(0.) && part.size.height > px(0.) {
-                            window.paint_quad(fill(part, rgb(0xd9d9d9)));
-                        }
-                    }
-                }
-            }
-            col += 2;
-        }
-        row += 1;
-    }
+    // The pattern is laid out in device pixels from the quad's origin.
+    let cell = CELL * window.scale_factor();
+    window.paint_quad(fill(visible, rgb(0xd9d9d9)).corner_radii(radii));
+    window.paint_quad(fill(visible, gpui_kit::checkerboard(rgb(0xffffff), cell)).corner_radii(radii));
 }
 
 /// Where Peek's image goes: fitted to the element, or at a zoomed size and pan offset.
@@ -291,9 +235,9 @@ enum PeekPlacement {
 /// window corner would otherwise square it off. Animated images advance from `epoch`.
 fn peek_image_canvas(
     image: std::sync::Arc<RenderImage>, placement: PeekPlacement, alpha: bool, radius: f32,
-    epoch: std::rc::Rc<std::cell::Cell<Option<(ImageId, std::time::Instant)>>>,
+    epoch: std::rc::Rc<AnimClock>,
 ) -> impl IntoElement {
-    canvas(|_, _, _| {}, move |area, _, window, _| {
+    canvas(|_, _, _| {}, move |area, _, window, cx| {
         // Fit is resolved against this frame's bounds, not last frame's measurement, so a
         // freshly opened or resized Peek never paints the image smaller than the window.
         let (offset, shown) = match placement {
@@ -322,9 +266,9 @@ fn peek_image_canvas(
         if alpha {
             paint_checker(window, visible, radii);
         }
-        let frame = peek_image_frame(&image, &epoch);
-        if image.frame_count() > 1 {
-            window.request_animation_frame();
+        let (frame, wait) = peek_image_frame(&image, &epoch);
+        if let Some(wait) = wait {
+            schedule_next_frame(image.id, frame, wait, &epoch, window, cx);
         }
         let _ = window.paint_image(area, image_bounds, radii, image, frame, false);
     })
@@ -332,30 +276,80 @@ fn peek_image_canvas(
     .inset_0()
 }
 
-/// The frame of an animated image to show now, looping from when this image first painted.
-fn peek_image_frame(image: &RenderImage, epoch: &std::cell::Cell<Option<(ImageId, std::time::Instant)>>) -> usize {
+/// Playback state of Peek's animated image: when it started, its frame delays (read once
+/// per image, not every frame) and the frame a repaint timer is already waiting to replace.
+#[derive(Default)]
+pub struct AnimClock {
+    epoch: std::cell::Cell<Option<(ImageId, std::time::Instant)>>,
+    delays: std::cell::RefCell<Option<(ImageId, Vec<std::time::Duration>)>>,
+    /// The frame a timer will replace, and when it's due (a timer long overdue was lost).
+    pending: std::cell::Cell<Option<((ImageId, usize), std::time::Instant)>>,
+}
+
+/// The frame of an animated image to show now, looping from when this image first painted,
+/// and how long until the next one (`None` for a still image).
+fn peek_image_frame(image: &RenderImage, clock: &AnimClock) -> (usize, Option<std::time::Duration>) {
     let count = image.frame_count();
     if count <= 1 {
-        return 0;
+        return (0, None);
     }
-    let start = match epoch.get() {
+    let start = match clock.epoch.get() {
         Some((id, start)) if id == image.id => start,
         _ => {
             let now = std::time::Instant::now();
-            epoch.set(Some((image.id, now)));
+            clock.epoch.set(Some((image.id, now)));
             now
         }
     };
-    let delays: Vec<std::time::Duration> = (0..count).map(|i| std::time::Duration::from(image.delay(i)).max(std::time::Duration::from_millis(20))).collect();
+    let mut delays = clock.delays.borrow_mut();
+    if delays.as_ref().is_none_or(|(id, d)| *id != image.id || d.len() != count) {
+        let list = (0..count).map(|i| std::time::Duration::from(image.delay(i)).max(std::time::Duration::from_millis(20))).collect();
+        *delays = Some((image.id, list));
+    }
+    let (_, list) = delays.as_ref().expect("set above");
+    let (frame, wait) = frame_at(list, start.elapsed());
+    (frame, Some(wait))
+}
+
+/// Which of the looping frames with these `delays` shows `elapsed` after the start, and
+/// how long it has left on screen.
+fn frame_at(delays: &[std::time::Duration], elapsed: std::time::Duration) -> (usize, std::time::Duration) {
     let total: std::time::Duration = delays.iter().sum();
-    let mut at = std::time::Duration::from_nanos((start.elapsed().as_nanos() % total.as_nanos().max(1)) as u64);
+    if total.is_zero() {
+        return (0, std::time::Duration::from_millis(20));
+    }
+    let mut at = std::time::Duration::from_nanos((elapsed.as_nanos() % total.as_nanos()) as u64);
     for (i, delay) in delays.iter().enumerate() {
         if at < *delay {
-            return i;
+            return (i, *delay - at);
         }
         at -= *delay;
     }
-    0
+    (0, delays[0])
+}
+
+/// Repaints the view being painted when the shown frame's time is up (one timer per frame,
+/// however often it repaints meanwhile; a timer for a replaced image does nothing).
+fn schedule_next_frame(image: ImageId, frame: usize, wait: std::time::Duration, clock: &std::rc::Rc<AnimClock>, window: &mut Window, cx: &mut App) {
+    let key = (image, frame);
+    let now = std::time::Instant::now();
+    if clock.pending.get().is_some_and(|(k, due)| k == key && now < due + std::time::Duration::from_millis(250)) {
+        return;
+    }
+    clock.pending.set(Some((key, now + wait)));
+    let view = window.current_view();
+    let clock = clock.clone();
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = cx.update(|_, cx| {
+                if clock.pending.get().is_some_and(|(k, _)| k == key) {
+                    clock.pending.set(None);
+                    cx.notify(view);
+                }
+            });
+        })
+        .detach();
 }
 
 fn fit_peek_visual(viewport: Size<Pixels>, width: f32, height: f32, video: bool) -> Size<Pixels> {
@@ -1031,7 +1025,8 @@ impl Explorer {
 
     fn render_command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_dir = self.tab().location.dir().is_some();
-        let sel = self.selected_entries();
+        let memo = self.render_selection();
+        let sel = &memo.entries;
         let real = sel.iter().any(|e| e.is_real());
         let single = sel.len() == 1;
         let clip = win::clipboard_has_files();
@@ -2436,7 +2431,7 @@ impl Explorer {
         if n != tab.all.len() {
             text = format!("{n} of {} items shown (filtered)", tab.all.len());
         }
-        if let Some(sel) = self.selection_summary() {
+        if let Some(sel) = &self.render_selection().summary {
             text.push_str(&format!("   ·   {sel}"));
         }
         h_flex()
@@ -2468,7 +2463,7 @@ impl Explorer {
         let body = if preview_pane {
             self.render_preview_body(false, self.scale.get(), cx)
         } else {
-            self.details_body(&self.selected_entries(), cx)
+            self.details_body(&self.render_selection().entries, cx)
         };
         let title = if preview_pane { "Preview" } else { "Details" };
         Some(
@@ -3242,7 +3237,7 @@ impl Explorer {
             }
             _ => {
                 header = div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} items selected", sel.len())).into_any_element();
-                if let Some(s) = self.selection_summary() {
+                if let Some(s) = self.render_selection().summary.clone() {
                     rows.push(("Selection".into(), s));
                 }
             }
@@ -3593,6 +3588,78 @@ impl Explorer {
             .tooltip(dialog_tip(tooltip.to_string()))
     }
 
+    /// One row of the "What happened" dialog (built by its virtual list as it scrolls into view).
+    fn result_row(&mut self, i: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Modal::Results { results, .. }) = &self.modal else { return div().into_any_element() };
+        let Some(r) = results.get(i) else { return div().into_any_element() };
+        let n = results.len();
+        let theme = cx.theme();
+        let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
+        let hairline = theme.foreground.opacity(0.08);
+        let (label, color, glyph, msg) = match &r.outcome {
+            Outcome::Done => ("Done", success, Some("icons/circle-check.svg"), String::new()),
+            Outcome::Partial(m) => ("Partly done", danger, Some("icons/triangle-alert.svg"), m.clone()),
+            Outcome::Skipped(m) => ("Skipped", muted, None, m.clone()),
+            Outcome::Failed(m) => ("Failed", danger, Some("icons/triangle-alert.svg"), m.clone()),
+            Outcome::Cancelled => ("Cancelled", muted, None, String::new()),
+        };
+        let problem = r.outcome.is_problem();
+        let full = r.source.display().to_string();
+        let name = r.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| full.clone());
+        let parent = r.source.parent().map(|p| middle_ellipsis(&p.display().to_string(), 56)).unwrap_or_default();
+        // A skip's reason reads as part of the location line; a failure's is its own line.
+        let caption = if !problem && !msg.is_empty() && !parent.is_empty() { format!("{parent} · {msg}") } else { parent };
+        let is_dir = r.source_is_dir;
+        v_flex()
+            .id(("result", i))
+            .role(Role::ListItem)
+            .aria_label(SharedString::from(format!("{label}: {full}. {msg}")))
+            .py_2()
+            .gap_1()
+            .when(i + 1 < n, |d| d.border_b_1().border_color(hairline))
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().pt(px(1.)).child(self.type_icon(&r.source, is_dir, 16., muted)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(name))
+                            .when(!caption.is_empty(), |d| d.child(div().text_xs().text_color(muted).truncate().child(caption))),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(color)
+                            .when_some(glyph, |d, g| d.child(icon(g).xsmall()))
+                            .child(label),
+                    ),
+            )
+            .when(problem && (!msg.is_empty() || r.holders.iter().any(|h| h.closable)), |d| {
+                d.child(
+                    h_flex()
+                        .pl(px(24.))
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().text_xs().text_color(danger).whitespace_normal().child(msg.clone()))
+                        .children(r.holders.iter().enumerate().filter(|(_, h)| h.closable).map(|(j, h)| {
+                            let holder = h.clone();
+                            self.inline_button(
+                                ("close-app", i * 64 + j),
+                                &format!("Close {}", h.name),
+                                &format!("Ask {} to close, as if you clicked its close button (it can ask to save first)", h.name),
+                                cx,
+                                move |this, _, _, cx| this.close_lock_holder(holder.clone(), cx),
+                            )
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     /// The registered icon for a file or folder by its name (no disk access).
     fn type_icon(&self, path: &Path, is_dir: bool, size: f32, muted: Hsla) -> AnyElement {
         let ext = if is_dir { String::new() } else { path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default() };
@@ -3820,10 +3887,9 @@ impl Explorer {
                         .into_any_element(),
                 )
             }
-            Modal::Results { title, results, record } => {
+            Modal::Results { title, results, record, list: results_list } => {
                 let summary = outcome_summary(results);
                 let headline = if summary.is_empty() { title.clone() } else { format!("{} — {summary}.", title.trim_end_matches('.')) };
-                let n = results.len();
                 (
                     "What happened".into(),
                     None,
@@ -3833,74 +3899,12 @@ impl Explorer {
                         .text_sm()
                         .child(div().whitespace_normal().child(headline))
                         .child(
-                            v_flex()
-                                .id("results")
-                                .role(Role::List)
-                                .max_h(px(320.))
-                                .overflow_y_scroll()
-                                .children(results.iter().enumerate().map(|(i, r)| {
-                                    let (label, color, glyph, msg) = match &r.outcome {
-                                        Outcome::Done => ("Done", success, Some("icons/circle-check.svg"), String::new()),
-                                        Outcome::Partial(m) => ("Partly done", danger, Some("icons/triangle-alert.svg"), m.clone()),
-                                        Outcome::Skipped(m) => ("Skipped", muted, None, m.clone()),
-                                        Outcome::Failed(m) => ("Failed", danger, Some("icons/triangle-alert.svg"), m.clone()),
-                                        Outcome::Cancelled => ("Cancelled", muted, None, String::new()),
-                                    };
-                                    let problem = r.outcome.is_problem();
-                                    let full = r.source.display().to_string();
-                                    let name = r.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| full.clone());
-                                    let parent = r.source.parent().map(|p| middle_ellipsis(&p.display().to_string(), 56)).unwrap_or_default();
-                                    // A skip's reason reads as part of the location line; a failure's is its own line.
-                                    let caption = if !problem && !msg.is_empty() && !parent.is_empty() { format!("{parent} · {msg}") } else { parent };
-                                    let is_dir = r.source_is_dir;
-                                    v_flex()
-                                        .id(("result", i))
-                                        .role(Role::ListItem)
-                                        .aria_label(SharedString::from(format!("{label}: {full}. {msg}")))
-                                        .py_2()
-                                        .gap_1()
-                                        .when(i + 1 < n, |d| d.border_b_1().border_color(hairline))
-                                        .child(
-                                            h_flex()
-                                                .items_start()
-                                                .gap_2()
-                                                .child(div().pt(px(1.)).child(self.type_icon(&r.source, is_dir, 16., muted)))
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .child(div().truncate().child(name))
-                                                        .when(!caption.is_empty(), |d| d.child(div().text_xs().text_color(muted).truncate().child(caption))),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .flex_shrink_0()
-                                                        .gap_1()
-                                                        .text_xs()
-                                                        .text_color(color)
-                                                        .when_some(glyph, |d, g| d.child(icon(g).xsmall()))
-                                                        .child(label),
-                                                ),
-                                        )
-                                        .when(problem && (!msg.is_empty() || r.holders.iter().any(|h| h.closable)), |d| {
-                                            d.child(
-                                                h_flex()
-                                                    .pl(px(24.))
-                                                    .gap_2()
-                                                    .child(div().flex_1().min_w_0().text_xs().text_color(danger).whitespace_normal().child(msg.clone()))
-                                                    .children(r.holders.iter().enumerate().filter(|(_, h)| h.closable).map(|(j, h)| {
-                                                        let holder = h.clone();
-                                                        self.inline_button(
-                                                            ("close-app", i * 64 + j),
-                                                            &format!("Close {}", h.name),
-                                                            &format!("Ask {} to close, as if you clicked its close button (it can ask to save first)", h.name),
-                                                            cx,
-                                                            move |this, _, _, cx| this.close_lock_holder(holder.clone(), cx),
-                                                        )
-                                                    })),
-                                            )
-                                        })
-                                })),
+                            // Virtual: a large operation's results build only the rows in view.
+                            div().id("results").role(Role::List).child(
+                                list(results_list.clone(), cx.processor(|this, i: usize, window, cx| this.result_row(i, window, cx)))
+                                    .with_sizing_behavior(ListSizingBehavior::Infer)
+                                    .max_h(px(320.)),
+                            ),
                         )
                         .into_any_element(),
                     h_flex()
@@ -4286,6 +4290,8 @@ impl Render for Explorer {
         let theme = cx.theme();
         let (bg, fg, primary, danger, popover) = (theme.background, theme.foreground, theme.primary, theme.danger, theme.popover);
         window.set_window_title(&format!("{} — Folio", self.tab().location.title()));
+        // The selection may have changed since the last render.
+        self.reset_selection_memo();
         self.scale.set(window.scale_factor());
         self.sync_preview(window, cx);
         set_overlay_open(window, self.menu.is_some() || self.modal.is_some(), cx);
@@ -4566,5 +4572,17 @@ mod tests {
     fn size_with_bytes_groups_digits_only_when_useful() {
         assert_eq!(fs::size_with_bytes(29), "29 bytes");
         assert_eq!(fs::size_with_bytes(1_258_291), "1.20 MB (1,258,291 bytes)");
+    }
+
+    #[test]
+    fn animated_frames_loop_with_time_left() {
+        let ms = std::time::Duration::from_millis;
+        let delays = [ms(100), ms(50), ms(200)];
+        assert_eq!(frame_at(&delays, ms(0)), (0, ms(100)));
+        assert_eq!(frame_at(&delays, ms(99)), (0, ms(1)));
+        assert_eq!(frame_at(&delays, ms(100)), (1, ms(50)));
+        assert_eq!(frame_at(&delays, ms(170)), (2, ms(180)));
+        assert_eq!(frame_at(&delays, ms(350 + 120)), (1, ms(30)), "loops");
+        assert_eq!(frame_at(&[], ms(5)).0, 0);
     }
 }

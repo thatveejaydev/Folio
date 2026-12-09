@@ -109,6 +109,11 @@ mod imp {
             if r == NO_ERROR || r == ERROR_CONNECTION_UNAVAIL {
                 remote = Some(from_wide(&buf));
             }
+            if r == ERROR_CONNECTION_UNAVAIL {
+                // A remembered connection that isn't connected: asking it for free space
+                // would only wait on the network (or try to reconnect).
+                return DriveInfo { root: root.to_path_buf(), label: String::new(), kind, total: None, free: None, remote, connected: false };
+            }
         }
         let mut free = 0u64;
         let mut total = 0u64;
@@ -144,13 +149,89 @@ mod imp {
             .collect()
     }
 
+    /// How long `drives` waits for all drives together before reporting the slow ones as
+    /// disconnected (a dead server can stall `GetDiskFreeSpaceExW` for a long time).
+    const DRIVE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+    /// A probe of one drive, shared by every `drives` call made while it runs.
+    struct Probe {
+        started: std::time::Instant,
+        result: std::sync::Mutex<Option<DriveInfo>>,
+        done: std::sync::Condvar,
+    }
+
+    /// Probes still running, by drive root (possibly from an earlier call that gave up on them).
+    fn probes() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Probe>>> {
+        static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Probe>>>> =
+            std::sync::OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What `drives` reports for a drive whose probe didn't answer in time.
+    fn unresponsive_drive(root: PathBuf) -> DriveInfo {
+        let kind = drive_kind(&root);
+        DriveInfo { root, label: String::new(), kind, total: None, free: None, remote: None, connected: false }
+    }
+
+    /// The running probe of `root`, or a new one.
+    fn probe(root: &Path) -> std::sync::Arc<Probe> {
+        let mut map = lock(probes());
+        if let Some(running) = map.get(root) {
+            return running.clone();
+        }
+        let probe = std::sync::Arc::new(Probe {
+            started: std::time::Instant::now(),
+            result: std::sync::Mutex::new(None),
+            done: std::sync::Condvar::new(),
+        });
+        map.insert(root.to_path_buf(), probe.clone());
+        drop(map);
+        let (job, path) = (probe.clone(), root.to_path_buf());
+        let spawned = std::thread::Builder::new().name("folio-drive-probe".into()).spawn(move || {
+            let info = drive_info(&path);
+            *lock(&job.result) = Some(info);
+            job.done.notify_all();
+            let mut map = lock(probes());
+            if map.get(&path).is_some_and(|p| std::sync::Arc::ptr_eq(p, &job)) {
+                map.remove(&path);
+            }
+        });
+        if spawned.is_err() {
+            *lock(&probe.result) = Some(unresponsive_drive(root.to_path_buf()));
+            lock(probes()).remove(root);
+        }
+        probe
+    }
+
     pub fn drives() -> Vec<DriveInfo> {
-        // Probe in parallel so one slow network drive doesn't hold up the rest.
-        let handles: Vec<_> = drive_roots()
+        // Probe in parallel so one slow network drive doesn't hold up the rest, and wait no
+        // longer than `DRIVE_PROBE_TIMEOUT` from each probe's start. Calls made while a probe
+        // runs share it, so a hung server never piles up blocked threads, and a probe that
+        // has already timed out is reported as disconnected without waiting again.
+        let deadline = std::time::Instant::now() + DRIVE_PROBE_TIMEOUT;
+        let roots = drive_roots();
+        let running: Vec<_> = roots.iter().map(|root| probe(root)).collect();
+        roots
             .into_iter()
-            .map(|root| std::thread::spawn(move || drive_info(&root)))
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            .zip(running)
+            .map(|(root, probe)| {
+                let until = deadline.min(probe.started + DRIVE_PROBE_TIMEOUT);
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                let result = lock(&probe.result);
+                let (result, _) = probe.done.wait_timeout_while(result, left, |r| r.is_none()).unwrap_or_else(|e| e.into_inner());
+                result.clone().unwrap_or_else(|| unresponsive_drive(root))
+            })
+            .collect()
+    }
+
+    /// Roots of fixed drives (`GetDriveTypeW == DRIVE_FIXED`) without probing free space,
+    /// so a spinning HDD at boot is never dropped by the 2.5 s drive-probe timeout.
+    pub fn fixed_drive_roots() -> Vec<PathBuf> {
+        drive_roots().into_iter().filter(|r| drive_kind(r) == DriveKind::Fixed).collect()
     }
 
     // ---- type names -------------------------------------------------------------------
@@ -1562,6 +1643,9 @@ mod imp_fallback {
     pub fn drive_roots() -> Vec<PathBuf> {
         vec![PathBuf::from("/")]
     }
+    pub fn fixed_drive_roots() -> Vec<PathBuf> {
+        drive_roots()
+    }
     pub fn copy_file(src: &Path, dst: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> std::io::Result<()> {
         if cancel.load(Ordering::Relaxed) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
@@ -1596,6 +1680,17 @@ mod tests {
         let d = drives.iter().find(|d| crate::fs::drive_label(&d.root) == sys).expect("system drive");
         assert_eq!(d.kind, DriveKind::Fixed);
         assert!(d.connected && d.total.unwrap() > 0 && d.free.is_some());
+    }
+
+    #[test]
+    fn overlapping_drive_probes_share_results() {
+        let sys = std::env::var("SystemDrive").unwrap_or("C:".into()).to_uppercase();
+        let connected = |drives: &[DriveInfo]| drives.iter().any(|d| crate::fs::drive_label(&d.root) == sys && d.connected);
+        let others: Vec<_> = (0..4).map(|_| std::thread::spawn(drives)).collect();
+        assert!(connected(&drives()));
+        for t in others {
+            assert!(connected(&t.join().unwrap()), "a call overlapping another still sees the drive");
+        }
     }
 
     /// Puts a small temp file in the real Recycle Bin; run explicitly with `--ignored`.

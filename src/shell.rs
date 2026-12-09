@@ -251,6 +251,45 @@ mod imp {
         }
     }
 
+    /// Whether Windows has a registered thumbnail handler (`IThumbnailProvider` or
+    /// `IExtractImage`) for `ext` (case-insensitive, without leading dot), cached per
+    /// extension. Reads the registry only (no disk access), so types whose thumbnails depend
+    /// on individual file contents (`.mp3`, `.docx`, `.mp4`, `.bmp`) are never falsely
+    /// suppressed, while non-thumbnailable types (`.rs`, `.dll`, `.json`) are skipped at once.
+    pub fn has_thumbnail_handler(ext: &str) -> bool {
+        if ext.is_empty() {
+            return false;
+        }
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        let key = ext.to_ascii_lowercase();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(&v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return v;
+        }
+        let dot_ext = wide(format!(".{key}"));
+        let query = |iid: PCWSTR| -> bool {
+            let mut len = 0u32;
+            unsafe {
+                AssocQueryStringW(
+                    ASSOCF_INIT_IGNOREUNKNOWN,
+                    ASSOCSTR_SHELLEXTENSION,
+                    PCWSTR(dot_ext.as_ptr()),
+                    iid,
+                    None,
+                    &mut len,
+                )
+                .is_ok()
+                    && len > 1
+            }
+        };
+        let has = query(w!("{e357fccd-a995-4576-b01f-234630154e96}"))
+            || query(w!("{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}"));
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, has);
+        has
+    }
+
     /// The shell's own image for a real item: its icon (with folder customisation, file
     /// associations, .exe resources, drive types) or a thumbnail. Call off the UI thread.
     pub fn item_image(path: &Path, px: u32, mode: ImageMode) -> Option<Bitmap> {
@@ -695,6 +734,9 @@ mod imp_fallback {
     use super::*;
     pub fn recent_items(_: usize) -> Vec<(PathBuf, u64)> {
         Vec::new()
+    }
+    pub fn has_thumbnail_handler(_: &str) -> bool {
+        false
     }
     pub fn item_image(_: &Path, _: u32, _: ImageMode) -> Option<Bitmap> {
         None

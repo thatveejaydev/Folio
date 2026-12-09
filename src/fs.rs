@@ -427,36 +427,41 @@ pub fn sort<E: std::borrow::Borrow<Entry>>(entries: &mut [E], key: SortKey, asce
 }
 
 /// Case-insensitive comparison that orders digit runs numerically ("file2" < "file10").
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+pub fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
     loop {
-        match (a.peek().copied(), b.peek().copied()) {
+        match (a.as_bytes().first().copied(), b.as_bytes().first().copied()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut s = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(c);
-                        it.next();
-                    }
-                    s
-                };
-                let (na, nb) = (take(&mut a), take(&mut b));
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let na = a.bytes().take_while(u8::is_ascii_digit).count();
+                let nb = b.bytes().take_while(u8::is_ascii_digit).count();
+                let (da, rest_a) = a.split_at(na);
+                let (db, rest_b) = b.split_at(nb);
+                let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
                 let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                a = rest_a;
+                b = rest_b;
             }
-            (Some(x), Some(y)) => {
+            (Some(x), Some(y)) if x.is_ascii() && y.is_ascii() => {
+                let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                a = &a[1..];
+                b = &b[1..];
+            }
+            _ => {
+                let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) else { unreachable!() };
                 let ord = x.to_lowercase().cmp(y.to_lowercase());
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                a.next();
-                b.next();
+                a = &a[x.len_utf8()..];
+                b = &b[y.len_utf8()..];
             }
         }
     }
@@ -639,10 +644,20 @@ pub fn completions(text: &str, current: Option<&Path>, limit: usize) -> Vec<Stri
     let needle = prefix.to_lowercase();
     let mut names: Vec<String> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false) || e.path().is_dir())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.to_lowercase().starts_with(&needle).then_some(name)
+            if !name.to_lowercase().starts_with(&needle) {
+                return None;
+            }
+            let Ok(ft) = e.file_type() else { return None };
+            #[cfg(windows)]
+            let is_dir = {
+                use std::os::windows::fs::FileTypeExt;
+                ft.is_dir() || ft.is_symlink_dir() || (ft.is_symlink() && e.path().is_dir())
+            };
+            #[cfg(not(windows))]
+            let is_dir = ft.is_dir() || (ft.is_symlink() && e.path().is_dir());
+            is_dir.then_some(name)
         })
         .collect();
     names.sort_by(|a, b| natural_cmp(a, b));
@@ -1188,6 +1203,10 @@ pub mod tests {
         let mut v = vec!["file10", "File2", "file1", "a"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["a", "file1", "File2", "file10"]);
+        assert_eq!(natural_cmp("a01", "a1"), Ordering::Equal);
+        assert_eq!(natural_cmp("café2", "CAFÉ10"), Ordering::Less);
+        assert_eq!(natural_cmp("é", "E"), Ordering::Greater);
+        assert_eq!(natural_cmp("é", "É"), Ordering::Equal);
     }
 
     #[test]

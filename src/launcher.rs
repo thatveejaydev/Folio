@@ -357,6 +357,7 @@ pub fn hide(cx: &mut App) {
     if let Some((_, _, hwnd)) = l.window {
         win::hide_peek_hwnd(hwnd);
     }
+    with_palette(cx, |p, _, _| p.stop_ticker());
     cx.spawn(async move |cx| {
         cx.background_executor().timer(IDLE_TRIM).await;
         let _ = cx.update(|cx| {
@@ -397,8 +398,9 @@ pub fn ensure_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Palette>, 
         hwnd = win::native_window_id(window);
         window.set_window_title("Quickdraw");
         window.on_window_should_close(cx, |_, cx| {
-            // Alt+F4 hides it; it is reused.
-            hide(cx);
+            // Alt+F4 hides it; it is reused. Defer so `hide` can update the palette entity
+            // (stopping its ticker) after GPUI releases the window borrow.
+            cx.defer(hide);
             false
         });
         let palette = cx.new(|cx| Palette::new(window, cx));
@@ -550,7 +552,7 @@ pub struct Palette {
     /// An action asked for before the current query's results arrived (run when they do).
     pending: Option<How>,
     _subscriptions: Vec<Subscription>,
-    _ticker: Task<()>,
+    _ticker: Option<Task<()>>,
 }
 
 impl Palette {
@@ -566,23 +568,6 @@ impl Palette {
             debug(|| format!("active={}", window.is_window_active()));
             if !window.is_window_active() {
                 cx.defer(hide);
-            }
-        });
-        // Icons arrive from worker threads.
-        let handle = window.window_handle();
-        let ticker = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(60)).await;
-                let alive = handle.update(cx, |_, window, cx| {
-                    this.update(cx, |p, cx| {
-                        if is_visible(cx) && p.icons.pump(window, cx) {
-                            cx.notify();
-                        }
-                    })
-                });
-                if !matches!(alive, Ok(Ok(()))) {
-                    break;
-                }
             }
         });
         Self {
@@ -602,8 +587,34 @@ impl Palette {
             usage: None,
             pending: None,
             _subscriptions: vec![input_events, activation],
-            _ticker: ticker,
+            _ticker: None,
         }
+    }
+
+    fn start_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._ticker.is_some() {
+            return;
+        }
+        let handle = window.window_handle();
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let alive = handle.update(cx, |_, window, cx| {
+                    this.update(cx, |p, cx| {
+                        if is_visible(cx) && p.icons.pump(window, cx) {
+                            cx.notify();
+                        }
+                    })
+                });
+                if !matches!(alive, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn stop_ticker(&mut self) {
+        self._ticker = None;
     }
 
     fn hits(&self) -> impl Iterator<Item = &Hit> {
@@ -666,6 +677,8 @@ impl Palette {
     fn on_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
         self.press = None;
+        self.icons.pump(window, cx);
+        self.start_ticker(window, cx);
         if self.query.trim().is_empty() {
             self.show_recent(cx);
         } else {

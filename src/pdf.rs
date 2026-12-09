@@ -164,6 +164,81 @@ fn worker(path: PathBuf, rx: mpsc::Receiver<Vec<(u32, u32)>>, cancel: Arc<Atomic
     }
 }
 
+/// Upper bound on an encoded rendered-page buffer so a corrupt/huge stream can't OOM.
+const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Decodes a Windows BMP rendered by `Windows.Data.Pdf` directly into top-down BGRA bytes
+/// with opaque alpha (255), avoiding PNG compression/decompression and R/B swapping.
+fn decode_bmp_to_bgra(bmp: &[u8]) -> Result<image::RgbaImage, String> {
+    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
+        return Err("Invalid BMP header.".into());
+    }
+    let u16_le = |off: usize| u16::from_le_bytes([bmp[off], bmp[off + 1]]);
+    let u32_le = |off: usize| u32::from_le_bytes([bmp[off], bmp[off + 1], bmp[off + 2], bmp[off + 3]]);
+    let i32_le = |off: usize| i32::from_le_bytes([bmp[off], bmp[off + 1], bmp[off + 2], bmp[off + 3]]);
+
+    let data_offset = u32_le(10) as usize;
+    let header_size = u32_le(14) as usize;
+    let raw_w = i32_le(18);
+    let raw_h = i32_le(22);
+    let bpp = u16_le(28);
+    let compression = u32_le(30);
+
+    if header_size < 40 || raw_w <= 0 || raw_h == 0 || data_offset < 14 + header_size || data_offset > bmp.len() {
+        return Err("Unsupported BMP dimensions.".into());
+    }
+    let width = raw_w as u32;
+    let top_down = raw_h < 0;
+    let height = raw_h.unsigned_abs();
+    let dst_row_bytes = (width as usize).checked_mul(4).ok_or_else(|| "BMP row overflow.".to_string())?;
+    let total_bytes = dst_row_bytes.checked_mul(height as usize).ok_or_else(|| "BMP size overflow.".to_string())?;
+
+    // BI_RGB (0) for 24/32bpp, or BI_BITFIELDS (3) for 32bpp standard BGRA masks
+    // (V3 40-byte header with trailing masks at 54..66, or V4/V5 header_size >= 52).
+    let standard_bgra_bitfields = compression == 3 && bpp == 32 && bmp.len() >= 66 && {
+        let (r, g, b) = (u32_le(54), u32_le(58), u32_le(62));
+        r == 0x00FF_0000 && g == 0x0000_FF00 && b == 0x0000_00FF
+    };
+
+    if (compression == 0 && (bpp == 32 || bpp == 24)) || standard_bgra_bitfields {
+        let src_bytes_per_px = (bpp / 8) as usize;
+        let src_row_stride = ((width as usize).checked_mul(src_bytes_per_px).ok_or_else(|| "BMP stride overflow.".to_string())? + 3) & !3;
+        let needed = src_row_stride.checked_mul(height as usize).and_then(|n| data_offset.checked_add(n)).ok_or_else(|| "BMP data overflow.".to_string())?;
+        if needed > bmp.len() {
+            return Err("Truncated BMP pixel data.".into());
+        }
+        let mut out = vec![0u8; total_bytes];
+        for y in 0..height as usize {
+            let src_y = if top_down { y } else { (height as usize) - 1 - y };
+            let src_row = &bmp[data_offset + src_y * src_row_stride..data_offset + src_y * src_row_stride + (width as usize) * src_bytes_per_px];
+            let dst_row = &mut out[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+            if bpp == 32 {
+                dst_row.copy_from_slice(src_row);
+                // 32bpp BI_RGB BMPs often leave the 4th byte as 0; PDF pages are opaque on white.
+                for px in dst_row.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else {
+                for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+        }
+        return image::RgbaImage::from_raw(width, height, out).ok_or_else(|| "Invalid BMP buffer.".into());
+    }
+
+    // Fallback for uncommon BMP encodings.
+    let mut image = image::load_from_memory_with_format(bmp, image::ImageFormat::Bmp).map_err(|e| e.to_string())?.into_rgba8();
+    for pixel in image.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Ok(image)
+}
+
 #[cfg(windows)]
 mod native {
     use std::path::Path;
@@ -172,6 +247,7 @@ mod native {
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+    use windows::Win32::Graphics::Imaging::CLSID_WICBmpEncoder;
     use windows::core::HSTRING;
 
     pub fn open(path: &Path) -> Result<PdfDocument, String> {
@@ -202,19 +278,21 @@ mod native {
             let stream = InMemoryRandomAccessStream::new()?;
             let options = PdfPageRenderOptions::new()?;
             options.SetDestinationWidth(width.clamp(16, super::MAX_WIDTH))?;
+            options.SetBitmapEncoderId(CLSID_WICBmpEncoder)?;
             page.RenderWithOptionsToStreamAsync(&stream, &options)?.join()?;
-            let size = u32::try_from(stream.Size()?).unwrap_or(u32::MAX);
+            let raw_size = stream.Size()?;
+            if raw_size > super::MAX_STREAM_BYTES {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
+            }
+            let size = raw_size as u32;
             let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
             reader.LoadAsync(size)?.join()?;
-            let mut png = vec![0u8; size as usize];
-            reader.ReadBytes(&mut png)?;
-            Ok(png)
+            let mut bmp = vec![0u8; size as usize];
+            reader.ReadBytes(&mut bmp)?;
+            Ok(bmp)
         };
-        let png = run().map_err(|e| e.message().to_string())?;
-        let mut image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|e| e.to_string())?.into_rgba8();
-        for pixel in image.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
+        let bmp = run().map_err(|e| e.message().to_string())?;
+        let image = super::decode_bmp_to_bgra(&bmp)?;
         Ok(RenderImage::new(vec![image::Frame::new(image)]))
     }
 }
@@ -259,6 +337,61 @@ mod tests {
         assert_eq!(keep_range((98, 99), 100), (92, 99));
     }
 
+    #[test]
+    fn decodes_bmp_bottom_up_top_down_and_24bpp() {
+        let make_bmp = |w: i32, h: i32, bpp: u16, pixels: &[u8]| {
+            let mut out = vec![0u8; 54];
+            out[0..2].copy_from_slice(b"BM");
+            out[10..14].copy_from_slice(&54u32.to_le_bytes());
+            out[14..18].copy_from_slice(&40u32.to_le_bytes());
+            out[18..22].copy_from_slice(&w.to_le_bytes());
+            out[22..26].copy_from_slice(&h.to_le_bytes());
+            out[26..28].copy_from_slice(&1u16.to_le_bytes());
+            out[28..30].copy_from_slice(&bpp.to_le_bytes());
+            out.extend_from_slice(pixels);
+            out
+        };
+        // 1x2 bottom-up 32bpp BI_RGB with alpha=0 (row 0 in file is bottom pixel, row 1 is top pixel)
+        let bmp32 = make_bmp(1, 2, 32, &[10, 20, 30, 0, 40, 50, 60, 0]);
+        let img = decode_bmp_to_bgra(&bmp32).unwrap();
+        assert_eq!(img.dimensions(), (1, 2));
+        assert_eq!(img.as_raw(), &[40, 50, 60, 255, 10, 20, 30, 255]);
+
+        // 1x2 top-down 32bpp
+        let bmp32_td = make_bmp(1, -2, 32, &[40, 50, 60, 0, 10, 20, 30, 0]);
+        let img_td = decode_bmp_to_bgra(&bmp32_td).unwrap();
+        assert_eq!(img_td.as_raw(), &[40, 50, 60, 255, 10, 20, 30, 255]);
+
+        // 1x2 bottom-up 24bpp (each 3-byte row padded to 4 bytes)
+        let bmp24 = make_bmp(1, 2, 24, &[1, 2, 3, 0, 4, 5, 6, 0]);
+        let img24 = decode_bmp_to_bgra(&bmp24).unwrap();
+        assert_eq!(img24.as_raw(), &[4, 5, 6, 255, 1, 2, 3, 255]);
+
+        // V3 40-byte BI_BITFIELDS header with BGRA masks at 54..66
+        let mut bmp_bf = vec![0u8; 66];
+        bmp_bf[0..2].copy_from_slice(b"BM");
+        bmp_bf[10..14].copy_from_slice(&66u32.to_le_bytes());
+        bmp_bf[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp_bf[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp_bf[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp_bf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp_bf[28..30].copy_from_slice(&32u16.to_le_bytes());
+        bmp_bf[30..34].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        bmp_bf[54..58].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        bmp_bf[58..62].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        bmp_bf[62..66].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        bmp_bf.extend_from_slice(&[200, 100, 50, 0]);
+        let img_bf = decode_bmp_to_bgra(&bmp_bf).unwrap();
+        assert_eq!(img_bf.as_raw(), &[200, 100, 50, 255]);
+
+        // Invalid/truncated and overlapping data_offset
+        assert!(decode_bmp_to_bgra(b"not a bmp").is_err());
+        assert!(decode_bmp_to_bgra(&bmp32[..56]).is_err());
+        let mut bad_off = bmp32.clone();
+        bad_off[10..14].copy_from_slice(&20u32.to_le_bytes());
+        assert!(decode_bmp_to_bgra(&bad_off).is_err());
+    }
+
     /// A one-page 200 × 100 pt PDF with a blue rectangle.
     #[cfg(windows)]
     fn tiny_pdf(path: &std::path::Path) {
@@ -296,6 +429,15 @@ mod tests {
         let image = native::render(&doc, 0, 400).unwrap();
         let size = image.size(0);
         assert_eq!((size.width.0, size.height.0), (400, 200));
+        // Center of the 200x100 page is inside the solid blue rectangle (0 0 1 rg):
+        // BGRA must have high B, low G/R, and opaque alpha (255).
+        let bytes = image.as_bytes(0).unwrap();
+        let center = (100 * 400 + 200) * 4;
+        let [b, g, r, a] = [bytes[center], bytes[center + 1], bytes[center + 2], bytes[center + 3]];
+        assert!(b > 200 && g < 50 && r < 50 && a == 255, "expected opaque blue BGRA, got [{b}, {g}, {r}, {a}]");
+        // Corner (5, 5) is outside the rectangle: opaque white.
+        let corner = (5 * 400 + 5) * 4;
+        assert_eq!(&bytes[corner..corner + 4], &[255, 255, 255, 255]);
         drop(doc);
         let _ = std::fs::remove_file(&path);
         let bad = std::env::temp_dir().join(format!("folio-pdf-bad-{}.pdf", std::process::id()));
