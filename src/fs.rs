@@ -27,6 +27,12 @@ pub enum Location {
 }
 
 impl Location {
+    pub fn home() -> Self {
+        // Resolve the Windows profile folder once, since sidebar renders also use it.
+        static HOME: std::sync::OnceLock<Location> = std::sync::OnceLock::new();
+        HOME.get_or_init(|| dirs::home_dir().map(Self::Dir).unwrap_or(Self::ThisPc)).clone()
+    }
+
     pub fn title(&self) -> String {
         match self {
             Location::ThisPc => "This PC".into(),

@@ -25,6 +25,18 @@ fn icon(path: &'static str) -> Icon {
     Icon::new(IconName::File).path(path)
 }
 
+const SIDEBAR_ROW_HEIGHT: f32 = 26.;
+const SIDEBAR_ROW_GAP: f32 = 6.;
+const SIDEBAR_PADDING: f32 = 8.;
+
+fn explorer_text_size(cx: &App) -> Rems {
+    rems(cx.global::<Prefs>().text_size.rem_scale())
+}
+
+fn sidebar_chevron(path: &'static str, color: Hsla) -> Div {
+    h_flex().w(px(16.)).flex_shrink_0().justify_center().child(icon(path).xsmall().text_color(color))
+}
+
 /// The accent chosen in Settings › Appearance (lighter on dark themes).
 pub(crate) fn accent_color(cx: &App) -> Hsla {
     win_accent(cx).0
@@ -1211,33 +1223,31 @@ impl Explorer {
         let sidebar_width = cx.global::<Prefs>().sidebar_width;
         let items_in = |id: u64| shown.iter().find(|w| w.id == id).map_or(0, |w| w.folders.len());
         let k = shown.len();
-        let heading = |text: &'static str| div().px_3().pt_3().pb_1().text_xs().text_color(muted).child(text);
+        let text_size = explorer_text_size(cx);
+        let heading = |text: &'static str| div().px_3().pt_3().pb_1().text_size(text_size).text_color(muted).child(text);
         let (quick_open, drives_open) = (cx.global::<Prefs>().sidebar_quick_open, cx.global::<Prefs>().sidebar_drives_open);
-        // A section heading that collapses / expands its section.
-        let toggle_heading = |id: &'static str, text: &'static str, open: bool, quick: bool, cx: &mut Context<Self>| {
+        let quick_heading = |cx: &mut Context<Self>| {
             h_flex()
-                .id(id)
+                .id("section-quick")
                 .role(Role::Button)
-                .aria_label(SharedString::from(format!("{text}, {}", if open { "expanded" } else { "collapsed" })))
-                .aria_expanded(open)
+                .aria_label("Quick access")
+                .aria_expanded(quick_open)
                 .tab_stop(true)
-                .mx_1()
-                .mt_2()
-                .px_1()
-                .h(px(22.))
+                .pl_1()
+                .pr_2()
+                .h(px(SIDEBAR_ROW_HEIGHT))
                 .gap_1()
-                .rounded_sm()
+                .rounded_md()
                 .cursor_pointer()
-                .text_xs()
+                .text_size(text_size)
                 .text_color(muted)
                 .border_1()
                 .border_color(transparent_black())
                 .focus_visible(move |s| s.border_color(ring))
                 .hover(move |d| d.bg(hover))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_sidebar_section(quick, cx)))
-                .child(icon(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).xsmall())
-                .child(text)
-                .into_any_element()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_access(cx)))
+                .child(sidebar_chevron(if quick_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }, muted))
+                .child("Quick access")
         };
         let empty_hint = |id: u64, cx: &mut Context<Self>| {
             div()
@@ -1256,7 +1266,7 @@ impl Explorer {
                 .border_1()
                 .border_dashed()
                 .border_color(border)
-                .text_xs()
+                .text_size(text_size)
                 .text_color(muted)
                 .whitespace_normal()
                 .child("Drag files or folders onto the heading, or right-click one → Add to collection…")
@@ -1274,8 +1284,8 @@ impl Explorer {
             .aria_label("Navigation pane")
             .flex_1()
             .min_h_0()
-            .p_2()
-            .gap_0p5()
+            .p(px(SIDEBAR_PADDING))
+            .gap(px(SIDEBAR_ROW_GAP))
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
             .bg(bg)
@@ -1287,12 +1297,12 @@ impl Explorer {
             .on_action(cx.listener(Self::pin_up))
             .on_action(cx.listener(Self::pin_down));
 
-        // Sections in order: Quick access, Drives, each shown collection. Each heading is drawn
-        // before its first row (or where the section would be, when it's collapsed or empty).
+        // Home sits above the sections. Draw each section's heading and divider before its rows.
         let section_of = |t: &SidebarTarget| match t.kind {
-            SidebarKind::Home | SidebarKind::Quick | SidebarKind::RecycleBin => 0,
-            SidebarKind::ThisPc | SidebarKind::Drive | SidebarKind::Tree => 1,
-            SidebarKind::Pin => 2 + shown.iter().position(|w| w.id == t.collection).unwrap_or(0),
+            SidebarKind::Home => None,
+            SidebarKind::Quick | SidebarKind::RecycleBin => Some(0),
+            SidebarKind::ThisPc | SidebarKind::Drive | SidebarKind::Tree => Some(1),
+            SidebarKind::Pin => Some(2 + shown.iter().position(|w| w.id == t.collection).unwrap_or(0)),
         };
         // Children added to `col` so far (to scroll a collection revealed by Quickdraw into view).
         let children = std::cell::Cell::new(0usize);
@@ -1300,15 +1310,25 @@ impl Explorer {
         let mut open_sections = |upto: usize, col: Stateful<Div>, cx: &mut Context<Self>| -> Stateful<Div> {
             let mut col = col;
             while next_section <= upto {
-                // A subtle rule (with room around it) between the three areas: Quick access,
-                // Drives and the collections.
-                if next_section == 1 || (next_section == 2 && k > 0) {
-                    col = col.child(div().flex_shrink_0().mx_2().mt_3().mb_1().h(px(1.)).bg(border));
+                if next_section <= 1 || (next_section == 2 && k > 0) {
+                    col = col.child(
+                        div()
+                            .flex_shrink_0()
+                            .mx_2()
+                            .my(px(12.))
+                            // The row gap already supplies most of the space below Home.
+                            .when(next_section == 0, |d| d.mt(px(SIDEBAR_PADDING - SIDEBAR_ROW_GAP)))
+                            .h(px(1.))
+                            .bg(border),
+                    );
                     children.set(children.get() + 1);
                 }
                 col = match next_section {
-                    0 => col.child(toggle_heading("section-quick", "Quick access", quick_open, true, cx)),
-                    1 => col.child(toggle_heading("section-drives", "Drives", drives_open, false, cx)),
+                    0 => {
+                        children.set(children.get() + 1);
+                        col.child(quick_heading(cx))
+                    }
+                    1 => col,
                     x => {
                         let w = &shown[x - 2];
                         if self.sidebar_reveal.get() == Some(w.id) {
@@ -1316,6 +1336,7 @@ impl Explorer {
                             self.sidebar_scroll.scroll_to_item(children.get());
                         }
                         let col = col.child(self.render_collection_heading(w, cx));
+                        children.set(children.get() + 1);
                         if w.collapsed || !w.folders.is_empty() {
                             col
                         } else {
@@ -1324,17 +1345,20 @@ impl Explorer {
                         }
                     }
                 };
-                children.set(children.get() + 1);
                 next_section += 1;
             }
             col
         };
         for (i, t) in targets.into_iter().enumerate() {
-            col = open_sections(section_of(&t), col, cx);
+            if let Some(section) = section_of(&t) {
+                col = open_sections(section, col, cx);
+            }
             let is_current = t.location == current;
             let is_cursor = focused && i == self.sidebar_cursor;
+            let indent = t.depth as f32 * 14.;
             let expanded = match &t.location {
-                Location::Dir(p) => self.tree.get(p).is_some_and(|n| n.expanded),
+                Location::ThisPc if t.kind == SidebarKind::ThisPc => drives_open,
+                Location::Dir(p) if t.tree => self.tree.get(p).is_some_and(|n| n.expanded),
                 _ => false,
             };
             let loading = match &t.location {
@@ -1346,6 +1370,7 @@ impl Explorer {
                 _ => None,
             };
             let source = match (&drive, &t.location) {
+                _ if t.kind == SidebarKind::Home => None,
                 (Some(d), _) => Some(icons::drive_source(d)),
                 // A collection file: its type's icon (or its own, for programs and shortcuts).
                 (None, Location::Dir(p)) if t.file => Some(icons::path_source(p, false)),
@@ -1360,22 +1385,23 @@ impl Explorer {
             let missing = matches!(t.kind, SidebarKind::Pin) && matches!(&t.location, Location::Dir(p) if self.folder_missing(p));
             let loc = t.location.clone();
             let chevron: AnyElement = if t.tree {
+                let is_this_pc = t.kind == SidebarKind::ThisPc;
                 let p = t.location.dir().map(Path::to_path_buf);
-                div()
+                let path = if loading { "icons/loader-circle.svg" } else if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" };
+                sidebar_chevron(path, muted)
                     .id(("tree-toggle", i))
                     .role(Role::Button)
                     .aria_label(if expanded { "Collapse" } else { "Expand" })
-                    .w(px(16.))
-                    .flex_shrink_0()
                     .rounded_sm()
                     .hover(move |d| d.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(p) = p.clone() {
+                        if is_this_pc {
+                            this.toggle_sidebar_this_pc(i, cx);
+                        } else if let Some(p) = p.clone() {
                             this.toggle_tree(p, cx);
                         }
                     }))
-                    .child(icon(if loading { "icons/loader-circle.svg" } else if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).xsmall().text_color(muted))
                     .into_any_element()
             } else {
                 div().w(px(16.)).flex_shrink_0().into_any_element()
@@ -1392,12 +1418,12 @@ impl Explorer {
                 }))
                 .aria_selected(is_current)
                 .when(t.tree, |d| d.aria_expanded(expanded))
-                .h(px(28.))
-                .pl(px(4. + t.depth as f32 * 14.))
+                .h(px(SIDEBAR_ROW_HEIGHT))
+                .pl(px(4. + indent))
                 .pr_2()
-                .gap_1p5()
+                .gap_1()
                 .rounded_md()
-                .text_sm()
+                .text_size(text_size)
                 .cursor_pointer()
                 .border_1()
                 .border_color(if is_cursor { ring } else { transparent_black() })
@@ -1449,7 +1475,7 @@ impl Explorer {
                 .child(div().min_w_0().truncate().when(t.hint.is_none(), |d| d.flex_1()).child(t.label.clone()))
                 // Where a same-named collection item is (faint, and the first thing to give way).
                 .when_some(t.hint.clone(), |d, h| {
-                    d.child(div().flex_1().min_w(px(24.)).truncate().text_xs().text_color(muted).child(h))
+                    d.child(div().flex_1().min_w(px(24.)).truncate().text_color(muted).child(h))
                 });
             if let (Some(pin), Location::Dir(path)) = (t.pin, &t.location) {
                 let (title, collection_id) = (t.label.clone(), t.collection);
@@ -1457,7 +1483,7 @@ impl Explorer {
                     // A dragged collection over this collection's items goes after it.
                     .on_drag_move::<DraggedCollection>(cx.listener(move |this, ev: &DragMoveEvent<DraggedCollection>, _, cx| {
                         // Taller by the gap between rows, so the line doesn't flicker off between them.
-                        let b = ev.bounds.dilate(px(1.));
+                        let b = ev.bounds.dilate(px(SIDEBAR_ROW_GAP / 2.));
                         if b.contains(&ev.event.position) {
                             let dragged = ev.drag(cx).id;
                             this.collection_drag_over(dragged, collection_id, true, cx);
@@ -1471,7 +1497,7 @@ impl Explorer {
                     // line marks the spot and the move happens when the drag ends (`drop_pin`).
                     // Into another collection it's moved there (Ctrl: copied).
                     .on_drag_move::<DraggedPin>(cx.listener(move |this, ev: &DragMoveEvent<DraggedPin>, _, cx| {
-                        let b = ev.bounds.dilate(px(1.));
+                        let b = ev.bounds.dilate(px(SIDEBAR_ROW_GAP / 2.));
                         if b.contains(&ev.event.position) {
                             let d = ev.drag(cx);
                             let at = pin + usize::from(ev.event.position.y > ev.bounds.center().y);
@@ -1481,11 +1507,11 @@ impl Explorer {
                     }))
                     .relative()
                     .when_some(pin_marker.filter(|(c, at, _)| *c == collection_id && *at == pin), |d, (_, _, idle)| {
-                        d.child(collection_drop_line(px(-2.), idle, cx))
+                        d.child(collection_drop_line(px(-SIDEBAR_ROW_GAP / 2. - 1.), idle, cx))
                     })
                     .when_some(pin_marker.filter(|(c, at, _)| *c == collection_id && *at == pin + 1 && pin + 1 == items_in(collection_id)), |d, (_, _, idle)| {
                         // After the last item: under it.
-                        d.child(collection_drop_line(px(28.), idle, cx))
+                        d.child(collection_drop_line(px(SIDEBAR_ROW_HEIGHT + SIDEBAR_ROW_GAP / 2. - 1.), idle, cx))
                     });
             } else if matches!(t.kind, SidebarKind::Tree | SidebarKind::Drive) && drive.as_ref().is_none_or(|d| d.connected) {
                 if let Location::Dir(p) = &t.location {
@@ -1500,7 +1526,7 @@ impl Explorer {
             let mut item = v_flex().child(row);
             if let Some(d) = &drive {
                 if !d.connected {
-                    item = item.child(div().pl(px(40.)).text_xs().text_color(muted).child(d.status_text()));
+                    item = item.child(div().pl(px(40. + indent)).text_size(text_size).text_color(muted).child(d.status_text()));
                 }
             }
             col = col.child(item);
@@ -1510,7 +1536,7 @@ impl Explorer {
         col = open_sections(k + 1, col, cx);
         // A dragged collection going after the last one: the line under the last section.
         if let Some((_, idle)) = self.collection_marker_at(cx).filter(|(at, _)| *at == shown.len()) {
-            col = col.child(div().relative().h_0().child(collection_drop_line(px(0.), idle, cx)));
+            col = col.child(div().relative().h_0().child(collection_drop_line(px(-SIDEBAR_ROW_GAP / 2. - 1.), idle, cx)));
         }
         if self.prefs(cx).show_network {
             col = col.child(heading("Network"));
@@ -1519,7 +1545,9 @@ impl Explorer {
                     this.edit_path(&EditPath, w, cx);
                     this.path_input.update(cx, |s, cx| s.set_value("\\\\", w, cx));
                 })
+                .h(px(SIDEBAR_ROW_HEIGHT))
                 .px_3()
+                .text_size(text_size)
                 .text_color(muted),
             );
         }
@@ -1529,7 +1557,9 @@ impl Explorer {
                 this.open_settings(w, cx)
             })
             .w_full()
+            .h(px(SIDEBAR_ROW_HEIGHT))
             .px_3()
+            .text_size(text_size)
             .when(current == Location::Settings, |d| d.bg(hover));
         let panel = v_flex()
             .w(px(width))
@@ -1594,7 +1624,8 @@ impl Explorer {
             .flex_1()
             .min_w_0()
             .h_full()
-            .px_1()
+            .pl(px(3.))
+            .pr_1()
             .gap_1()
             .rounded_sm()
             .cursor_pointer()
@@ -1603,8 +1634,8 @@ impl Explorer {
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |d| d.bg(hover))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_collection_collapsed(id, cx)))
-            .child(icon(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).xsmall().text_color(muted).flex_shrink_0())
-            .child(icon(c_icon).xsmall().text_color(c_tint).flex_shrink_0())
+            .child(sidebar_chevron(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }, muted))
+            .child(icon(c_icon).w(px(16.)).h(px(16.)).text_color(c_tint).flex_shrink_0())
             .child(div().min_w_0().truncate().child(name.clone()));
         let more = self
             .plain_button(("collection-more", key), Some("icons/ellipsis.svg"), None, &format!("{name} options"), true, cx, move |this, ev, w, cx| {
@@ -1617,14 +1648,12 @@ impl Explorer {
         h_flex()
             .id(("collection-heading", key))
             .relative()
-            .mx_1()
-            .mt_2()
-            .h(px(24.))
+            .h(px(SIDEBAR_ROW_HEIGHT))
             .gap_0p5()
-            .rounded_sm()
+            .rounded_md()
             // Collapsed collections recede (full strength again under the pointer).
             .when(!open, |d| d.opacity(0.5).hover(|s| s.opacity(1.)))
-            .text_xs()
+            .text_size(explorer_text_size(cx))
             .text_color(muted)
             .border_1()
             .border_color(transparent_black())
@@ -1637,23 +1666,21 @@ impl Explorer {
             )
             // Drag the heading to reorder the collections (a line marks where it will land).
             .on_drag(DraggedCollection { id, name: name.clone() }, move |d: &DraggedCollection, offset, _, cx: &mut App| {
-                // Beside the sidebar (the heading starts 12px in from its left edge), so the
-                // chip never covers the drop line drawn across it.
-                cx.new(|_| DragChip { right_of: Some(px(sidebar_width - 4.)), below: false, offset, text: format!("Move “{}”", d.name) })
+                cx.new(|_| DragChip { right_of: Some(px(sidebar_width)), below: false, offset, text: format!("Move “{}”", d.name) })
             })
             // A dragged collection over a heading goes before it (after it: the lower half of a
             // collapsed one, which has no items below to point at). A line marks the spot; the
             // move happens when the drag ends (`drop_collection`).
             .on_drag_move::<DraggedCollection>(cx.listener(move |this, ev: &DragMoveEvent<DraggedCollection>, _, cx| {
-                // Up to the previous section too (the margin above the heading).
-                let b = Bounds::from_corners(ev.bounds.origin - point(px(0.), px(10.)), ev.bounds.bottom_right());
+                // Include the gap above the heading.
+                let b = Bounds::from_corners(ev.bounds.origin - point(px(0.), px(SIDEBAR_ROW_GAP / 2.)), ev.bounds.bottom_right());
                 if b.contains(&ev.event.position) {
                     let below = !open && ev.event.position.y > ev.bounds.center().y;
                     let dragged = ev.drag(cx).id;
                     this.collection_drag_over(dragged, id, below, cx);
                 }
             }))
-            .when_some(marker.filter(|(at, _)| *at == pos), |d, (_, idle)| d.child(collection_drop_line(px(-6.), idle, cx)))
+            .when_some(marker.filter(|(at, _)| *at == pos), |d, (_, idle)| d.child(collection_drop_line(px(-SIDEBAR_ROW_GAP / 2. - 1.), idle, cx)))
             // An item from another collection: moved here (Ctrl: copied).
             .drag_over::<DraggedPin>(move |s, d: &DraggedPin, _, _| if d.collection != id { s.bg(drop_bg).border_color(ring) } else { s })
             .on_drag_move::<DraggedPin>(cx.listener(move |this, ev: &DragMoveEvent<DraggedPin>, _, cx| {
@@ -1807,7 +1834,7 @@ impl Explorer {
             .h(px(32.))
             .flex_shrink_0()
             .px(px(PAD_X + 8.))
-            .text_xs()
+            .text_size(explorer_text_size(cx))
             .text_color(muted)
             .border_b_1()
             .border_color(border)
@@ -1993,7 +2020,7 @@ impl Explorer {
             .w_full()
             .h(px(ROW_HEIGHT - HIGHLIGHT_GAP))
             .px_2()
-            .text_sm()
+            .text_size(explorer_text_size(cx))
             .rounded_md()
             .border_1()
             .border_color(if is_cursor { ring } else { transparent_black() })
@@ -2069,7 +2096,7 @@ impl Explorer {
             .w_full()
             .h(px(24.))
             .px_2()
-            .text_sm()
+            .text_size(explorer_text_size(cx))
             .when(checkbox, |d| d.child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))
             .child(name)
             .child(div().flex_1());
@@ -2095,7 +2122,7 @@ impl Explorer {
             if small {
                 div().min_w_0().truncate().child(text).into_any_element()
             } else {
-                div().w_full().text_center().line_clamp(2).text_xs().child(text).into_any_element()
+                div().w_full().text_center().line_clamp(2).child(text).into_any_element()
             }
         };
         let image = self.entry_image(&entry, grid.icon, thumbs, muted);
@@ -2124,7 +2151,7 @@ impl Explorer {
             .h(px(grid.cell_h))
             .flex_shrink_0()
             .p(px(3.))
-            .text_sm()
+            .text_size(explorer_text_size(cx))
             .child(inner)
             .when(checkbox, |d| {
                 d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))
@@ -2155,9 +2182,9 @@ impl Explorer {
                         .child(div().h_full().w(relative(u.clamp(0.0, 1.0))).bg(if u > 0.9 { warn } else { bar_fg })),
                 );
             }
-            text = text.child(div().text_xs().text_color(muted).truncate().child(d.status_text()));
+            text = text.child(div().text_color(muted).truncate().child(d.status_text()));
         } else {
-            text = text.child(div().text_xs().text_color(muted).truncate().child(entry.kind.clone()));
+            text = text.child(div().text_color(muted).truncate().child(entry.kind.clone()));
         }
         let inner = h_flex()
             .id(("name", ix))
@@ -2186,7 +2213,7 @@ impl Explorer {
             .h(px(grid.cell_h))
             .flex_shrink_0()
             .p(px(3.))
-            .text_sm()
+            .text_size(explorer_text_size(cx))
             .child(inner)
             .when(checkbox, |d| {
                 d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))

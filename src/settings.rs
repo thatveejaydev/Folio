@@ -674,6 +674,7 @@ impl Explorer {
         let startup = p.startup.clone();
         let new_tab = p.new_tab.clone();
         let theme = p.theme;
+        let text_size = p.text_size;
         let accent = p.accent;
         let (restore_tabs, show_ext, show_boxes, show_thumbs) = (p.restore_tabs, p.show_extensions, p.show_checkboxes, p.show_thumbnails);
         let (show_hidden, show_protected, tree_follow, show_network) = (p.show_hidden, p.show_protected && p.show_hidden, p.tree_follow, p.show_network);
@@ -740,6 +741,11 @@ impl Explorer {
             };
             let first = row("icons/palette.svg", "App theme", "Light, dark, or follow Windows' app mode")
                 .control(self.combo("theme", "App theme", value.into(), true, c, cx));
+            cards.push(card(c, first, Vec::new()));
+        }
+        if hit(&["Text size", "font size sidebar file pane small medium large"]) {
+            let first = row("icons/type.svg", "Text size", "Adjust text in the sidebar and file pane")
+                .control(self.combo("text-size", "Text size", text_size.label().into(), true, c, cx));
             cards.push(card(c, first, Vec::new()));
         }
         if hit(&["Accent color", "colour highlight toggle blue teal green purple pink red orange yellow graphite"]) {

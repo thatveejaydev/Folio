@@ -211,6 +211,8 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 - Theme: System / Light / Dark (View menu). Accent color (Settings › Appearance): Blue, Teal, Green,
   Purple, Pink, Red, Orange, Yellow or Graphite, used for toggles, focused text boxes, the Settings page
   marker and other highlights (a lighter shade on dark themes, a deeper one on light themes).
+- Settings → Appearance → Text size sets the size of file pane and sidebar labels together in all windows.
+  Choose Small (the default), Medium or Large. The change applies immediately.
 
 ## ☑️ Selection
 
@@ -244,10 +246,12 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 
 - Clipboard: a pasted cut removes only the entries that actually moved,
   and leaves the clipboard alone if another app changed it meanwhile.
-- The sidebar's sections, in order: **Quick access** (Desktop, Downloads, Documents, Pictures, Videos, Music and
-  the Recycle Bin), **Drives** (This PC and every drive), and one section per **collection**. Click a heading to
-  collapse or expand its section; collapsed sections keep only their heading, are skipped by the keyboard, and
-  stay collapsed across restarts and in every window.
+- **Home** is the first sidebar item and opens the user's profile folder, the same destination as the Home
+  setting for startup and new tabs. Below it are **Quick access** (Desktop, Downloads, Documents, Pictures,
+  Videos, Music and the Recycle Bin), **This PC** with indented drives, and one section per **collection**.
+- Click the This PC label or icon to open its drive overview. Its chevron and the Left and Right navigation
+  keys collapse and expand the drive list. Quick access and collection headings toggle their sections.
+  Collapsed rows are skipped by keyboard navigation, and sections stay collapsed across restarts and windows.
 - Drives expand into a lazily loaded folder tree (optional "Expand tree to current folder"); Quick access and
   collection folders don't expand.
 

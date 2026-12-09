@@ -59,6 +59,35 @@ pub enum ThemePref {
     Dark,
 }
 
+/// Shared text size for the sidebar and file pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextSize {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn rem_scale(self) -> f32 {
+        match self {
+            Self::Small => 0.75,
+            Self::Medium => 0.875,
+            Self::Large => 1.0,
+        }
+    }
+}
+
 /// The colour of toggles, focus lines, the Settings page marker and other highlights
 /// (Windows 11's accent palette).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +440,7 @@ pub struct Prefs {
     pub new_tab: NewTabTarget,
     #[serde(default = "dark")]
     pub theme: ThemePref,
+    pub text_size: TextSize,
     /// Colour of toggles, focus lines and other highlights.
     pub accent: AccentColor,
     pub window: Option<WindowPlacement>,
@@ -529,6 +559,7 @@ impl Default for Prefs {
             show_command_bar: true,
             new_tab: NewTabTarget::CurrentFolder,
             theme: ThemePref::System,
+            text_size: TextSize::default(),
             accent: AccentColor::Blue,
             window: None,
             run_in_background: true,
@@ -1095,18 +1126,17 @@ impl Prefs {
     }
 
     pub fn startup_location(&self) -> fs::Location {
-        let home = || dirs::home_dir().map(fs::Location::Dir).unwrap_or(fs::Location::ThisPc);
         match &self.startup {
-            Startup::Home => home(),
+            Startup::Home => fs::Location::home(),
             Startup::ThisPc => fs::Location::ThisPc,
             // Network paths aren't probed (a dead share would block startup); the tab shows
             // recovery options if it can't load.
             Startup::LastLocation => match &self.last_location {
                 Some(p) if fs::unc_server(p).is_some() || p.is_dir() => fs::Location::Dir(p.clone()),
-                _ => home(),
+                _ => fs::Location::home(),
             },
             Startup::Folder(p) if fs::unc_server(p).is_some() || p.is_dir() => fs::Location::Dir(p.clone()),
-            Startup::Folder(_) => home(),
+            Startup::Folder(_) => fs::Location::home(),
         }
     }
 }
@@ -1173,9 +1203,11 @@ mod tests {
         let p: Prefs = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(p.show_hidden);
         assert_eq!(p.sidebar_width, 220.);
+        assert_eq!(p.text_size, TextSize::Small);
         let mut q = Prefs::default();
         q.startup = Startup::Folder(PathBuf::from(r"C:\x"));
         q.sort = SortKey::Size;
+        q.text_size = TextSize::Large;
         let back: Prefs = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
         assert_eq!(back, q);
     }

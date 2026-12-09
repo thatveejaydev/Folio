@@ -15,7 +15,7 @@ use notify::Watcher;
 
 use crate::fs::{self, DirStats, DriveInfo, Entry, Location, SortKey};
 use crate::ops::{self, Kind, Operation, Outcome, Resolution};
-use crate::prefs::{NewTabTarget, Prefs, Startup, ThemePref, ViewMode};
+use crate::prefs::{NewTabTarget, Prefs, Startup, TextSize, ThemePref, ViewMode};
 use crate::win;
 use crate::{icons, media, pdf, preview, shell, wic};
 
@@ -2674,14 +2674,13 @@ impl Explorer {
 
     /// Ctrl+T / +: opens the configured new-tab location.
     pub fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let home = || dirs::home_dir().map(Location::Dir).unwrap_or(Location::ThisPc);
         let location = match &self.prefs(cx).new_tab {
             NewTabTarget::CurrentFolder => match &self.tab().location {
                 Location::Search { root, .. } => Location::Dir(root.clone()),
-                Location::Settings => home(),
+                Location::Settings => Location::home(),
                 other => other.clone(),
             },
-            NewTabTarget::Home => home(),
+            NewTabTarget::Home => Location::home(),
             NewTabTarget::ThisPc => Location::ThisPc,
             NewTabTarget::Folder(p) => Location::Dir(p.clone()),
         };
@@ -4173,7 +4172,10 @@ impl Explorer {
     /// Everything the sidebar lists, in order (also the keyboard order).
     pub fn sidebar_targets(&self, cx: &App) -> Vec<SidebarTarget> {
         let prefs = cx.global::<Prefs>();
-        let mut out = Vec::new();
+        let mut out = vec![SidebarTarget {
+            location: Location::home(), label: "Home".into(), depth: 0, pin: None, collection: 0,
+            file: false, hint: None, tree: false, kind: SidebarKind::Home,
+        }];
         // Quick access (collapsed: only its heading shows, and the keyboard skips it).
         if prefs.sidebar_quick_open {
             for f in fs::cached_quick_access_folders().unwrap_or_default() {
@@ -4182,11 +4184,14 @@ impl Explorer {
             }
             out.push(SidebarTarget { location: Location::RecycleBin, label: "Recycle Bin".into(), depth: 0, pin: None, collection: 0, file: false, hint: None, tree: false, kind: SidebarKind::RecycleBin });
         }
+        out.push(SidebarTarget {
+            location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, collection: 0,
+            file: false, hint: None, tree: true, kind: SidebarKind::ThisPc,
+        });
         if prefs.sidebar_drives_open {
-            out.push(SidebarTarget { location: Location::ThisPc, label: "This PC".into(), depth: 0, pin: None, collection: 0, file: false, hint: None, tree: false, kind: SidebarKind::ThisPc });
             for d in &self.drives {
-                out.push(SidebarTarget { location: Location::Dir(d.root.clone()), label: d.display_name(), depth: 0, pin: None, collection: 0, file: false, hint: None, tree: d.connected, kind: SidebarKind::Drive });
-                self.tree_children(&d.root, 1, &mut out);
+                out.push(SidebarTarget { location: Location::Dir(d.root.clone()), label: d.display_name(), depth: 1, pin: None, collection: 0, file: false, hint: None, tree: d.connected, kind: SidebarKind::Drive });
+                self.tree_children(&d.root, 2, &mut out);
             }
         }
         // Each shown collection is its own section (collapsed: only its heading).
@@ -4202,19 +4207,24 @@ impl Explorer {
         out
     }
 
-    /// Expands or collapses the Quick access (`quick`) or Drives section of the sidebar.
-    pub fn toggle_sidebar_section(&mut self, quick: bool, cx: &mut Context<Self>) {
-        let now = !if quick { self.prefs(cx).sidebar_quick_open } else { self.prefs(cx).sidebar_drives_open };
-        self.update_prefs(cx, |p| if quick { p.sidebar_quick_open = now } else { p.sidebar_drives_open = now });
+    pub fn toggle_quick_access(&mut self, cx: &mut Context<Self>) {
+        let now = !self.prefs(cx).sidebar_quick_open;
+        self.update_prefs(cx, |p| p.sidebar_quick_open = now);
         let max = self.sidebar_targets(cx).len().saturating_sub(1);
         self.sidebar_cursor = self.sidebar_cursor.min(max);
-        let name = if quick { "Quick access" } else { "Drives" };
-        self.announce(format!("{name} {}", if now { "expanded" } else { "collapsed" }));
+        self.announce(if now { "Quick access expanded" } else { "Quick access collapsed" });
+    }
+
+    pub fn toggle_sidebar_this_pc(&mut self, row: usize, cx: &mut Context<Self>) {
+        let now = !self.prefs(cx).sidebar_drives_open;
+        self.sidebar_cursor = row;
+        self.update_prefs(cx, |p| p.sidebar_drives_open = now);
+        self.announce(if now { "This PC expanded" } else { "This PC collapsed" });
     }
 
     fn tree_children(&self, dir: &Path, depth: usize, out: &mut Vec<SidebarTarget>) {
         let Some(node) = self.tree.get(dir) else { return };
-        if !node.expanded || depth > 24 {
+        if !node.expanded || depth > 25 {
             return;
         }
         if let Some(Ok(children)) = &node.children {
@@ -4256,20 +4266,33 @@ impl Explorer {
         }
     }
     pub fn sidebar_expand(&mut self, _: &SidebarExpand, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(SidebarTarget { location: Location::Dir(p), tree: true, .. }) = self.sidebar_targets(cx).get(self.sidebar_cursor).cloned() {
-            if !self.tree.get(&p).is_some_and(|n| n.expanded) {
-                self.toggle_tree(p, cx);
-            } else {
-                self.sidebar_step(1, cx);
+        let targets = self.sidebar_targets(cx);
+        let Some(t) = targets.get(self.sidebar_cursor) else { return };
+        if t.kind == SidebarKind::ThisPc {
+            if !self.prefs(cx).sidebar_drives_open {
+                self.toggle_sidebar_this_pc(self.sidebar_cursor, cx);
+                return;
             }
+        } else if let Some(p) = t.location.dir().filter(|_| t.tree) {
+            if !self.tree.get(p).is_some_and(|n| n.expanded) {
+                self.toggle_tree(p.to_path_buf(), cx);
+                return;
+            }
+        }
+        if t.tree && targets.get(self.sidebar_cursor + 1).is_some_and(|next| next.depth > t.depth) {
+            self.sidebar_step(1, cx);
         }
     }
     pub fn sidebar_collapse(&mut self, _: &SidebarCollapse, _: &mut Window, cx: &mut Context<Self>) {
         let targets = self.sidebar_targets(cx);
-        let Some(t) = targets.get(self.sidebar_cursor).cloned() else { return };
-        if let Location::Dir(p) = &t.location {
+        let Some(t) = targets.get(self.sidebar_cursor) else { return };
+        if t.kind == SidebarKind::ThisPc && self.prefs(cx).sidebar_drives_open {
+            self.toggle_sidebar_this_pc(self.sidebar_cursor, cx);
+            return;
+        }
+        if let Some(p) = t.location.dir().filter(|_| t.tree) {
             if self.tree.get(p).is_some_and(|n| n.expanded) {
-                self.toggle_tree(p.clone(), cx);
+                self.toggle_tree(p.to_path_buf(), cx);
                 return;
             }
         }
@@ -6721,11 +6744,12 @@ impl Explorer {
     /// Double-click on a column divider: width that fits the visible values.
     pub fn autofit_column(&mut self, target: ResizeTarget, cx: &mut Context<Self>) {
         let t = self.tab();
+        let scale = self.prefs(cx).text_size.rem_scale() / TextSize::Medium.rem_scale();
         if target == ResizeTarget::Name {
             let show_ext = self.prefs(cx).show_extensions;
             let longest = t.entries.iter().take(5000).map(|e| e.display_name(show_ext).chars().count()).max().unwrap_or(0).max(4);
             // Icon, gaps and padding besides the text.
-            let w = (longest as f32 * 7.2 + 64.).clamp(NAME_MIN, 1200.);
+            let w = (longest as f32 * 7.2 * scale + 64.).clamp(NAME_MIN, 1200.);
             self.update_prefs(cx, |p| p.col_name = w);
             return;
         }
@@ -6750,8 +6774,8 @@ impl Explorer {
             .max()
             .unwrap_or(0)
             .max(header);
-        // ~6.6 px per character at the list's text size, plus cell padding.
-        let w = (longest as f32 * 6.6 + 26.).clamp(60., 600.);
+        // Estimate text width at the chosen text size, then add cell padding.
+        let w = (longest as f32 * 6.6 * scale + 26.).clamp(60., 600.);
         self.update_prefs(cx, |p| match target {
             ResizeTarget::Date => p.col_date = w,
             ResizeTarget::Type => p.col_type = w,
@@ -6890,12 +6914,27 @@ impl Explorer {
             "startup" => ("Open Folio to", self.startup_choices(cx)),
             "new-tab" => ("New tabs open to", self.new_tab_choices(cx)),
             "theme" => ("App theme", self.theme_choices(cx)),
+            "text-size" => ("Text size", self.text_size_choices(cx)),
             "hotkey" => ("Quickdraw shortcut", self.hotkey_choices(cx)),
             "web-fallback" => ("Fallback web search", self.web_fallback_choices(cx)),
             _ => return,
         };
         let position = self.settings_anchors.borrow().get(key).map(|b| b.bottom_left() + point(px(0.), px(4.))).unwrap_or_default();
         self.open_menu(label, position, items, window, cx);
+    }
+
+    fn text_size_choices(&self, cx: &App) -> Vec<MenuItem> {
+        let current = self.prefs(cx).text_size;
+        TextSize::ALL
+            .into_iter()
+            .map(|size| {
+                item(size.label(), move |this: &mut Explorer, _, cx| {
+                    this.update_prefs(cx, |p| p.text_size = size);
+                    this.announce(format!("Text size: {}", size.label()));
+                })
+                .checked(size == current)
+            })
+            .collect()
     }
 
     fn startup_choices(&self, cx: &App) -> Vec<MenuItem> {
