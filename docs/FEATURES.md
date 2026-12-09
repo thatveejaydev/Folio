@@ -60,11 +60,12 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 ## 🧭 Navigation
 
 - Tabs: Ctrl+T (opens the current folder, Home, This PC or a chosen folder — View menu), Ctrl+W / middle-click,
-  Ctrl+1…8 and Ctrl+9 (last), Ctrl+Tab, drag to reorder (an accent bar marks where the tab will land, a grey one where it would stay put, the same as when dropping it onto another window's tabs; or out of the window to move the tab into a new window), right-click for Duplicate (Ctrl+Shift+K) / Close
+  Ctrl+1…8 and Ctrl+9 (last), Ctrl+Tab (within the focused pane, see Panes), drag to reorder (an accent bar marks where the tab will land, a grey one where it would stay put, the same as when dropping it onto another window's tabs; or out of the window to move the tab into a new window), right-click for Duplicate (Ctrl+Shift+K) / Close
   others / Close tabs to the right. Ctrl+Shift+T reopens a closed tab with its history, filter, selection and
   scroll. Middle-click a folder (list, sidebar, breadcrumb) to open it in a background tab.
 - All tabs (folders, This PC, Recycle Bin, servers, searches), their order and the active tab are restored on the
   next start without probing network paths; a tab that can't load offers Try again / Go up / This PC / Close.
+  With several panes the arrangement is restored too (see Panes below).
 - Back / Forward / Up (Alt+arrows, mouse side buttons; Backspace = Back) restore selection and scroll; Up
   selects the folder you left. Right-click Back/Forward (or the ⌄ next to them) for the history list. The ›
   after each breadcrumb lists that folder's subfolders.
@@ -78,6 +79,52 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
   checks run in the background, so slow or dead network paths don't freeze the window.
 - Folders refresh automatically when files change on disk (created, deleted, renamed), keeping selection and
   scroll. F5 refreshes manually.
+
+## 🪟 Panes
+
+- A window shows up to four panes, side by side and / or stacked, each with its own tab strip, address row,
+  column headers, file list and status line. Each tab keeps its own location, Back / Forward history,
+  filter, selection, view and scroll in whichever pane it is; the panes never share them.
+- The focused pane receives actions from the keyboard, the sidebar, the command
+  bar and the Preview / Details pane. Shortcuts such as Ctrl+T act on it. Pressing anywhere in another pane
+  focuses that pane first, so a click, right-click, drag or Ctrl+wheel there acts on that pane. Only the focused
+  pane has the live address and filter boxes; the others show their path and filter text (click to edit there).
+- Layouts: **Single**, **Side by side** and **Four panes** (title bar buttons with several panes, the layout
+  button next to the tabs with one, the View menu, or a pane's ⋯ menu). Switching keeps every tab: the focused
+  pane comes first, panes beyond the new count hand their tabs to it, and new panes open a copy of the focused
+  pane's tab.
+- Splitters between panes drag to resize (each side keeps at least a quarter); Tab reaches a splitter, and the
+  arrow keys move it by 5%.
+- Maximize (the pane's ⤢ button, or Ctrl+Shift+M) shows one pane alone; the others keep their tabs and come back
+  with Restore (same button / keys), another layout, Ctrl+F6, or by switching to one of their tabs.
+- Drag a tab to rearrange: onto a pane's tab strip to insert it there (an accent bar marks the spot, grey where it
+  would stay put), onto the middle of another pane to add it there, or near one of a pane's four edges (within a
+  quarter of it) to split that pane and put the tab in a new pane on that side. While dragging, the half that
+  would split off (or the whole pane) is outlined with what will happen ("Move tab · Split right"); places that
+  can't take it say why (five panes; splitting a pane by its only tab). Hold Ctrl (pressing or releasing it
+  mid-drag updates the preview) to drop a copy with its own history, filter, selection and scroll instead; Esc
+  cancels the drag. Releasing outside the window still moves the tab to another Folio window or a new one; a tab
+  dropped on another window's pane strip (or title bar: its focused pane) joins that pane.
+- A pane closes when its last tab is closed or moved out; the window's last tab still closes the window.
+- A pane's ⋯ menu (Alt+Shift+M) and a tab's right-click menu have Split right / Split below (a copy of the tab
+  in a new pane), Move tab to pane N (by its title), Maximize / Restore and the layouts.
+- Keyboard: Ctrl+F6 / Ctrl+Shift+F6 focus the next / previous pane (and its file list); Ctrl+\\ splits right,
+  Ctrl+Shift+\\ splits below; Ctrl+Alt+PageDown / PageUp move the shown tab to the next / previous pane;
+  Ctrl+Shift+PageUp / PageDown move it left / right in its strip. Ctrl+Tab, Ctrl+1…9 and Close other tabs work
+  within the focused pane. Tab / Shift+Tab move through the focused pane's controls (plus the sidebar), and F6
+  keeps cycling address → filter → navigation pane → file list of the focused pane.
+- Files: drag items between panes to copy / move them with the usual engine (same rules, labels, progress,
+  collision prompts, undo and safety); every pane showing an affected folder refreshes live. What arrived is
+  selected only in the tab it was pasted or dropped into (its list or breadcrumbs, or that tab in a strip,
+  even one not shown; a sidebar drop counts as the focused tab), and only if that tab still
+  shows the destination when the operation ends. Other tabs on the same folder keep their own selection; the
+  same goes for Undo of a rename and for Recycle Bin restores. Cut / Copy / Paste work between panes the same
+  way. A click or check box acts only on the item it was drawn for, in that pane's tab: after a refresh it
+  follows the item, and if the item is gone (or the press didn't make that pane the focused one, e.g. with a
+  menu open) nothing happens; the same holds for presses on a pane's empty space (box selection, its menu).
+- The panes, their tabs, each pane's shown tab, the splitter positions and the focused pane are restored on the
+  next start. They're saved next to the flat tab list (pane by pane), so older versions still restore every tab
+  in one pane, and a saved arrangement that doesn't match the tabs (or can't be read) falls back to one pane.
 
 ## 🔎 Search
 
@@ -175,7 +222,9 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 ## 🖱️ Drag and drop
 
 - Drag items onto folders, tabs, breadcrumbs or sidebar places. A label shows "Move to …" / "Copy to …"
-  (same drive moves, other drives copy; Ctrl forces copy, Shift forces move).
+  (same drive moves, other drives copy; Ctrl forces copy, Shift forces move). While dragging items within
+  Folio, pressing or releasing Ctrl or Shift updates the label at once, without moving the pointer, and the
+  drop does exactly what the label showed when the button was released.
 - Drag files out of the window into Explorer, the desktop or other apps (native shell drag).
 - Drop files from Explorer or other apps onto Folio. These always copy, so the shell's "+ Copy" cursor
   badge, Folio's label and the result agree (use Cut/Paste to move from other apps).

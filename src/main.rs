@@ -12,6 +12,7 @@ mod instance;
 mod launcher;
 mod media;
 mod ops;
+mod panes;
 mod pdf;
 mod prefs;
 mod search;
@@ -244,10 +245,10 @@ pub fn show_collection(id: u64, tabs: bool, cx: &mut App) {
 }
 
 /// Opens a window with several tabs (restored session).
-pub fn open_window_tabs(locations: Vec<Location>, active: usize, cx: &mut App) {
+pub fn open_window_tabs(locations: Vec<Location>, active: usize, layout: Option<panes::SessionLayout>, cx: &mut App) {
     let options = window_options(cx);
     match gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| explorer::Explorer::with_tabs(locations, active, None, window, cx))
+        cx.new(|cx| explorer::Explorer::with_tabs(locations, active, layout, None, window, cx))
     }) {
         Ok((handle, entity)) => register_explorer(handle, &entity, cx),
         Err(e) => eprintln!("failed to open window: {e}"),
@@ -258,9 +259,9 @@ pub fn open_window_tabs(locations: Vec<Location>, active: usize, cx: &mut App) {
 /// otherwise the startup location.
 pub fn open_default_window(cx: &mut App) {
     let prefs = cx.global::<Prefs>();
-    let session = if explorer_windows(cx).is_empty() { prefs.session() } else { None };
+    let session = if explorer_windows(cx).is_empty() { prefs.session_with_layout() } else { None };
     match session {
-        Some((tabs, active)) => open_window_tabs(tabs, active, cx),
+        Some((tabs, active, layout)) => open_window_tabs(tabs, active, layout, cx),
         None => {
             let location = prefs.startup_location();
             open_window(location, None, cx)
@@ -531,7 +532,7 @@ fn main() {
         return;
     }
     let (location, select, explicit) = startup_target(&req, &prefs);
-    let session = if explicit { None } else { prefs.session() };
+    let session = if explicit { None } else { prefs.session_with_layout() };
     gpui_kit::application().with_assets(web::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         // GPUI hides the pointer on character keys by default, which made it vanish on Space (Peek).
@@ -562,7 +563,7 @@ fn main() {
         }
         if !background {
             match session {
-                Some((tabs, active)) => open_window_tabs(tabs, active, cx),
+                Some((tabs, active, layout)) => open_window_tabs(tabs, active, layout, cx),
                 None => open_window(location, select, cx),
             }
         }

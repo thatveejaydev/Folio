@@ -384,7 +384,8 @@ fn with_peek_border(inner: Size<Pixels>, viewport: Size<Pixels>) -> Size<Pixels>
 /// A tab being dragged to a new position.
 #[derive(Clone)]
 pub struct DraggedTab {
-    pub ix: usize,
+    /// The tab's id (indices shift as tabs close).
+    pub id: u64,
     pub title: String,
 }
 
@@ -509,7 +510,8 @@ impl Explorer {
         h_flex()
             .id(id.into())
             .focusable()
-            .tab_stop(enabled)
+            // Tab moves within the focused pane only (Ctrl+F6 switches panes).
+            .tab_stop(enabled && !self.drawing_unfocused)
             .role(Role::Button)
             .aria_label(SharedString::from(a11y.to_string()))
             .h(px(30.))
@@ -533,11 +535,14 @@ impl Explorer {
     }
 
     /// Makes an element accept dropped items (from Folio or other apps) into `dest`.
-    fn drop_target(&self, el: Stateful<Div>, dest: PathBuf, cx: &mut Context<Self>) -> Stateful<Div> {
-        self.drop_target_styled(el, dest, true, cx)
+    /// `receiver`: the tab the target belongs to, which selects what arrives if it shows
+    /// `dest` (captured now: drops on another pane fire outside `in_pane`); `None` (sidebar)
+    /// means the focused tab at the drop.
+    fn drop_target(&self, el: Stateful<Div>, dest: PathBuf, receiver: Option<u64>, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.drop_target_styled(el, dest, true, receiver, cx)
     }
 
-    fn drop_target_styled(&self, el: Stateful<Div>, dest: PathBuf, highlight: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn drop_target_styled(&self, el: Stateful<Div>, dest: PathBuf, highlight: bool, receiver: Option<u64>, cx: &mut Context<Self>) -> Stateful<Div> {
         let (drop_bg, ring) = (cx.theme().drop_target, cx.theme().ring);
         let (d1, d2, d3, d4) = (dest.clone(), dest.clone(), dest.clone(), dest);
         let el = if highlight {
@@ -558,25 +563,30 @@ impl Explorer {
                 this.hover_drop(&paths, &d2, ev.event.position, true);
             }
         }))
-        .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| this.drop_on(d.paths.borrow().to_vec(), d3.clone(), false, cx)))
-        .on_drop(cx.listener(move |this, p: &ExternalPaths, _, cx| this.drop_on(p.paths().to_vec(), d4.clone(), true, cx)))
+        .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| {
+            let tab = receiver.unwrap_or(this.tab().id);
+            this.drop_on(d.paths.borrow().to_vec(), d3.clone(), false, tab, cx)
+        }))
+        .on_drop(cx.listener(move |this, p: &ExternalPaths, _, cx| {
+            let tab = receiver.unwrap_or(this.tab().id);
+            this.drop_on(p.paths().to_vec(), d4.clone(), true, tab, cx)
+        }))
     }
 
     // ---- title bar & tabs -------------------------------------------------------------------
 
-    fn render_tabs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Pane `pane`'s tab strip: in the title bar when it's the only pane (`title_bar`), else
+    /// at the top of the pane with its maximize and ⋯ buttons.
+    fn render_tab_strip(&self, pane: u64, title_bar: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (active_bg, hover_bg, fg, muted, ring) =
             (theme.tab_active, theme.list_hover, theme.foreground, theme.muted_foreground, theme.ring);
-        let count = self.tabs.len();
-        let marker = self.tab_marker_at(cx);
-        // A tab drag of this window ended while the strip marked a spot: move the tab there.
-        // Checked here, after the drag is over, rather than on the release itself, so it works
-        // wherever the pointer was let go (over a tab, a gap, or just below the strip).
-        if !cx.has_active_drag() && self.tab_drop_pending() {
-            cx.defer_in(window, |this, _, cx| this.drop_tab_in_strip(cx));
-        }
+        let ixs = self.pane_tab_ixs(pane);
+        let shown = self.layout.pane(pane).map_or(0, |p| p.active);
+        let count = ixs.len();
+        let marker = self.tab_marker_at(pane, cx);
         let dragging = self.tab_drag.filter(|_| cx.has_active_drag());
+        let focused = pane == self.layout.focused;
 
         let strip = h_flex()
             .id("tab-strip")
@@ -589,29 +599,30 @@ impl Explorer {
             .flex_shrink(1.)
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
-                let is_active = ix == self.active;
+            .children(ixs.iter().enumerate().map(|(pos, &ix)| {
+                let tab = &self.tabs[ix];
+                let is_active = tab.id == shown;
                 let title = tab.location.title();
                 let full = match &tab.location {
                     Location::Dir(p) => p.display().to_string(),
                     Location::Search { root, query } => format!("Search for “{query}” in {}", root.display()),
                     other => other.title(),
                 };
-                let shortcut = if ix < 8 { format!(" (Ctrl+{})", ix + 1) } else { String::new() };
+                let shortcut = if pos < 8 { format!(" (Ctrl+{})", pos + 1) } else { String::new() };
                 let tab_icon: AnyElement = if tab.show_loading() {
                     icon("icons/loader-circle.svg").small().flex_shrink_0().into_any_element()
                 } else {
                     self.native(location_source(&tab.location), 16., location_fallback(&tab.location), muted)
                 };
-                let drag = DraggedTab { ix, title: title.clone() };
+                let drag = DraggedTab { id: tab.id, title: title.clone() };
                 let el = h_flex()
                     .id(("tab", ix))
                     .focusable()
-                    .tab_stop(true)
+                    .tab_stop(!self.drawing_unfocused)
                     .role(Role::Tab)
                     .aria_selected(is_active)
-                    .aria_label(SharedString::from(format!("{title}, tab {} of {count}", ix + 1)))
-                    .aria_position_in_set(ix + 1)
+                    .aria_label(SharedString::from(format!("{title}, tab {} of {count}", pos + 1)))
+                    .aria_position_in_set(pos + 1)
                     .aria_size_of_set(count)
                     .h(px(30.))
                     // Fixed width like Explorer; tabs shrink evenly only when the strip runs out
@@ -629,11 +640,11 @@ impl Explorer {
                     .border_r_1()
                     .border_color(transparent_black())
                     .focus_visible(move |s| s.border_color(ring))
-                    .text_color(if is_active { fg } else { muted })
+                    .text_color(if is_active && (focused || title_bar) { fg } else { muted })
                     .when(is_active, |d| d.bg(active_bg))
                     .when(!is_active, |d| d.hover(move |d| d.bg(hover_bg)))
                     // The tab being dragged is dimmed, so it's clear which one is moving.
-                    .when(dragging == Some(ix), |d| d.opacity(0.5))
+                    .when(dragging == Some(tab.id), |d| d.opacity(0.5))
                     .tooltip(tip(format!("{full}{shortcut}\nDrag to reorder or out to a new window · middle-click to close · right-click for more")))
                     // Stop the title bar from treating clicks on a tab as a window drag.
                     // Occlude the title bar's drag region below; otherwise Windows treats the
@@ -674,26 +685,36 @@ impl Explorer {
                     // when the drop goes at the end) for a tab being moved here or arriving from
                     // another window.
                     .relative()
-                    .when_some(marker.filter(|(at, _)| *at == ix), |d, (_, idle)| d.child(tab_drop_marker(false, idle, cx)))
-                    .when_some(marker.filter(|(at, _)| *at == count && ix + 1 == count), |d, (_, idle)| d.child(tab_drop_marker(true, idle, cx)));
+                    .when_some(marker.filter(|(at, _)| *at == pos), |d, (_, idle)| d.child(tab_drop_marker(false, idle, cx)))
+                    .when_some(marker.filter(|(at, _)| *at == count && pos + 1 == count), |d, (_, idle)| d.child(tab_drop_marker(true, idle, cx)));
                 let tab_el = match tab.location.dir() {
-                    Some(d) => self.drop_target(el, d.to_path_buf(), cx).into_any_element(),
+                    // A drop on a tab selects the arrivals in that tab (shown or not).
+                    Some(d) => self.drop_target(el, d.to_path_buf(), Some(tab.id), cx).into_any_element(),
                     None => el.into_any_element(),
                 };
                 tab_el
             }));
 
-        h_flex()
-            .relative()
-            .h_full()
-            // The title bar's container doesn't shrink below its content's min width, so a zero
-            // preferred width keeps the tabs from pushing it out of the window; flex_1 then
-            // grows this to the space actually available, and the tabs shrink to fit.
-            .w_0()
-            .flex_1()
+        let geom = self.pane_geom.clone();
+        let strip = div().relative().flex_shrink(1.).min_w_0().h_full().flex().items_end().child(strip).child(
+            canvas(move |b, _, _| geom.borrow_mut().entry(pane).or_default().strip = b, |_, _, _, _| {}).absolute().size_full(),
+        );
+        let bar = if title_bar {
+            h_flex()
+                .id(("pane-strip", pane as usize))
+                // The title bar's container doesn't shrink below its content's min width, so a zero
+                // preferred width keeps the tabs from pushing it out of the window; flex_1 then
+                // grows this to the space actually available, and the tabs shrink to fit.
+                .w_0()
+                .flex_1()
+                // Keep a strip of bare title bar before the window controls to grab and drag.
+                .pr(px(48.))
+                .h_full()
+        } else {
+            h_flex().id(("pane-strip", pane as usize)).w_full().flex_shrink_0().h(px(36.)).pt(px(4.)).px_1().bg(cx.theme().title_bar)
+        };
+        bar.relative()
             .min_w_0()
-            // Keep a strip of bare title bar before the window controls to grab and drag.
-            .pr(px(48.))
             .items_end()
             .gap_1()
             .child(strip)
@@ -716,23 +737,66 @@ impl Explorer {
                 .mb(px(1.))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
             )
+            .when(title_bar, |d| d.child(self.layout_button(cx)))
+            .when(!title_bar, |d| {
+                let maximized = self.layout.maximized == Some(pane);
+                d.child(div().flex_1())
+                    .child(
+                        self.button(
+                            "pane-max",
+                            Some(if maximized { "icons/minimize-2.svg" } else { "icons/maximize-2.svg" }),
+                            None,
+                            if maximized { "Restore panes (Ctrl+Shift+M)" } else { "Maximize pane (Ctrl+Shift+M)" },
+                            true,
+                            cx,
+                            move |this, _, w, cx| this.toggle_maximize(pane, w, cx),
+                        )
+                        .mb(px(1.)),
+                    )
+                    .child(
+                        self.button("pane-menu", Some("icons/ellipsis.svg"), None, "Pane options (Alt+Shift+M)", true, cx, move |this, ev, w, cx| {
+                            let items = this.pane_menu(pane);
+                            this.open_menu("Pane", ev.position(), items, w, cx);
+                        })
+                        .mb(px(1.)),
+                    )
+            })
             // Windows hit-tests the top ~8px of a restored window as the resize edge, which
             // overlaps the tabs. A press there starts the OS resize loop, which swallows the
             // release, so the tab under it would pick up the press and start a drag on the next
             // mouse move. An empty occluding strip keeps those presses away from the tabs.
-            .when(!window.is_maximized(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(9.)).occlude()))
+            .when(title_bar && !window.is_maximized(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(9.)).occlude()))
+    }
+
+    /// The title bar's pane layout button (Single / Side by side / Four panes).
+    fn layout_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let icon_path = match self.layout.count() {
+            1 => "icons/square.svg",
+            2 => "icons/columns-2.svg",
+            _ => "icons/grid-2x2.svg",
+        };
+        self.button("pane-layout", Some(icon_path), None, "Pane layout", true, cx, |this, ev, w, cx| {
+            let items = this.layout_items();
+            this.open_menu("Pane layout", ev.position(), items, w, cx);
+        })
+        .occlude()
+        .mb(px(1.))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
     }
 
     // ---- toolbar ------------------------------------------------------------------------------
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Only the focused pane has the live address / filter boxes; others show their text.
+        let live = !self.drawing_unfocused;
+        let editing_path = self.editing_path && live;
         let tab = self.tab();
         let (can_back, can_fwd, can_up) = (!tab.back.is_empty(), !tab.forward.is_empty(), tab.location.parent().is_some());
         let theme = cx.theme();
         let (border, muted, hover, input_bg, popover, active) =
             (theme.border, theme.muted_foreground, theme.list_hover, theme.secondary, theme.popover, theme.list_active);
 
-        let address: AnyElement = if self.editing_path {
+        let address: AnyElement = if editing_path {
             div().key_context("PathBar").flex_1().child(Input::new(&self.path_input).appearance(false)).into_any_element()
         } else {
             // No "This PC" root: the path starts at the drive (or share), like the location icon shows.
@@ -778,7 +842,7 @@ impl Explorer {
                 let crumb = div()
                     .id(("crumb", ix))
                     .focusable()
-                    .tab_stop(true)
+                    .tab_stop(!self.drawing_unfocused)
                     .role(Role::Link)
                     .aria_label(SharedString::from(label.clone()))
                     .px_1p5()
@@ -809,7 +873,7 @@ impl Explorer {
                     )
                     .child(label.clone());
                 let crumb = match loc.dir() {
-                    Some(d) => self.drop_target(crumb, d.to_path_buf(), cx),
+                    Some(d) => self.drop_target(crumb, d.to_path_buf(), Some(self.tab().id), cx),
                     None => crumb,
                 };
                 row = row.child(crumb);
@@ -823,7 +887,7 @@ impl Explorer {
                         div()
                             .id(("crumb-children", ix))
                             .focusable()
-                            .tab_stop(true)
+                            .tab_stop(!self.drawing_unfocused)
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!("Folders in {label}")))
                             .flex_shrink_0()
@@ -861,7 +925,7 @@ impl Explorer {
                 .into_any_element()
         };
 
-        let completions = (self.editing_path && !self.completions.is_empty()).then(|| {
+        let completions = (editing_path && !self.completions.is_empty()).then(|| {
             let highlighted = self.completion_ix;
             deferred(
                 v_flex()
@@ -956,7 +1020,7 @@ impl Explorer {
             .child({
                 // One box for both the path and search: the search button (or Ctrl+F) swaps the
                 // breadcrumbs for the search field; the path button (or a click) types a path.
-                let searching = !self.editing_path && (self.search_open || filtering);
+                let searching = !editing_path && ((self.search_open && live) || filtering);
                 let accent = cx.theme().primary;
                 let lead: AnyElement = if searching {
                     icon(if in_search { "icons/list-filter.svg" } else { "icons/search.svg" }).small().text_color(muted).flex_shrink_0().into_any_element()
@@ -979,7 +1043,17 @@ impl Explorer {
                         .child(self.native(location_source(&tab.location), 16., location_fallback(&tab.location), muted))
                         .into_any_element()
                 };
-                let body: AnyElement = if searching {
+                let body: AnyElement = if searching && !live {
+                    div()
+                        .id("filter-text")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .cursor_text()
+                        .child(tab.filter.clone())
+                        .on_click(cx.listener(|this, _, w, cx| this.focus_filter(&FocusFilter, w, cx)))
+                        .into_any_element()
+                } else if searching {
                     h_flex()
                         .key_context("FilterBox")
                         .flex_1()
@@ -1520,7 +1594,7 @@ impl Explorer {
                 }
             }
             let row = match t.location.dir() {
-                Some(d) if !t.file && drive.as_ref().is_none_or(|d| d.connected) => self.drop_target(row, d.to_path_buf(), cx),
+                Some(d) if !t.file && drive.as_ref().is_none_or(|d| d.connected) => self.drop_target(row, d.to_path_buf(), None, cx),
                 _ => row,
             };
             let mut item = v_flex().child(row);
@@ -1769,6 +1843,7 @@ impl Explorer {
         let arrow = if asc { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
         let in_bin = t.location == Location::RecycleBin;
         let all_selected = !t.entries.is_empty() && t.selected.len() == t.entries.len();
+        let tab = t.id;
 
         let column = |id: &'static str, label: &'static str, key: SortKey, resize: Option<ResizeTarget>, cx: &mut Context<Self>| {
             let state = if sort == key { if asc { ", sorted ascending" } else { ", sorted descending" } } else { "" };
@@ -1776,7 +1851,7 @@ impl Explorer {
                 .id(id)
                 .relative()
                 .focusable()
-                .tab_stop(true)
+                .tab_stop(!self.drawing_unfocused)
                 .role(Role::ColumnHeader)
                 .aria_label(SharedString::from(format!("{label}{state}. Activate to sort; right-click to choose columns.")))
                 .h_full()
@@ -1846,7 +1921,7 @@ impl Explorer {
                     this.open_menu("Columns", ev.position, items, window, cx);
                 }),
             )
-            .when(cols.checkbox, |d| d.child(self.checkbox("check-all", all_selected, "Select all".into(), cx, |this, _, cx| this.toggle_all(cx))))
+            .when(cols.checkbox, |d| d.child(self.checkbox("check-all", all_selected, "Select all".into(), cx, move |this, _, cx| this.toggle_all(tab, cx))))
             .child(column("col-name", "Name", SortKey::Name, Some(ResizeTarget::Name), cx).w(px(cols.name)).flex_shrink_0().pl(px(26.)))
             .when_some(cols.folder, |d, w| {
                 d.child(column("col-folder", if in_bin { "Original location" } else { "Folder" }, SortKey::Folder, Some(ResizeTarget::Folder), cx).w(px(w)).flex_shrink_0())
@@ -1875,9 +1950,11 @@ impl Explorer {
     fn item_events(&self, el: Stateful<Div>, ix: usize, entry: &Entry, cx: &mut Context<Self>) -> Stateful<Div> {
         let folder = entry.is_dir && (entry.is_real() || entry.drive.as_ref().is_some_and(|d| d.connected) || entry.kind == "Network share");
         let path = entry.path.clone();
+        // The tab and item as drawn: the click may come after a refresh or from another pane.
+        let (tab, item) = (self.tab().id, entry.path.clone());
         el.on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             cx.stop_propagation();
-            this.click_row(ix, ev, window, cx);
+            this.click_row(tab, ix, &item, ev, window, cx);
         }))
         .when(folder, |d| {
             d.on_mouse_down(
@@ -1888,6 +1965,12 @@ impl Explorer {
                 }),
             )
         })
+    }
+
+    /// A check box's toggle for item `ix` (`entry`) of the tab being drawn.
+    fn toggle_item_handler(&self, ix: usize, entry: &Entry) -> impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static {
+        let (tab, path) = (self.tab().id, entry.path.clone());
+        move |this, w, cx| this.toggle_item(tab, ix, &path, w, cx)
     }
 
     /// Makes an item draggable: a whole Details row, a List line's icon + name, or an icon cell.
@@ -1983,7 +2066,7 @@ impl Explorer {
         let entry = t.entries[ix].clone();
         let selected = t.selected.contains(&entry.path);
         let is_cursor = self.list_focus_visible.get() && t.cursor.as_ref() == Some(&entry.path);
-        let renaming = self.renaming.as_ref().is_some_and(|r| r.path == entry.path);
+        let renaming = !self.drawing_unfocused && self.renaming.as_ref().is_some_and(|r| r.path == entry.path);
         let dimmed = entry.hidden || self.cut_paths.contains(&entry.path) || entry.drive.as_ref().is_some_and(|d| !d.connected);
         let _ = cx;
         (entry, selected, is_cursor, renaming, dimmed)
@@ -2032,7 +2115,7 @@ impl Explorer {
                     .group_drag_over::<ExternalPaths>(ROW_GROUP, move |s| s.bg(drop_bg).border_color(ring))
             })
             .when(cols.checkbox, |d| {
-                d.child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx)))
+                d.child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, self.toggle_item_handler(ix, &entry)))
             })
             .child(h_flex().w(px(cols.name)).flex_shrink_0().min_w_0().px_2().when(dimmed, |d| d.opacity(0.55)).child(name_cell).child(div().flex_1()))
             .when_some(cols.folder, |d, w| {
@@ -2058,7 +2141,7 @@ impl Explorer {
             .items_center()
             .child(content);
         self.item_events(row, ix, &entry, cx)
-            .when(accepts_drop, |d| self.drop_target_styled(d, entry.path.clone(), false, cx))
+            .when(accepts_drop, |d| self.drop_target_styled(d, entry.path.clone(), false, Some(self.tab().id), cx))
     }
 
     fn list_line(&mut self, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2097,12 +2180,12 @@ impl Explorer {
             .h(px(24.))
             .px_2()
             .text_size(explorer_text_size(cx))
-            .when(checkbox, |d| d.child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))
+            .when(checkbox, |d| d.child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, self.toggle_item_handler(ix, &entry))))
             .child(name)
             .child(div().flex_1());
         row = self.item_events(row, ix, &entry, cx);
         if entry.is_dir && !selected && entry.drive.as_ref().is_none_or(|d| d.connected) && entry.original.is_none() {
-            row = self.drop_target(row, entry.path.clone(), cx);
+            row = self.drop_target(row, entry.path.clone(), Some(self.tab().id), cx);
         }
         row
     }
@@ -2154,11 +2237,11 @@ impl Explorer {
             .text_size(explorer_text_size(cx))
             .child(inner)
             .when(checkbox, |d| {
-                d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))
+                d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, self.toggle_item_handler(ix, &entry))))
             });
         cell = self.item_events(cell, ix, &entry, cx);
         if entry.is_dir && !selected && entry.drive.as_ref().is_none_or(|d| d.connected) && entry.original.is_none() {
-            cell = self.drop_target(cell, entry.path.clone(), cx);
+            cell = self.drop_target(cell, entry.path.clone(), Some(self.tab().id), cx);
         }
         cell
     }
@@ -2216,11 +2299,11 @@ impl Explorer {
             .text_size(explorer_text_size(cx))
             .child(inner)
             .when(checkbox, |d| {
-                d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, move |this, w, cx| this.toggle_item(ix, w, cx))))
+                d.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(("check", ix), selected, format!("Select {}", entry.name), cx, self.toggle_item_handler(ix, &entry))))
             });
         cell = self.item_events(cell, ix, &entry, cx);
         if entry.is_dir && !selected && entry.drive.as_ref().is_none_or(|d| d.connected) {
-            cell = self.drop_target(cell, entry.path.clone(), cx);
+            cell = self.drop_target(cell, entry.path.clone(), Some(self.tab().id), cx);
         }
         cell
     }
@@ -2256,9 +2339,11 @@ impl Explorer {
     fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, danger, sel_bg, primary) = (theme.muted_foreground, theme.danger, theme.list_active, theme.primary);
-        self.list_focus_visible.set(window.last_input_was_keyboard() && self.list_focus.contains_focused(window, cx));
+        let live = !self.drawing_unfocused;
+        self.list_focus_visible.set(live && window.last_input_was_keyboard() && self.list_focus.contains_focused(window, cx));
         let grid = self.grid();
         let ai = self.active;
+        let pane = self.layout.pane_of(self.tabs[ai].id).unwrap_or(self.layout.focused);
         self.tabs[ai].cols = grid.cols;
         // Where the name column ends in Details (box selection starts past the name text).
         let cols = self.columns(cx);
@@ -2301,13 +2386,14 @@ impl Explorer {
         } else {
             let scroll = tab.scroll.clone();
             let rows = grid.rows(count);
-            let marquee = self.marquee.as_ref().filter(|m| m.active).map(|m| m.rect());
+            let marquee = self.marquee.as_ref().filter(|m| m.active && live).map(|m| m.rect());
             let offset_y = tab.scroll_offset().y;
             div()
                 .relative()
                 .size_full()
                 .child(
-                    uniform_list("files", rows, cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)))
+                    // Rows are drawn after `render` returns, so they switch to their pane again.
+                    uniform_list("files", rows, cx.processor(move |this, range, window, cx| this.in_pane(pane, |this| this.render_rows(range, window, cx))))
                         .size_full()
                         .px(px(PAD_X))
                         .py(px(PAD_Y))
@@ -2331,21 +2417,27 @@ impl Explorer {
         };
 
         let weak = cx.entity().downgrade();
+        // This pane's tab: a press here acts only once it's the focused one (the press focuses
+        // the pane first, except with a menu or dialog open), never on another pane's tab.
+        let list_tab = self.tab().id;
         let list = div()
             .id("file-list")
-            .key_context(LIST_CONTEXT)
-            .track_focus(&self.list_focus)
+            .when(live, |d| d.key_context(LIST_CONTEXT).track_focus(&self.list_focus))
             .role(Role::ListBox)
             .aria_label(SharedString::from(label))
             .relative()
             .flex_1()
             .min_h_0()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.type_to_select(ev, window, cx)))
-            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| this.click_background(ev, window, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if this.tab().id == list_tab {
+                    this.click_background(ev, window, cx)
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    if this.marquee_allowed() && this.renaming.is_none() {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if this.tab().id == list_tab && this.marquee_allowed() && this.renaming.is_none() {
                         window.focus(&this.list_focus, cx);
                         this.begin_marquee(ev.position, ev.modifiers.control || ev.modifiers.shift);
                     }
@@ -2363,7 +2455,10 @@ impl Explorer {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_marquee(cx)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if this.tab().id != list_tab {
+                        return;
+                    }
                     window.focus(&this.list_focus, cx);
                     this.context_click(ev.position, ev.modifiers.control, ev.modifiers.shift, window, cx);
                 }),
@@ -2374,10 +2469,14 @@ impl Explorer {
                     move |bounds, _, window, _| {
                         // Ctrl+wheel changes the view; it's taken before the list scrolls.
                         let weak = weak.clone();
-                        window.on_mouse_event(move |ev: &ScrollEvent, phase, _window, cx| {
+                        window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture && ev.modifiers.control && !ev.modifiers.shift && bounds.contains(&ev.position) {
                                 let delta = ev.delta;
-                                let _ = weak.update(cx, |this, cx| this.ctrl_wheel(delta, cx));
+                                let _ = weak.update(cx, |this, cx| {
+                                    // Over another pane: it changes that pane's view.
+                                    this.focus_pane(pane, window, cx);
+                                    this.ctrl_wheel(delta, cx)
+                                });
                                 cx.stop_propagation();
                             }
                         });
@@ -2388,7 +2487,10 @@ impl Explorer {
             )
             .child(body);
         match dir {
-            Some(d) => self.drop_target_styled(list, d, false, cx),
+            Some(d) => {
+                let tab = self.tab().id;
+                self.drop_target_styled(list, d, false, Some(tab), cx)
+            }
             None => list,
         }
     }
@@ -2444,7 +2546,7 @@ impl Explorer {
         }))
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status(&self, announcer: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab();
         let theme = cx.theme();
         let n = tab.entries.len();
@@ -2470,10 +2572,10 @@ impl Explorer {
             .text_color(theme.muted_foreground)
             .border_t_1()
             .border_color(theme.border)
-            .child(div().flex_shrink_0().child(text))
+            .child(div().flex_shrink_0().min_w_0().truncate().child(text))
             // Screen-reader only: kept in the accessibility tree but not drawn.
-            .child(LiveRegion::new("announcer", self.announcement.clone()).flex_1().min_w_0().truncate()
-                .text_color(theme.muted_foreground.opacity(0.)))
+            .when(announcer, |d| d.child(LiveRegion::new("announcer", self.announcement.clone()).flex_1().min_w_0().truncate()
+                .text_color(theme.muted_foreground.opacity(0.))))
     }
 
     // ---- preview & details panes ---------------------------------------------------------------
@@ -4312,6 +4414,303 @@ impl Render for PeekWindow {
     }
 }
 
+// ---- pane workspace ------------------------------------------------------------------------
+
+impl Explorer {
+    /// One pane: the window as it always was (tabs in the title bar, one toolbar).
+    fn render_single(&mut self, root: Stateful<Div>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pane = self.layout.focused;
+        let is_settings = self.tab().location == Location::Settings;
+        let header = (!is_settings && !self.grid().tiles && self.tab().mode == ViewMode::Details).then(|| self.render_header(cx).into_any_element());
+        let side = if is_settings { None } else { self.render_side_pane(cx) };
+        let main = if is_settings {
+            self.render_settings(window, cx).into_any_element()
+        } else {
+            self.render_list(window, cx).into_any_element()
+        };
+        let geom = self.pane_geom.clone();
+        // No title bar bottom border: it would draw a line between the active tab and the toolbar.
+        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tab_strip(pane, true, window, cx)))
+            .child(self.render_toolbar(cx))
+            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
+            .when(!is_settings, |d| d.child(self.render_banners(cx)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(window, cx))
+                    .child(
+                        v_flex()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(canvas(move |b, _, _| geom.borrow_mut().entry(pane).or_default().body = b, |_, _, _, _| {}).absolute().size_full())
+                            .children(header)
+                            .child(main)
+                            .child(self.render_ops(cx))
+                            .child(self.render_status(true, cx))
+                            .children(self.dock_overlay(pane, cx)),
+                    )
+                    .children(side),
+            )
+    }
+
+    /// Two or more panes: each with its own tabs, address row, files and status, side by side
+    /// or stacked, sharing the title bar, command bar, sidebar and preview / details pane.
+    fn render_workspace(&mut self, root: Stateful<Div>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let is_settings = self.tab().location == Location::Settings;
+        let side = if is_settings { None } else { self.render_side_pane(cx) };
+        let tree = self.layout.visible_root();
+        let body = self.render_node(&tree, window, cx);
+        let muted = cx.theme().muted_foreground;
+        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_workspace_bar(window, cx)))
+            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(window, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
+                            .child(self.render_ops(cx))
+                            // Screen-reader only (each pane's status line has its own counts): drawn
+                            // like the one-pane status bar's, with transparent text, in one fixed place.
+                            .child(
+                                h_flex()
+                                    .h(px(20.))
+                                    .px_4()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .child(LiveRegion::new("announcer", self.announcement.clone()).flex_1().min_w_0().truncate().text_color(muted.opacity(0.))),
+                            ),
+                    )
+                    .children(side),
+            )
+    }
+
+    /// The title bar with several panes: the window's name and the layout presets.
+    fn render_workspace_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, active, fg) = (theme.muted_foreground, theme.list_active, theme.foreground);
+        let count = self.layout.count();
+        let preset = |this: &Self, n: usize, icon_path: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            this.button(("layout", n), Some(icon_path), Some(label), &format!("{label} layout"), true, cx, move |this, _, w, cx| this.apply_preset(n, w, cx))
+                .occlude()
+                .text_xs()
+                .text_color(if count == n { fg } else { muted })
+                .when(count == n, |d| d.bg(active))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        };
+        h_flex()
+            .relative()
+            .w_0()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .pr(px(48.))
+            .gap_1()
+            .items_center()
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted).child(format!("{} — {count} panes", self.tab().location.title())))
+            .child(preset(self, 1, "icons/square.svg", "Single", cx))
+            .child(preset(self, 2, "icons/columns-2.svg", "Side by side", cx))
+            .child(preset(self, 4, "icons/grid-2x2.svg", "Four panes", cx))
+            .when(!window.is_maximized(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(9.)).occlude()))
+    }
+
+    fn render_node(&mut self, node: &crate::panes::Node, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::panes::{Axis, Node};
+        match node {
+            Node::Leaf(p) => self.render_pane(*p, window, cx),
+            Node::Split { id, axis, ratio, a, b } => {
+                let (sid, row, ratio) = (*id, *axis == Axis::Row, *ratio);
+                let first = self.render_node(a, window, cx);
+                let second = self.render_node(b, window, cx);
+                let theme = cx.theme();
+                let (border, accent) = (theme.border, accent_color(cx));
+                let geom = self.split_geom.clone();
+                let splitter = div()
+                    .id(("splitter", sid as usize))
+                    .role(Role::Splitter)
+                    .aria_label(if row { "Resize panes left and right. Left / Right arrow keys move it." } else { "Resize panes up and down. Up / Down arrow keys move it." })
+                    .aria_numeric_value((ratio * 100.).round() as f64)
+                    .focusable()
+                    .tab_stop(true)
+                    .flex_shrink_0()
+                    .when(row, |d| d.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight))
+                    .when(!row, |d| d.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown))
+                    .bg(border.opacity(0.5))
+                    .hover(move |d| d.bg(accent.opacity(0.6)))
+                    .focus_visible(move |d| d.bg(accent))
+                    .when(self.split_drag == Some(sid), |d| d.bg(accent.opacity(0.6)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.split_drag = Some(sid);
+                            cx.notify();
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let delta = match (ev.keystroke.key.as_str(), row) {
+                            ("left", true) | ("up", false) => -0.05,
+                            ("right", true) | ("down", false) => 0.05,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        this.nudge_split(sid, delta, cx);
+                    }));
+                let side = |d: Div| d.flex().min_w_0().min_h_0().overflow_hidden();
+                let first = side(div())
+                    .flex_shrink_0()
+                    .when(row, |d| d.h_full().w(relative(ratio)))
+                    .when(!row, |d| d.w_full().h(relative(ratio)))
+                    .child(first);
+                let second = side(div()).flex_1().when(row, |d| d.h_full()).when(!row, |d| d.w_full()).child(second);
+                if row { h_flex() } else { v_flex() }
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(canvas(move |b, _, _| { geom.borrow_mut().insert(sid, b); }, |_, _, _, _| {}).absolute().size_full())
+                    .child(first)
+                    .child(splitter)
+                    .child(second)
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// One pane of several, drawn as if it were focused (`in_pane`), but without the live
+    /// inputs, focus ring, rename box or marquee unless it is.
+    fn render_pane(&mut self, pane: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let focused = pane == self.layout.focused;
+        let muted = cx.theme().muted_foreground;
+        let focused_settings = self.tab().location == Location::Settings;
+        let weak = cx.entity().downgrade();
+        let body_geom = self.pane_geom.clone();
+        let number = self.layout.number(pane);
+        self.in_pane(pane, |this| {
+            let (is_settings, details) = (this.tab().location == Location::Settings, this.tab().mode == ViewMode::Details);
+            let title = this.tab().location.title();
+            // Settings has one set of inputs: a second Settings tab shows where it's open.
+            let settings_elsewhere = is_settings && !focused && focused_settings;
+            let header = (!is_settings && !this.grid().tiles && details).then(|| this.render_header(cx).into_any_element());
+            let main = if settings_elsewhere {
+                div().p_6().text_sm().text_color(muted).child("Settings is open in the focused pane. Click here to show it in this one.").into_any_element()
+            } else if is_settings {
+                this.render_settings(window, cx).into_any_element()
+            } else {
+                this.render_list(window, cx).into_any_element()
+            };
+            v_flex()
+                .id(("pane", pane as usize))
+                .role(Role::Region)
+                .aria_label(SharedString::from(format!("Pane {number}: {title}{}", if focused { ", focused" } else { "" })))
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                // A press anywhere in the pane focuses it before the press is handled, so the
+                // tab, row or button pressed acts on this pane. (On the window, in the capture
+                // phase: tabs and rows occlude the pane's own hitbox.)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |b, _, window, _| {
+                            let weak = weak.clone();
+                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture && b.contains(&ev.position) {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if this.menu.is_none() && this.modal.is_none() {
+                                            this.focus_pane(pane, window, cx)
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(this.render_tab_strip(pane, false, window, cx))
+                .child(
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(canvas(move |b, _, _| body_geom.borrow_mut().entry(pane).or_default().body = b, |_, _, _, _| {}).absolute().size_full())
+                        .child(this.render_toolbar(cx))
+                        .when(!is_settings, |d| d.child(this.render_banners(cx)))
+                        .children(header)
+                        .child(main)
+                        .child(this.render_status(false, cx))
+                        .children(this.dock_overlay(pane, cx)),
+                )
+                .into_any_element()
+        })
+    }
+
+    /// The live preview of where a dragged tab would go on pane `pane`: the half it would
+    /// split off, the whole pane (added as a tab), or why it can't go there.
+    fn dock_overlay(&self, pane: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::panes::Zone;
+        let hint = self.dock_hint.as_ref().filter(|h| h.pane == pane && cx.has_active_drag())?;
+        if hint.noop || (matches!(hint.zone, Zone::Strip(_)) && hint.blocked.is_none()) {
+            return None;
+        }
+        let theme = cx.theme();
+        let (popover, fg, danger) = (theme.popover, theme.foreground, theme.danger);
+        let color = if hint.blocked.is_some() { danger } else { accent_color(cx) };
+        let (x, y, w, h) = match (hint.blocked, hint.zone) {
+            (Some(_), _) | (None, Zone::Center) | (None, Zone::Strip(_)) => (0., 0., 1., 1.),
+            (None, Zone::Left) => (0., 0., 0.5, 1.),
+            (None, Zone::Right) => (0.5, 0., 0.5, 1.),
+            (None, Zone::Top) => (0., 0., 1., 0.5),
+            (None, Zone::Bottom) => (0., 0.5, 1., 0.5),
+        };
+        Some(
+            div()
+                .absolute()
+                .left(relative(x))
+                .top(relative(y))
+                .w(relative(w))
+                .h(relative(h))
+                .p_1()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_md()
+                        .border_2()
+                        .border_color(color)
+                        .bg(color.opacity(if hint.blocked.is_some() { 0.08 } else { 0.18 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_xs()
+                                .bg(popover)
+                                .border_1()
+                                .border_color(color)
+                                .text_color(fg)
+                                .child(hint.label()),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -4434,6 +4833,33 @@ impl Render for Explorer {
             .on_action(cx.listener(Self::view_small))
             .on_action(cx.listener(Self::view_medium))
             .on_action(cx.listener(Self::view_large))
+            .on_action(cx.listener(Self::next_split_pane))
+            .on_action(cx.listener(Self::prev_split_pane))
+            .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(Self::split_down))
+            .on_action(cx.listener(Self::toggle_maximize_pane))
+            .on_action(cx.listener(Self::move_tab_to_next_pane))
+            .on_action(cx.listener(Self::move_tab_to_prev_pane))
+            .on_action(cx.listener(Self::move_tab_left))
+            .on_action(cx.listener(Self::move_tab_right))
+            .on_action(cx.listener(Self::layout_single))
+            .on_action(cx.listener(Self::layout_side_by_side))
+            .on_action(cx.listener(Self::layout_four_panes))
+            .on_action(cx.listener(Self::pane_menu_key))
+            // Ctrl / Shift pressed or released mid drag (tab or files) updates the preview at once.
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| this.modifiers_changed(ev.modifiers.control, cx)))
+            // Escape cancels a tab drag (nothing moves).
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.tab_drag.is_some() && cx.has_active_drag() {
+                    this.update_tab_drop_hint(None, window, cx);
+                    this.update_dock_hint(None, false, cx);
+                    this.tab_drag = None;
+                    cx.stop_active_drag(window);
+                    cx.stop_propagation();
+                    this.announce("Tab drag cancelled");
+                    cx.notify();
+                }
+            }))
             // Mouse side buttons (XButton1/2), like Explorer. Registered on the window in the capture
             // phase: a root `on_mouse_down` needs the root hitbox to be hovered, which it isn't over
             // occluding children (tabs, panes, lists), so the buttons only worked in a few spots.
@@ -4447,9 +4873,19 @@ impl Render for Explorer {
                         }
                         let MouseButton::Navigate(dir) = ev.button else { return };
                         cx.stop_propagation();
-                        let _ = weak.update(cx, |this, cx| match dir {
-                            NavigationDirection::Back => this.go_back(&Back, window, cx),
-                            NavigationDirection::Forward => this.go_forward(&Forward, window, cx),
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.menu.is_none() && this.modal.is_none() && this.layout.count() > 1 {
+                                let pane = this.layout.leaves().into_iter().filter(|id| this.layout.is_visible(*id)).find(|id| {
+                                    this.pane_geom.borrow().get(id).is_some_and(|g| g.strip.contains(&ev.position) || g.body.contains(&ev.position))
+                                });
+                                if let Some(id) = pane {
+                                    this.focus_pane(id, window, cx);
+                                }
+                            }
+                            match dir {
+                                NavigationDirection::Back => this.go_back(&Back, window, cx),
+                                NavigationDirection::Forward => this.go_forward(&Forward, window, cx),
+                            }
                         });
                     });
                 })
@@ -4458,6 +4894,21 @@ impl Render for Explorer {
             })
             // Column / sidebar resizing.
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(split) = this.split_drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let b = this.split_geom.borrow().get(&split).copied();
+                        let axis = this.split_axis(split);
+                        if let (Some(b), Some(axis)) = (b, axis) {
+                            let r = match axis {
+                                crate::panes::Axis::Row => f32::from(ev.position.x - b.origin.x) / f32::from(b.size.width).max(1.),
+                                crate::panes::Axis::Column => f32::from(ev.position.y - b.origin.y) / f32::from(b.size.height).max(1.),
+                            };
+                            this.resize_split(split, r, cx);
+                        }
+                    } else {
+                        this.end_split_drag(cx);
+                    }
+                }
                 if this.resizing.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         this.drag_resize(ev.position.x, cx);
@@ -4466,7 +4917,10 @@ impl Render for Explorer {
                     }
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.end_resize(cx);
+                this.end_split_drag(cx);
+            }))
             // Drag: commit the drop hint and hand off to the shell when leaving the window.
             .on_drag_move::<DraggedItems>(cx.listener(|this, ev: &DragMoveEvent<DraggedItems>, window, cx| {
                 this.commit_drop_hint(cx);
@@ -4486,15 +4940,15 @@ impl Render for Explorer {
             .on_drag_move::<DraggedCollection>(cx.listener(|this, _: &DragMoveEvent<DraggedCollection>, _, cx| this.collection_drag_moved(cx)))
             .on_drag_move::<DraggedPin>(cx.listener(|this, _: &DragMoveEvent<DraggedPin>, _, cx| this.pin_drag_moved(cx)))
             .on_drag_move::<DraggedTab>(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, window, cx| {
-                let ix = ev.drag(cx).ix;
-                if this.tab_drag.replace(ix) != Some(ix) {
+                let id = ev.drag(cx).id;
+                if this.tab_drag.replace(id) != Some(id) {
                     cx.notify(); // dim the dragged tab
                 }
                 let p = ev.event.position;
                 let size = window.viewport_size();
                 let outside = p.x < px(0.) || p.y < px(0.) || p.x > size.width || p.y > size.height;
                 this.update_tab_drop_hint(outside.then_some(p), window, cx);
-                this.update_tab_reorder_hint((!outside).then_some(p), cx);
+                this.update_dock_hint((!outside).then_some(p), ev.event.modifiers.control, cx);
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
@@ -4507,45 +4961,28 @@ impl Render for Explorer {
                     // (they occlude the root), and the tab must stay known for the strip drop.
                     if outside
                         && cx.has_active_drag()
-                        && let Some(ix) = this.tab_drag.take()
+                        && let Some(id) = this.tab_drag.take()
                     {
-                        this.tear_off_tab(ix, p, window, cx);
+                        this.dock_hint = None;
+                        this.tear_off_tab(id, p, window, cx);
                     }
                 }),
             )
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.commit_drop_hint(cx)))
             .on_drag_move::<DraggedFolder>(cx.listener(|this, _: &DragMoveEvent<DraggedFolder>, _, cx| this.commit_drop_hint(cx)));
 
-        let is_settings = self.tab().location == Location::Settings;
-        let header = (!is_settings && !self.grid().tiles && self.tab().mode == ViewMode::Details).then(|| self.render_header(cx).into_any_element());
-        let side = if is_settings { None } else { self.render_side_pane(cx) };
-        let main = if is_settings {
-            self.render_settings(window, cx).into_any_element()
+        // A tab drag of this window ended while a place was marked: move the tab there.
+        // Checked here, after the drag is over, rather than on the release itself, so it works
+        // wherever the pointer was let go (over a tab, a gap, or just below the strip).
+        if !cx.has_active_drag() && self.tab_drop_pending() {
+            cx.defer_in(window, |this, window, cx| this.commit_dock(window, cx));
+        }
+        let root = if self.layout.count() > 1 {
+            self.render_workspace(root, window, cx)
         } else {
-            self.render_list(window, cx).into_any_element()
+            self.render_single(root, window, cx)
         };
-        // No title bar bottom border: it would draw a line between the active tab and the toolbar.
-        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tabs(window, cx)))
-            .child(self.render_toolbar(cx))
-            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
-            .when(!is_settings, |d| d.child(self.render_banners(cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_sidebar(window, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .children(header)
-                            .child(main)
-                            .child(self.render_ops(cx))
-                            .child(self.render_status(cx)),
-                    )
-                    .children(side),
-            )
+        root
             .when_some(hint, |d, h| {
                 d.child(
                     deferred(

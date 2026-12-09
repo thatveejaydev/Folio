@@ -17,7 +17,11 @@ use crate::fs::{self, DirStats, DriveInfo, Entry, Location, SortKey};
 use crate::ops::{self, Kind, Operation, Outcome, Resolution};
 use crate::prefs::{NewTabTarget, Prefs, Startup, TextSize, ThemePref, ViewMode};
 use crate::win;
+use crate::panes::{self, Layout, Zone};
 use crate::{icons, media, pdf, preview, shell, wic};
+
+mod workspace;
+pub use workspace::{DockHint, PaneGeom};
 
 actions!(
     folio,
@@ -34,7 +38,9 @@ actions!(
         ActivateTab5, ActivateTab6, ActivateTab7, ActivateTab8, ActivateLastTab, DuplicateTab, FocusNextPane,
         FocusPrevPane, TogglePreview, ToggleDetailsPane, ToggleCommandBar, SidebarNext, SidebarPrev, SidebarOpen, SidebarExpand,
         SidebarCollapse, PinUp, PinDown, ShellMenu, PeekNextControl, PeekPreviousControl, CancelCollectionName,
-        WebFieldNext, WebFieldPrev
+        WebFieldNext, WebFieldPrev, NextSplitPane, PrevSplitPane, SplitRight, SplitDown, ToggleMaximizePane,
+        MoveTabToNextPane, MoveTabToPrevPane, MoveTabLeft, MoveTabRight, LayoutSingle, LayoutSideBySide, LayoutFourPanes,
+        PaneMenu
     ]
 );
 
@@ -376,6 +382,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-8", ActivateTab8, nav),
         KeyBinding::new("ctrl-9", ActivateLastTab, nav),
         KeyBinding::new("ctrl-shift-k", DuplicateTab, e),
+        KeyBinding::new("ctrl-f6", NextSplitPane, nav),
+        KeyBinding::new("ctrl-shift-f6", PrevSplitPane, nav),
+        KeyBinding::new("ctrl-\\", SplitRight, e),
+        KeyBinding::new("ctrl-shift-\\", SplitDown, e),
+        KeyBinding::new("ctrl-|", SplitDown, e),
+        KeyBinding::new("ctrl-shift-m", ToggleMaximizePane, e),
+        KeyBinding::new("ctrl-alt-pagedown", MoveTabToNextPane, e),
+        KeyBinding::new("ctrl-alt-pageup", MoveTabToPrevPane, e),
+        KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, nav),
+        KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, nav),
+        KeyBinding::new("alt-shift-m", PaneMenu, e),
         KeyBinding::new("f6", FocusNextPane, e),
         KeyBinding::new("shift-f6", FocusPrevPane, e),
         KeyBinding::new("alt-p", TogglePreview, e),
@@ -581,6 +598,19 @@ impl Tab {
 
     pub fn index_of(&self, p: &Path) -> Option<usize> {
         self.entries.iter().position(|e| e.path == p)
+    }
+
+    /// The entry a row or check box drawn as item `ix` showing `path` of tab `tab` refers to
+    /// now: `None` if this isn't that tab (another pane's row) or the item is gone, else where
+    /// `path` is after any refresh that moved it.
+    pub fn resolve_item(&self, tab: u64, ix: usize, path: &Path) -> Option<usize> {
+        if self.id != tab {
+            return None;
+        }
+        match self.entries.get(ix) {
+            Some(e) if e.path == path => Some(ix),
+            _ => self.index_of(path),
+        }
     }
 
     pub fn cursor_ix(&self) -> Option<usize> {
@@ -882,6 +912,9 @@ pub struct OpEntry {
     announced: u8,
     /// When the operation started (to find recycled items for restore).
     pub started: std::time::SystemTime,
+    /// The tab the operation was started from or dropped on (captured when it started): the
+    /// only one whose selection shows what arrived, and only if it still shows `dest`.
+    receiver: Option<u64>,
 }
 
 /// A finished operation kept for the History dialog (retry / details), saved across restarts.
@@ -954,6 +987,19 @@ pub struct Resize {
     pub target: ResizeTarget,
     pub start_x: Pixels,
     pub start_value: f32,
+}
+
+/// See `Explorer::hint_cache`.
+type HintCache = (PathBuf, (bool, bool, bool), u64, Result<Kind, String>);
+
+/// A folder a file drag is over: what `hover_drop` needs to redo the hint.
+#[derive(Clone)]
+struct HoverDrop {
+    sources: Rc<DragSources>,
+    dest: PathBuf,
+    position: Point<Pixels>,
+    /// From another app (already false for items this window dragged out and back).
+    external: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1084,7 +1130,8 @@ enum Msg {
     ShellMenuDone { result: Result<Option<String>, String>, paths: Vec<PathBuf> },
     Preview { key: u64, content: PreviewContent },
     Pdf { key: u64, reply: pdf::Reply },
-    RestoreDone { results: Vec<(PathBuf, Result<PathBuf, String>)> },
+    /// `receiver`: the tab the restore was started from (see `OpEntry::receiver`).
+    RestoreDone { results: Vec<(PathBuf, Result<PathBuf, String>)>, receiver: u64 },
     Completions { generation: u64, list: Vec<String> },
     TypedPath { generation: u64, raw: String, path: PathBuf, result: Result<bool, String> },
     Drives(Vec<DriveInfo>),
@@ -1094,7 +1141,7 @@ enum Msg {
     QuickAccessReady,
     /// Text for the screen-reader live region, from a worker thread.
     Announce(String),
-    RetryReady { kind: Kind, dest: Option<PathBuf>, items: Vec<PathBuf> },
+    RetryReady { kind: Kind, dest: Option<PathBuf>, items: Vec<PathBuf>, receiver: u64 },
     PropsRows { key: u64, rows: Vec<(String, String)>, needs_stats: bool },
     PropsStats { key: u64, stats: DirStats },
     /// The shell drag loop for drag-out `generation` returned (the drop is over).
@@ -1150,16 +1197,37 @@ pub struct Explorer {
     pub drop_hint: Option<DropHint>,
     hint_next: Option<DropHint>,
     /// The last hint worked out: target, (ctrl, shift, external), `DragSources::id`, result.
-    hint_cache: Option<(PathBuf, (bool, bool, bool), u64, Result<Kind, String>)>,
+    hint_cache: Option<HintCache>,
+    /// The folder hovered by a file drag this frame / when the shown hint was made, so
+    /// pressing or releasing Ctrl or Shift without moving updates the hint (and the drop).
+    hover_next: Option<HoverDrop>,
+    hover_shown: Option<HoverDrop>,
     pub resizing: Option<Resize>,
-    /// Tab being dragged (set by drag moves, cleared on every press), so a release outside
-    /// the window can tear it off into a new window.
-    pub tab_drag: Option<usize>,
-    /// True while a tab dragged out of another Folio window is over this window's title bar,
-    /// so the tab strip shows where releasing will insert it (the index it will take).
-    pub tab_drop_at: Option<usize>,
-    /// Where one of this window's tabs, being dragged along its tab strip, would be inserted.
-    tab_reorder_at: Option<usize>,
+    /// Id of the tab being dragged (set by drag moves, cleared on every press), so a release
+    /// outside the window can tear it off into a new window.
+    pub tab_drag: Option<u64>,
+    /// While a tab dragged out of another Folio window is over one of this window's tab
+    /// strips: that pane and the strip position releasing will insert it at.
+    pub tab_drop_at: Option<(u64, usize)>,
+    /// Where one of this window's tabs, being dragged inside it, would go (a strip position,
+    /// a pane's middle or an edge split), shown live and applied when the drag ends.
+    pub dock_hint: Option<DockHint>,
+    /// Last pointer position (window) of a tab drag, to update the hint when Ctrl changes.
+    dock_pointer: Option<Point<Pixels>>,
+    /// Panes, splits and which pane is focused. `active` is always the focused pane's tab.
+    pub layout: Layout,
+    /// List/strip state of the panes that aren't focused (the focused pane's lives in the
+    /// fields `list_bounds`, `name_end`, `name_start`, `list_focus_visible`, `tab_scroll`).
+    pane_ui: HashMap<u64, workspace::PaneUi>,
+    /// Where each pane (body and tab strip) was drawn, for drop targeting.
+    pub pane_geom: Rc<RefCell<HashMap<u64, PaneGeom>>>,
+    /// Where each splitter's split was drawn, for dragging it.
+    pub split_geom: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    /// A splitter being dragged.
+    pub split_drag: Option<u64>,
+    /// True while drawing a pane other than the focused one (no live inputs, focus rings,
+    /// marquee or rename box there).
+    pub drawing_unfocused: bool,
     /// A collection heading being dragged in the sidebar: its id and where it would be
     /// inserted among the shown collections (0..=n), for the drop line.
     collection_drop: Option<(u64, usize)>,
@@ -1171,7 +1239,7 @@ pub struct Explorer {
     /// Whether a collection item row handled the current drag move (else the line clears).
     pin_drop_hit: bool,
     /// The window currently showing the drop indicator for a drag that started in this one.
-    tab_drop_over: Option<(Entity<Explorer>, usize)>,
+    tab_drop_over: Option<(Entity<Explorer>, (u64, usize))>,
     /// Move keyboard focus into the dialog on the next render (dialogs opened from the ticker).
     pub focus_dialog: bool,
     pub list_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1315,13 +1383,14 @@ pub struct Explorer {
 
 impl Explorer {
     pub fn new(location: Location, select: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_tabs(vec![location], 0, select, window, cx)
+        Self::with_tabs(vec![location], 0, None, select, window, cx)
     }
 
     /// Opens a window with several tabs (session restore); `select` applies to the active one.
     pub fn with_tabs(
         locations: Vec<Location>,
         active: usize,
+        layout: Option<panes::SessionLayout>,
         select: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1463,10 +1532,19 @@ impl Explorer {
             drop_hint: None,
             hint_next: None,
             hint_cache: None,
+            hover_next: None,
+            hover_shown: None,
             resizing: None,
             tab_drag: None,
             tab_drop_at: None,
-            tab_reorder_at: None,
+            dock_hint: None,
+            dock_pointer: None,
+            layout: Layout::single(Vec::new(), 0),
+            pane_ui: HashMap::new(),
+            pane_geom: Rc::default(),
+            split_geom: Rc::default(),
+            split_drag: None,
+            drawing_unfocused: false,
             collection_drop: None,
             collection_drop_hit: false,
             pin_drop: None,
@@ -1582,6 +1660,12 @@ impl Explorer {
             this.open_tab(Location::ThisPc, None, cx);
         }
         this.active = active.min(this.tabs.len() - 1);
+        let ids: Vec<u64> = this.tabs.iter().map(|t| t.id).collect();
+        this.layout = layout
+            .and_then(|s| Layout::from_session(&ids, &s))
+            .unwrap_or_else(|| Layout::single(ids.clone(), ids[this.active]));
+        // The session's active tab wins over the saved focused pane if they disagree.
+        this.layout.activate(ids[this.active]);
         window.focus(&this.list_focus, cx);
         // Running transfers keep the window open until the user decides.
         let weak = cx.entity().downgrade();
@@ -1667,15 +1751,27 @@ impl Explorer {
     /// next start. Always written, so a session that is only "This PC" doesn't revive
     /// older folder tabs.
     pub fn save_session(&self, cx: &mut Context<Self>) {
-        let locations: Vec<Location> = self.tabs.iter().map(|t| t.location.clone()).collect();
+        // Pane by pane, so the flat list (all older versions read) keeps every tab.
+        let mut order = self.layout.ordered_tabs();
+        for t in &self.tabs {
+            if !order.contains(&t.id) {
+                order.push(t.id);
+            }
+        }
+        let locations: Vec<Location> = order.iter().filter_map(|id| self.tab_ix(*id)).map(|ix| self.tabs[ix].location.clone()).collect();
+        let active = order.iter().position(|&id| id == self.tab().id).unwrap_or(0);
+        let layout = self.layout.to_session().filter(|_| locations.len() == self.layout.ordered_tabs().len());
         let mut probe = cx.global::<Prefs>().clone();
-        probe.set_session(&locations, self.active);
+        probe.set_session_layout(&locations, active, layout.clone());
         let prefs = cx.global::<Prefs>();
-        if probe.session == prefs.session && probe.session_active == prefs.session_active && prefs.session_tabs.is_empty() {
+        if probe.session == prefs.session
+            && probe.session_active == prefs.session_active
+            && probe.session_layout == prefs.session_layout
+            && prefs.session_tabs.is_empty()
+        {
             return;
         }
-        let active = self.active;
-        cx.update_global::<Prefs, _>(|p, _| p.set_session(&locations, active));
+        cx.update_global::<Prefs, _>(|p, _| p.set_session_layout(&locations, active, layout));
         cx.global::<Prefs>().save();
     }
 
@@ -2056,7 +2152,7 @@ impl Explorer {
                     }
                 }
             }
-            Msg::RestoreDone { results } => self.finish_restore(results, cx),
+            Msg::RestoreDone { results, receiver } => self.finish_restore(results, receiver, cx),
             Msg::Listed { tab, generation, result } => {
                 let Some(ix) = self.tabs.iter().position(|t| t.id == tab && t.generation == generation) else { return };
                 match result {
@@ -2134,11 +2230,11 @@ impl Explorer {
                 }
             }
             Msg::Announce(text) => self.announce(text),
-            Msg::RetryReady { kind, dest, items } => {
+            Msg::RetryReady { kind, dest, items, receiver } => {
                 if items.is_empty() {
                     self.announce("Nothing left to retry.");
                 } else {
-                    self.start_op(kind, items, dest, cx);
+                    self.start_op_ex(kind, items, dest, None, true, Some(receiver), cx);
                 }
             }
             Msg::PropsRows { key, rows, needs_stats } => {
@@ -2409,6 +2505,8 @@ impl Explorer {
         }
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        let pane = self.layout.focused;
+        self.layout.insert(pane, id, None);
         self.apply_folder_view(self.active, cx);
         self.reload_tab(self.active, false, cx);
     }
@@ -2693,6 +2791,9 @@ impl Explorer {
         let title = location.title();
         self.open_tab(location, None, cx);
         self.active = active;
+        let id = self.tabs[active].id;
+        self.layout.activate(id);
+        self.save_session(cx);
         self.announce(format!("Opened {title} in a background tab"));
         cx.notify();
     }
@@ -2701,7 +2802,10 @@ impl Explorer {
     pub fn duplicate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(src) = self.tabs.get(ix) else { return };
         let closed = self.snapshot_tab(src);
-        self.restore_closed(closed, ix + 1, window, cx);
+        let id = src.id;
+        let pane = self.layout.pane_of(id).unwrap_or(self.layout.focused);
+        let at = self.layout.pane(pane).and_then(|p| p.position(id)).map(|i| i + 1);
+        self.restore_closed(closed, pane, at, window, cx);
         self.announce("Duplicated tab");
     }
 
@@ -2712,15 +2816,33 @@ impl Explorer {
 
     /// Opens a tab from a snapshot at position `at`, with its history, filter, selection and
     /// scroll (and cached search results).
-    fn restore_closed(&mut self, c: ClosedTab, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_closed(&mut self, c: ClosedTab, pane: u64, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = c.filter.clone();
+        let ix = self.create_tab(c, cx);
+        let id = self.tabs[ix].id;
+        self.layout.insert(pane, id, at);
+        let prev = self.layout.focused;
+        self.layout.activate(id);
+        self.sync_focus(prev, window, cx);
+        self.renaming = None;
+        self.editing_path = false;
+        self.set_filter_text(&filter, window, cx);
+        self.scroll_strip_to_active();
+        window.focus(&self.list_focus, cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Adds a tab from a snapshot (history, filter, selection, scroll, cached search results)
+    /// that isn't in any pane yet, and returns its index.
+    fn create_tab(&mut self, c: ClosedTab, cx: &mut Context<Self>) -> usize {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id, c.location);
         tab.back = c.back;
         tab.forward = c.forward;
-        let at = at.min(self.tabs.len());
-        self.tabs.insert(at, tab);
-        self.active = at;
+        self.tabs.push(tab);
+        let at = self.tabs.len() - 1;
         self.apply_folder_view(at, cx);
         let t = &mut self.tabs[at];
         t.set_filter(c.filter.clone());
@@ -2737,24 +2859,15 @@ impl Explorer {
                 self.reload_tab(at, true, cx);
             }
         }
-        self.renaming = None;
-        self.editing_path = false;
-        self.set_filter_text(&c.filter, window, cx);
-        self.tab_scroll.scroll_to_item(at);
-        window.focus(&self.list_focus, cx);
-        self.save_session(cx);
-        cx.notify();
+        at
     }
 
-    /// Moves tab `from` to position `to` (drag to reorder).
-    pub fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+    /// Moves the tab at strip position `from` of `pane` to position `to` (drag to reorder,
+    /// Ctrl+Shift+PageUp / PageDown).
+    pub fn move_tab(&mut self, pane: u64, from: usize, to: usize, cx: &mut Context<Self>) {
+        if !self.layout.reorder(pane, from, to) {
             return;
         }
-        let active_id = self.tab().id;
-        let t = self.tabs.remove(from);
-        self.tabs.insert(to, t);
-        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
         self.announce(format!("Moved tab to position {}", to + 1));
         self.save_session(cx);
         cx.notify();
@@ -2766,8 +2879,11 @@ impl Explorer {
             Some(t) => t.id,
             None => return,
         };
+        // Only the tabs of the same pane: other panes keep theirs.
+        let strip = self.layout.pane_of(keep_id).and_then(|p| self.layout.pane(p)).map(|p| p.tabs.clone()).unwrap_or_default();
+        let at = strip.iter().position(|&t| t == keep_id).unwrap_or(0);
         let victims: Vec<u64> =
-            self.tabs.iter().enumerate().filter(|(i, _)| if right_only { *i > keep } else { *i != keep }).map(|(_, t)| t.id).collect();
+            strip.iter().enumerate().filter(|(i, _)| if right_only { *i > at } else { *i != at }).map(|(_, t)| *t).collect();
         for id in victims {
             if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
                 self.close_tab_at(ix, window, cx);
@@ -2778,9 +2894,14 @@ impl Explorer {
         }
     }
 
+    /// Ctrl+1…9: the `n`th tab of the focused pane (`usize::MAX`: its last).
     pub fn activate_tab_number(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = if n == usize::MAX { self.tabs.len() - 1 } else { n.min(self.tabs.len() - 1) };
-        self.activate_tab(ix, window, cx);
+        let strip = self.layout.focused_pane().tabs.clone();
+        let Some(last) = strip.len().checked_sub(1) else { return };
+        let id = strip[if n == usize::MAX { last } else { n.min(last) }];
+        if let Some(ix) = self.tab_ix(id) {
+            self.activate_tab(ix, window, cx);
+        }
     }
 
     pub fn tab1(&mut self, _: &ActivateTab1, w: &mut Window, cx: &mut Context<Self>) {
@@ -2857,7 +2978,7 @@ impl Explorer {
         self.open_tab(location, select, cx);
         self.save_session(cx);
         self.set_filter_text("", window, cx);
-        self.tab_scroll.scroll_to_item(self.active);
+        self.scroll_strip_to_active();
         window.focus(&self.list_focus, cx);
         cx.notify();
     }
@@ -2924,6 +3045,9 @@ impl Explorer {
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        let prev = self.layout.focused;
+        self.layout.remove(tab.id);
+        self.sync_focus(prev, window, cx);
         self.renaming = None;
         self.editing_path = false;
         self.sync_watches();
@@ -2935,7 +3059,7 @@ impl Explorer {
     }
 
     /// Another Folio window whose title bar / tab strip is under `screen` (topmost last).
-    fn tab_drop_target(&self, screen: Point<Pixels>, cx: &mut Context<Self>) -> Option<(AnyWindowHandle, Entity<Explorer>, usize)> {
+    fn tab_drop_target(&self, screen: Point<Pixels>, cx: &mut Context<Self>) -> Option<(AnyWindowHandle, Entity<Explorer>, (u64, usize))> {
         let me = cx.entity();
         let mut target = None;
         for (handle, entity) in crate::explorer_windows(cx) {
@@ -2943,60 +3067,39 @@ impl Explorer {
                 continue;
             }
             let Ok(b) = handle.update(cx, |_, w, _| w.bounds()) else { continue };
-            if b.contains(&screen) && screen.y < b.origin.y + px(48.) {
-                let at = entity.read(cx).tab_insert_index(screen.x - b.origin.x);
-                target = Some((handle, entity, at));
+            if b.contains(&screen) {
+                let local = screen - b.origin;
+                let e = entity.read(cx);
+                // A pane's tab strip, else (several panes) the title bar: the focused pane's end.
+                let at = e.strip_target(local).or_else(|| {
+                    (local.y < px(40.)).then(|| (e.layout.focused, e.layout.focused_pane().tabs.len()))
+                });
+                if let Some(at) = at {
+                    target = Some((handle, entity, at));
+                }
             }
         }
         target
     }
 
-    /// Where a tab dropped at `x` (relative to this window) would be inserted: before the
-    /// first tab whose middle is to the right of the pointer, else at the end.
-    fn tab_insert_index(&self, x: Pixels) -> usize {
-        (0..self.tabs.len())
-            .find(|&i| self.tab_scroll.bounds_for_item(i).is_some_and(|b| x < b.origin.x + b.size.width / 2.))
-            .unwrap_or(self.tabs.len())
-    }
-
-    /// Tracks where tab `from`, dragged within this window, would land if released at
-    /// `position` (window-relative; `None`: outside the window), for the insertion marker.
-    /// Spots that wouldn't move it (either side of itself) get a grey marker (`tab_marker_at`).
-    pub fn update_tab_reorder_hint(&mut self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let at = position.filter(|p| p.y < px(48.)).map(|p| self.tab_insert_index(p.x));
-        if at != self.tab_reorder_at {
-            self.tab_reorder_at = at;
-            cx.notify();
-        }
-    }
-
-    /// Whether a tab drag of this window last marked a spot in the strip (the drop is due once
+    /// Whether a tab drag of this window last marked a place for it (the drop is due once
     /// the drag ends).
     pub fn tab_drop_pending(&self) -> bool {
-        self.tab_reorder_at.is_some()
+        self.dock_hint.is_some()
     }
 
-    /// A dragged tab of this window was released: if the strip marked a spot for it, moves it there.
-    pub fn drop_tab_in_strip(&mut self, cx: &mut Context<Self>) {
-        let Some(at) = self.tab_reorder_at.take() else { return };
-        cx.notify();
-        let Some(from) = self.tab_drag else { return };
-        if std::env::var_os("FOLIO_DEBUG").is_some() {
-            eprintln!("tab drop: tab {from} at insertion index {at}");
+    /// Where pane `pane`'s tab strip marks an incoming tab: one from another window, or
+    /// (while it's still being dragged) one of this window's own. `true` with it: dropping
+    /// there wouldn't move the tab (either side of itself), so the marker is drawn grey.
+    pub fn tab_marker_at(&self, pane: u64, cx: &App) -> Option<(usize, bool)> {
+        if let Some((p, at)) = self.tab_drop_at {
+            return (p == pane).then_some((at, false));
         }
-        // Either side of itself leaves it where it is (`move_tab` ignores from == to).
-        self.move_tab(from, if at > from { at - 1 } else { at }, cx);
-    }
-
-    /// Where the tab strip marks an incoming tab: one from another window, or (while it's
-    /// still being dragged) one of this window's own. `true` with it: dropping there wouldn't
-    /// move the tab (either side of itself), so the marker is drawn grey.
-    pub fn tab_marker_at(&self, cx: &App) -> Option<(usize, bool)> {
-        if let Some(at) = self.tab_drop_at {
-            return Some((at, false));
+        let hint = self.dock_hint.as_ref().filter(|h| h.pane == pane && h.blocked.is_none() && cx.has_active_drag())?;
+        match hint.zone {
+            Zone::Strip(at) => Some((at, hint.noop)),
+            _ => None,
         }
-        let at = self.tab_reorder_at.filter(|_| cx.has_active_drag())?;
-        Some((at, self.tab_drag.is_some_and(|from| at == from || at == from + 1)))
     }
 
     /// Shows or hides the drop indicator on the window under a tab being dragged. `position`
@@ -3026,10 +3129,8 @@ impl Explorer {
     /// was its only tab). Otherwise the tab moves into a new window placed under the pointer
     /// (`position` is where the drag was released, relative to this window); a window's only
     /// tab then stays put.
-    pub fn tear_off_tab(&mut self, ix: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
-            return;
-        }
+    pub fn tear_off_tab(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.tab_ix(id) else { return };
         let here = window.bounds();
         let screen = here.origin + position;
         let target = self.tab_drop_target(screen, cx);
@@ -3073,19 +3174,24 @@ impl Explorer {
 
     /// Adds a tab dragged in from another window at index `at`, keeping its history,
     /// filter, selection and scroll.
-    pub fn receive_tab(&mut self, c: ClosedTab, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let at = at.min(self.tabs.len());
-        self.restore_closed(c, at, window, cx);
+    pub fn receive_tab(&mut self, c: ClosedTab, (pane, at): (u64, usize), window: &mut Window, cx: &mut Context<Self>) {
+        let pane = if self.layout.pane(pane).is_some() { pane } else { self.layout.focused };
+        self.restore_closed(c, pane, Some(at), window, cx);
     }
 
     /// Replaces this (new) window's only tab with a torn-off one, keeping its history,
     /// filter, selection and scroll.
     pub fn adopt_tab(&mut self, c: ClosedTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.restore_closed(c, 0, window, cx);
-        for t in self.tabs.drain(1..) {
+        let pane = self.layout.focused;
+        self.restore_closed(c, pane, Some(0), window, cx);
+        let keep = self.tab().id;
+        for t in self.tabs.iter().filter(|t| t.id != keep) {
             t.cancel.store(true, Ordering::Relaxed);
         }
+        self.tabs.retain(|t| t.id == keep);
         self.active = 0;
+        self.layout = Layout::single(vec![keep], keep);
+        self.pane_ui.clear();
         self.sync_watches();
         self.save_session(cx);
     }
@@ -3093,9 +3199,9 @@ impl Explorer {
     pub fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
         match self.closed_tabs.pop() {
             Some(c) => {
-                let at = self.tabs.len();
+                let pane = self.layout.focused;
                 let title = c.location.title();
-                self.restore_closed(c, at, window, cx);
+                self.restore_closed(c, pane, None, window, cx);
                 self.announce(format!("Reopened {title}"));
             }
             None => self.announce("No recently closed tabs"),
@@ -3106,29 +3212,51 @@ impl Explorer {
         self.close_tab_at(self.active, window, cx);
     }
 
+    /// Shows tab `ix`, focusing its pane (and ending another pane's maximize if it hid it).
     pub fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix < self.tabs.len() && ix != self.active {
-            self.active = ix;
-            self.renaming = None;
-            self.editing_path = false;
-            let filter = self.tab().filter.clone();
-            self.set_filter_text(&filter, window, cx);
-            self.tab_scroll.scroll_to_item(ix);
-            self.marquee = None;
-            let text = format!("Tab {} of {}: {}", ix + 1, self.tabs.len(), self.tab().location.title());
-            self.announce(text);
-            self.save_session(cx);
-            cx.notify();
+        let Some(id) = self.tabs.get(ix).map(|t| t.id) else { return };
+        let pane = self.layout.pane_of(id).unwrap_or(self.layout.focused);
+        if ix == self.active && pane == self.layout.focused && self.layout.is_visible(pane) {
+            return;
+        }
+        let prev = self.layout.focused;
+        let switched_pane = pane != prev;
+        self.layout.activate(id);
+        self.sync_focus(prev, window, cx);
+        self.renaming = None;
+        self.editing_path = false;
+        let filter = self.tab().filter.clone();
+        self.set_filter_text(&filter, window, cx);
+        self.scroll_strip_to_active();
+        self.marquee = None;
+        let strip = &self.layout.focused_pane().tabs;
+        let pos = strip.iter().position(|&t| t == id).unwrap_or(0);
+        let mut text = format!("Tab {} of {}: {}", pos + 1, strip.len(), self.tab().location.title());
+        if switched_pane && self.layout.count() > 1 {
+            text = format!("Pane {}. {text}", self.layout.number(pane));
+        }
+        self.announce(text);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab: the next / previous tab of the focused pane.
+    fn step_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let strip = self.layout.focused_pane().tabs.clone();
+        let n = strip.len();
+        let Some(i) = strip.iter().position(|&t| t == self.tab().id) else { return };
+        let next = strip[if forward { (i + 1) % n } else { (i + n - 1) % n }];
+        if let Some(ix) = self.tab_ix(next) {
+            self.activate_tab(ix, window, cx);
         }
     }
 
     pub fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab((self.active + 1) % self.tabs.len(), window, cx);
+        self.step_tab(true, window, cx);
     }
 
     pub fn prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.tabs.len();
-        self.activate_tab((self.active + n - 1) % n, window, cx);
+        self.step_tab(false, window, cx);
     }
 
     // ---- selection ----------------------------------------------------------------------------
@@ -3170,7 +3298,11 @@ impl Explorer {
         self.suppress_click_until.take().is_some_and(|t| Instant::now() < t)
     }
 
-    pub fn click_row(&mut self, ix: usize, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// A click on item `ix` of tab `tab`, which showed `path` when drawn. Ignored when that
+    /// tab isn't the focused one by now (a row of another pane whose press didn't focus it,
+    /// e.g. with a menu open) or the item is gone; follows the item if a refresh moved it.
+    pub fn click_row(&mut self, tab: u64, ix: usize, path: &Path, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.tab().resolve_item(tab, ix, path) else { return };
         window.focus(&self.list_focus, cx);
         if self.click_suppressed() {
             return;
@@ -3179,7 +3311,9 @@ impl Explorer {
             self.commit_rename(window, cx);
         }
         let m = ev.modifiers();
-        let Some(path) = self.tab().entries.get(ix).map(|e| e.path.clone()) else { return };
+        // Committing a rename refreshes the listing; look the item up again.
+        let Some(ix) = self.tab().resolve_item(tab, ix, path) else { return };
+        let path = path.to_path_buf();
         if m.shift {
             let anchor = self.tab().anchor.as_deref().and_then(|a| self.tab().index_of(a)).unwrap_or(ix);
             self.select_range(anchor, ix, m.control);
@@ -3205,9 +3339,13 @@ impl Explorer {
     }
 
     /// Item check box: toggles just this item, keeping the rest of the selection.
-    pub fn toggle_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_item(&mut self, tab: u64, ix: usize, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // Same checks as `click_row`: only the item drawn, in the tab it was drawn for.
+        if self.tab().resolve_item(tab, ix, path).is_none() {
+            return;
+        }
         window.focus(&self.list_focus, cx);
-        let Some(path) = self.tab().entries.get(ix).map(|e| e.path.clone()) else { return };
+        let path = path.to_path_buf();
         let t = self.tab_mut();
         if !t.selected.remove(&path) {
             t.selected.insert(path.clone());
@@ -3219,7 +3357,10 @@ impl Explorer {
     }
 
     /// Header check box: select all / none.
-    pub fn toggle_all(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_all(&mut self, tab: u64, cx: &mut Context<Self>) {
+        if self.tab().id != tab {
+            return;
+        }
         let t = self.tab_mut();
         if !t.entries.is_empty() && t.selected.len() == t.entries.len() {
             t.selected.clear();
@@ -3976,6 +4117,7 @@ impl Explorer {
     /// Restores items deleted from `originals` (at or after `since`) from the Recycle Bin.
     pub fn restore_paths(&mut self, originals: Vec<PathBuf>, since: std::time::SystemTime) {
         let tx = self.tx.clone();
+        let receiver = self.tab().id;
         std::thread::spawn(move || {
             let items = shell::recycle_bin_items();
             let results = originals
@@ -3988,7 +4130,7 @@ impl Explorer {
                     (o, r)
                 })
                 .collect();
-            let _ = tx.send(Msg::RestoreDone { results });
+            let _ = tx.send(Msg::RestoreDone { results, receiver });
         });
     }
 
@@ -3999,9 +4141,10 @@ impl Explorer {
             return;
         }
         let tx = self.tx.clone();
+        let receiver = self.tab().id;
         std::thread::spawn(move || {
             let results = items.iter().map(|i| (i.original.clone(), shell::restore_recycled(i))).collect();
-            let _ = tx.send(Msg::RestoreDone { results });
+            let _ = tx.send(Msg::RestoreDone { results, receiver });
         });
     }
 
@@ -4017,6 +4160,7 @@ impl Explorer {
             format!("these {n} items")
         };
         let message = format!("Permanently delete {what}? {} can't be restored afterwards.", if n == 1 { "It" } else { "They" });
+        let receiver = self.tab().id;
         let on_confirm: Handler = Rc::new(move |this: &mut Explorer, _w: &mut Window, cx: &mut Context<Explorer>| {
             let items = items.clone();
             let tx = this.tx.clone();
@@ -4028,7 +4172,11 @@ impl Explorer {
             });
             for ix in 0..this.tabs.len() {
                 if this.tabs[ix].location == Location::RecycleBin {
-                    this.tabs[ix].pending_view = Some(ViewState::default());
+                    // Only the tab it was done from starts over; other Recycle Bin tabs keep
+                    // their own selection (purged items just drop out of it).
+                    if this.tabs[ix].id == receiver {
+                        this.tabs[ix].pending_view = Some(ViewState::default());
+                    }
                     this.reload_tab(ix, true, cx);
                 }
             }
@@ -4040,7 +4188,7 @@ impl Explorer {
         );
     }
 
-    fn finish_restore(&mut self, results: Vec<(PathBuf, Result<PathBuf, String>)>, cx: &mut Context<Self>) {
+    fn finish_restore(&mut self, results: Vec<(PathBuf, Result<PathBuf, String>)>, receiver: u64, cx: &mut Context<Self>) {
         let ok: Vec<PathBuf> = results.iter().filter_map(|(_, r)| r.as_ref().ok().cloned()).collect();
         let failed: Vec<String> = results
             .iter()
@@ -4059,7 +4207,11 @@ impl Explorer {
                 _ => false,
             };
             if hit {
-                if let Location::Dir(d) = &self.tabs[ix].location {
+                // Restored items are selected only in the tab the restore came from (an undo
+                // there); other tabs on those folders just refresh, keeping their selection.
+                if let Location::Dir(d) = &self.tabs[ix].location
+                    && self.tabs[ix].id == receiver
+                {
                     let sel: Vec<PathBuf> = ok.iter().filter(|p| p.parent().is_some_and(|x| fs::same_path_lexical(x, d))).cloned().collect();
                     if !sel.is_empty() {
                         self.tabs[ix].pending_view = Some(ViewState { cursor: sel.first().cloned(), selected: sel, scroll: None });
@@ -5809,7 +5961,8 @@ impl Explorer {
             return;
         };
         let seq = cut.then(win::clipboard_sequence);
-        self.start_op_ex(if cut { Kind::Move } else { Kind::Copy }, paths, Some(dest), seq, true, cx);
+        let receiver = self.tab().id;
+        self.start_op_ex(if cut { Kind::Move } else { Kind::Copy }, paths, Some(dest), seq, true, Some(receiver), cx);
     }
 
     pub fn copy_path(&mut self, _: &CopyPath, _: &mut Window, cx: &mut Context<Self>) {
@@ -5918,10 +6071,13 @@ impl Explorer {
 
     // ---- operations ---------------------------------------------------------------------------
 
+    /// Starts an operation from the focused tab (it's the one that shows what arrived).
     pub fn start_op(&mut self, kind: Kind, sources: Vec<PathBuf>, dest: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.start_op_ex(kind, sources, dest, None, true, cx);
+        let receiver = self.tab().id;
+        self.start_op_ex(kind, sources, dest, None, true, Some(receiver), cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_op_ex(
         &mut self,
         kind: Kind,
@@ -5929,6 +6085,7 @@ impl Explorer {
         dest: Option<PathBuf>,
         clip_seq: Option<u32>,
         record_undo: bool,
+        receiver: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if sources.is_empty() {
@@ -5937,7 +6094,7 @@ impl Explorer {
         let op = ops::start(kind, sources, dest);
         self.announce(format!("{}…", op.label()));
         let status = op.snapshot();
-        self.ops.push(OpEntry { op, status, clip_seq, record_undo, announced: 0, started: std::time::SystemTime::now() });
+        self.ops.push(OpEntry { op, status, clip_seq, record_undo, announced: 0, started: std::time::SystemTime::now(), receiver });
         cx.notify();
     }
 
@@ -5965,9 +6122,9 @@ impl Explorer {
     }
 
     fn on_op_finished(&mut self, i: usize, cx: &mut Context<Self>) {
-        let (kind, dest, sources, status, clip_seq, record_undo, started) = {
+        let (kind, dest, sources, status, clip_seq, record_undo, started, receiver) = {
             let e = &self.ops[i];
-            (e.op.kind, e.op.dest.clone(), e.op.sources.clone(), e.status.clone(), e.clip_seq, e.record_undo, e.started)
+            (e.op.kind, e.op.dest.clone(), e.op.sources.clone(), e.status.clone(), e.clip_seq, e.record_undo, e.started, e.receiver)
         };
         let done = status.count(|o| *o == Outcome::Done);
         let failed = status.count(|o| matches!(o, Outcome::Failed(_) | Outcome::Partial(_)));
@@ -6064,7 +6221,8 @@ impl Explorer {
             }
         }
 
-        // Select what landed in the destination, like Explorer.
+        // Select what landed in the destination, like Explorer: in the tab it was pasted or
+        // dropped into (if it still shows the destination), never in other tabs on that folder.
         let targets: Vec<PathBuf> =
             status.results.iter().filter(|r| r.outcome == Outcome::Done).filter_map(|r| r.target.clone()).collect();
         // Folders whose listing changed, as lexical keys: each computed once, and comparing
@@ -6078,6 +6236,7 @@ impl Explorer {
             .map(lexical_key)
             .collect();
         let dest_key = dest.as_deref().map(lexical_key);
+        let arrivals = dest_key.as_deref().filter(|_| !targets.is_empty()).and_then(|k| arrival_tab(&self.tabs, receiver, k));
         // Only what the operation touched can have vanished from search results.
         let scope: Vec<String> = {
             let keys: HashSet<String> = sources.iter().chain(status.results.iter().map(|r| &r.source)).map(|p| lexical_key(p)).collect();
@@ -6101,7 +6260,7 @@ impl Explorer {
             };
             let key = lexical_key(&dir);
             if affected.contains(&key) {
-                if dest_key.as_ref() == Some(&key) && !targets.is_empty() {
+                if arrivals == Some(ix) {
                     self.tabs[ix].pending_view =
                         Some(ViewState { selected: targets.clone(), cursor: targets.first().cloned(), scroll: None });
                 }
@@ -6129,8 +6288,18 @@ impl Explorer {
                 match ops::rename(&to, &name) {
                     Ok(p) => {
                         self.follow_moves(&[(to.clone(), p.clone())], cx);
-                        if let Some(ix) = self.tabs.iter().position(|t| t.location.dir().is_some_and(|d| p.parent() == Some(d))) {
-                            self.tabs[ix].pending_view = Some(ViewState { selected: vec![p.clone()], cursor: Some(p), scroll: None });
+                        // Every tab on the folder refreshes; only the focused one (where Undo
+                        // was pressed) selects the item, the others keep their selection.
+                        let parent = p.parent().map(lexical_key);
+                        let receiver = Some(self.tab().id);
+                        let selects = parent.as_deref().and_then(|k| arrival_tab(&self.tabs, receiver, k));
+                        for ix in 0..self.tabs.len() {
+                            if self.tabs[ix].location.dir().map(lexical_key) != parent {
+                                continue;
+                            }
+                            if selects == Some(ix) {
+                                self.tabs[ix].pending_view = Some(ViewState { selected: vec![p.clone()], cursor: Some(p.clone()), scroll: None });
+                            }
                             self.reload_tab(ix, true, cx);
                         }
                         self.announce(format!("Undid {what}"));
@@ -6167,7 +6336,8 @@ impl Explorer {
                 }
                 let op = ops::start_undo(effects);
                 let status = op.snapshot();
-                self.ops.push(OpEntry { op, status, clip_seq: None, record_undo: false, announced: 0, started: std::time::SystemTime::now() });
+                let receiver = Some(self.tab().id);
+                self.ops.push(OpEntry { op, status, clip_seq: None, record_undo: false, announced: 0, started: std::time::SystemTime::now(), receiver });
             }
         }
         cx.notify();
@@ -6183,9 +6353,10 @@ impl Explorer {
         }
         self.close_modal(window, cx);
         let tx = self.tx.clone();
+        let receiver = self.tab().id;
         std::thread::spawn(move || {
             items.retain(|p| p.symlink_metadata().is_ok());
-            let _ = tx.send(Msg::RetryReady { kind, dest, items });
+            let _ = tx.send(Msg::RetryReady { kind, dest, items, receiver });
         });
     }
 
@@ -6281,39 +6452,56 @@ impl Explorer {
     pub fn hover_drop(&mut self, sources: &[PathBuf], dest: &Path, position: Point<Pixels>, external: bool) {
         let external = external && !self.is_own_drag_out(sources);
         let (ctrl, shift) = win::modifier_keys();
-        let keys = (ctrl, shift, external);
-        let info = self.drag_sources(sources);
-        let result = match &self.hint_cache {
-            Some((p, k, id, r)) if p == dest && *k == keys && *id == info.id => r.clone(),
-            _ => {
-                let r = Self::drop_kind_for(&info, dest, external, ctrl, shift);
-                self.hint_cache = Some((dest.to_path_buf(), keys, info.id, r.clone()));
-                r
-            }
-        };
-        let name = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| fs::drive_label(dest));
-        let (text, ok) = match result {
-            Ok(Kind::Copy) => (format!("Copy to {name}"), true),
-            Ok(_) => (format!("Move to {name}"), true),
-            Err(e) => (e, false),
-        };
-        self.hint_next = Some(DropHint { target: dest.to_path_buf(), text, ok, position });
+        let hover = HoverDrop { sources: self.drag_sources(sources), dest: dest.to_path_buf(), position, external };
+        self.hint_next = Some(drop_hint_for(&hover, ctrl, shift, &mut self.hint_cache));
+        self.hover_next = Some(hover);
+    }
+
+    /// Ctrl or Shift pressed or released: refreshes a tab drag's or file drag's preview.
+    pub fn modifiers_changed(&mut self, ctrl: bool, cx: &mut Context<Self>) {
+        self.dock_modifiers_changed(ctrl, cx);
+        self.drop_modifiers_changed(cx);
+    }
+
+    /// Ctrl or Shift pressed or released during a file drag: redoes the shown folder hint at
+    /// once (the pointer may not move again before the drop), so the hint, the cached result
+    /// and what the drop does stay in step.
+    pub fn drop_modifiers_changed(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_active_drag() {
+            return;
+        }
+        let Some(hover) = self.hover_shown.clone() else { return };
+        if self.drop_hint.as_ref().is_none_or(|h| h.target != hover.dest) {
+            return;
+        }
+        let (ctrl, shift) = win::modifier_keys();
+        let hint = drop_hint_for(&hover, ctrl, shift, &mut self.hint_cache);
+        if self.drop_hint.as_ref() != Some(&hint) {
+            self.announcement = hint.text.clone();
+            self.drop_hint = Some(hint);
+            cx.notify();
+        }
     }
 
     /// A drop hint with fixed text (targets that aren't folders, like the collection header).
     pub fn show_drop_hint(&mut self, target: PathBuf, text: String, ok: bool, position: Point<Pixels>) {
         self.hint_next = Some(DropHint { target, text, ok, position });
+        self.hover_next = None;
     }
 
     pub fn clear_drop_hint(&mut self) {
         self.hint_next = None;
         self.drop_hint = None;
         self.hint_cache = None;
+        self.hover_next = None;
+        self.hover_shown = None;
     }
 
     /// Root-level drag-move handler: commits the hint chosen by targets this frame.
     pub fn commit_drop_hint(&mut self, cx: &mut Context<Self>) {
         let next = self.hint_next.take();
+        // The folder behind the hint shown (none for fixed hints and outside any target).
+        self.hover_shown = self.hover_next.take().filter(|h| next.as_ref().is_some_and(|n| n.target == h.dest));
         if next != self.drop_hint {
             if let Some(h) = &next {
                 if self.drop_hint.as_ref().is_none_or(|d| d.text != h.text) {
@@ -6325,24 +6513,25 @@ impl Explorer {
         }
     }
 
-    pub fn drop_on(&mut self, sources: Vec<PathBuf>, dest: PathBuf, external: bool, cx: &mut Context<Self>) {
+    /// Items dropped on folder `dest` of tab `receiver` (the tab drawn with that target: its
+    /// list, a row in it, its tab in a strip; the sidebar passes the focused tab).
+    pub fn drop_on(&mut self, sources: Vec<PathBuf>, dest: PathBuf, external: bool, receiver: u64, cx: &mut Context<Self>) {
         if std::env::var_os("FOLIO_DEBUG").is_some() {
-            eprintln!("drop {sources:?} -> {dest:?} external={external}");
+            eprintln!("drop {sources:?} -> {dest:?} external={external} tab={receiver}");
         }
         self.drop_hint = None;
+        self.hover_next = None;
+        self.hover_shown = None;
         let external = external && !self.is_own_drag_out(&sources);
         // Do exactly what the hint showed for this target, even if a modifier key was
         // released at the same instant as the mouse button.
         let info = self.drag_sources(&sources);
-        let shown = match self.hint_cache.take() {
-            Some((p, _, id, r)) if p == dest && id == info.id => Some(r),
-            _ => None,
-        };
+        let shown = shown_drop(self.hint_cache.take(), &dest, info.id);
         // The drag is over: the next one describes its own sources.
         self.drag_sources = None;
         let (ctrl, shift) = win::modifier_keys();
         match shown.unwrap_or_else(|| Self::drop_kind_for(&info, &dest, external, ctrl, shift)) {
-            Ok(kind) => self.start_op(kind, sources, Some(dest), cx),
+            Ok(kind) => self.start_op_ex(kind, sources, Some(dest), None, true, Some(receiver), cx),
             Err(e) => {
                 self.announce(e);
                 cx.notify();
@@ -6803,19 +6992,44 @@ impl Explorer {
 
     /// Right-click on a tab.
     pub fn tab_menu(&self, ix: usize) -> Vec<MenuItem> {
-        let n = self.tabs.len();
-        vec![
-            item("Duplicate tab", move |this: &mut Explorer, w, cx| this.duplicate_tab(ix, w, cx)).key("Ctrl+Shift+K"),
+        let id = self.tabs.get(ix).map_or(0, |t| t.id);
+        let pane = self.layout.pane_of(id).unwrap_or(self.layout.focused);
+        let strip = self.layout.pane(pane).map(|p| p.tabs.clone()).unwrap_or_default();
+        let (n, pos) = (strip.len(), strip.iter().position(|&t| t == id).unwrap_or(0));
+        // Tab indices shift when tabs close, so the handlers look the tab up by id.
+        let with = move |f: fn(&mut Explorer, usize, &mut Window, &mut Context<Explorer>)| {
+            move |this: &mut Explorer, w: &mut Window, cx: &mut Context<Explorer>| {
+                if let Some(ix) = this.tab_ix(id) {
+                    f(this, ix, w, cx)
+                }
+            }
+        };
+        let mut items = vec![
+            item("Duplicate tab", with(|this, ix, w, cx| this.duplicate_tab(ix, w, cx))).key("Ctrl+Shift+K"),
             item("New tab", |this: &mut Explorer, w, cx| this.new_tab(&NewTab, w, cx)).key("Ctrl+T"),
             MenuItem::Separator,
-            item("Close tab", move |this: &mut Explorer, w, cx| this.close_tab_at(ix, w, cx)).key("Ctrl+W"),
-            item("Close other tabs", move |this: &mut Explorer, w, cx| this.close_other_tabs(ix, false, w, cx)).enabled(n > 1),
-            item("Close tabs to the right", move |this: &mut Explorer, w, cx| this.close_other_tabs(ix, true, w, cx)).enabled(ix + 1 < n),
+            item("Close tab", with(|this, ix, w, cx| this.close_tab_at(ix, w, cx))).key("Ctrl+W"),
+            item("Close other tabs", with(|this, ix, w, cx| this.close_other_tabs(ix, false, w, cx))).enabled(n > 1),
+            item("Close tabs to the right", with(|this, ix, w, cx| this.close_other_tabs(ix, true, w, cx))).enabled(pos + 1 < n),
             MenuItem::Separator,
             item("Reopen closed tab", |this: &mut Explorer, w, cx| this.reopen_closed_tab(&ReopenClosedTab, w, cx))
                 .key("Ctrl+Shift+T")
                 .enabled(!self.closed_tabs.is_empty()),
-        ]
+            MenuItem::Separator,
+            item("Split right", move |this: &mut Explorer, w, cx| this.dock_tab(id, pane, Zone::Right, true, w, cx))
+                .icon("icons/panel-right.svg")
+                .enabled(self.layout.can_dock(pane, pane, Zone::Right, true).is_ok()),
+            item("Split below", move |this: &mut Explorer, w, cx| this.dock_tab(id, pane, Zone::Bottom, true, w, cx))
+                .icon("icons/panel-bottom.svg")
+                .enabled(self.layout.can_dock(pane, pane, Zone::Bottom, true).is_ok()),
+        ];
+        for to in self.layout.leaves().into_iter().filter(|&p| p != pane) {
+            let title = self.pane_active_ix(to).map(|ix| self.tabs[ix].location.title()).unwrap_or_default();
+            items.push(item(format!("Move to pane {} ({title})", self.layout.number(to)), move |this: &mut Explorer, w, cx| {
+                this.dock_tab(id, to, Zone::Center, false, w, cx)
+            }));
+        }
+        items
     }
 
     pub fn view_menu(&self, cx: &App) -> Vec<MenuItem> {
@@ -6837,6 +7051,9 @@ impl Explorer {
                 .key("Ctrl+Shift+B")
                 .checked(p.show_command_bar),
         );
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::Heading("Workspace"));
+        items.extend(self.layout_items());
         items.push(MenuItem::Separator);
         items.extend(self.settings_items(cx));
         items
@@ -7241,11 +7458,22 @@ impl Explorer {
     }
 
     pub fn tabs_menu(&self) -> Vec<MenuItem> {
+        let active = self.tab().id;
         let mut items: Vec<MenuItem> = self
+            .layout
+            .focused_pane()
             .tabs
             .iter()
-            .enumerate()
-            .map(|(i, t)| item(t.location.title(), move |this: &mut Explorer, w, cx| this.activate_tab(i, w, cx)).checked(i == self.active))
+            .filter_map(|&id| self.tab_ix(id))
+            .map(|i| {
+                let id = self.tabs[i].id;
+                item(self.tabs[i].location.title(), move |this: &mut Explorer, w, cx| {
+                    if let Some(ix) = this.tab_ix(id) {
+                        this.activate_tab(ix, w, cx)
+                    }
+                })
+                .checked(id == active)
+            })
             .collect();
         items.push(MenuItem::Separator);
         items.push(
@@ -8254,6 +8482,44 @@ fn persist_history(records: Vec<HistoryRecord>, reply: mpsc::Sender<Msg>) {
 /// Case-insensitive key for comparing paths without touching the disk (no link
 /// resolution, so a dead network share can't stall it): `.`/`..` resolved, `/` as `\`,
 /// no `\\?\` prefix and no trailing separator.
+/// The hint for a file drag over a folder with Ctrl/Shift as given, reusing `cache` when
+/// nothing changed and leaving the result there for the drop (`shown_drop`).
+fn drop_hint_for(hover: &HoverDrop, ctrl: bool, shift: bool, cache: &mut Option<HintCache>) -> DropHint {
+    let HoverDrop { sources, dest, position, external } = hover;
+    let keys = (ctrl, shift, *external);
+    let result = match cache {
+        Some((p, k, id, r)) if p == dest && *k == keys && *id == sources.id => r.clone(),
+        _ => {
+            let r = Explorer::drop_kind_for(sources, dest, *external, ctrl, shift);
+            *cache = Some((dest.clone(), keys, sources.id, r.clone()));
+            r
+        }
+    };
+    let name = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| fs::drive_label(dest));
+    let (text, ok) = match result {
+        Ok(Kind::Copy) => (format!("Copy to {name}"), true),
+        Ok(_) => (format!("Move to {name}"), true),
+        Err(e) => (e, false),
+    };
+    DropHint { target: dest.clone(), text, ok, position: *position }
+}
+
+/// What the last hint showed for dropping drag `id` on `dest`, if it was for that target:
+/// the drop does exactly that, even if a key changed at the same instant as the release.
+fn shown_drop(cache: Option<HintCache>, dest: &Path, id: u64) -> Option<Result<Kind, String>> {
+    match cache {
+        Some((p, _, cached, r)) if p == dest && cached == id => Some(r),
+        _ => None,
+    }
+}
+
+/// Index of the tab that shows what an operation into `dest_key` (a `lexical_key`) brought:
+/// the tab it was started from or dropped on, if it still exists and still shows that folder.
+fn arrival_tab(tabs: &[Tab], receiver: Option<u64>, dest_key: &str) -> Option<usize> {
+    let receiver = receiver?;
+    tabs.iter().position(|t| t.id == receiver && t.location.dir().is_some_and(|d| lexical_key(d) == dest_key))
+}
+
 pub(crate) fn lexical_key(p: &Path) -> String {
     let s = fs::normalize(p).to_string_lossy().replace('/', "\\");
     let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or(s);
@@ -9189,5 +9455,63 @@ mod tests {
         assert_eq!(summarize_selection(&[e(r"C:\a.txt", false, 2048)]).unwrap(), format!("1 file selected, {}", fs::format_size(2048)));
         assert_eq!(summarize_selection(&[e(r"C:\d", true, 0), e(r"C:\e", true, 0)]).unwrap(), "2 folders selected (open Properties for size)");
         assert!(summarize_selection(&[e(r"C:\d", true, 0), e(r"C:\a", false, 1), e(r"C:\b", false, 1)]).unwrap().starts_with("2 files and 1 folder selected"));
+    }
+
+    #[test]
+    fn arrivals_are_selected_only_in_the_receiving_tab() {
+        let dir = |id, p: &str| Tab::new(id, Location::Dir(PathBuf::from(p)));
+        // Two tabs (e.g. two panes) on the destination; the paste/drop came from the second.
+        let mut tabs = vec![dir(1, r"D:\Dest"), dir(2, r"d:\dest\"), dir(3, r"D:\Other")];
+        let key = lexical_key(Path::new(r"D:\Dest"));
+        assert_eq!(arrival_tab(&tabs, Some(2), &key), Some(1), "the receiver, not the first tab on the folder");
+        assert_eq!(arrival_tab(&tabs, Some(3), &key), None, "receiver isn't on the destination");
+        assert_eq!(arrival_tab(&tabs, None, &key), None);
+        // The receiver navigated away (or was closed) before the operation finished.
+        tabs[1].location = Location::Dir(PathBuf::from(r"D:\Elsewhere"));
+        assert_eq!(arrival_tab(&tabs, Some(2), &key), None);
+        tabs.remove(1);
+        assert_eq!(arrival_tab(&tabs, Some(2), &key), None);
+        tabs.push(Tab::new(4, Location::RecycleBin));
+        assert_eq!(arrival_tab(&tabs, Some(4), &key), None, "not a folder");
+    }
+
+    #[test]
+    fn clicks_resolve_the_item_drawn_in_the_tab_drawn() {
+        let mut t = Tab::new(7, Location::Dir(PathBuf::from(r"C:\x")));
+        let (a, b, c) = (PathBuf::from(r"C:\x\a"), PathBuf::from(r"C:\x\b"), PathBuf::from(r"C:\x\c"));
+        t.entries = [&a, &b, &c].iter().map(|p| test_entry(p, false, 1)).collect();
+        assert_eq!(t.resolve_item(7, 1, &b), Some(1));
+        assert_eq!(t.resolve_item(8, 1, &b), None, "a row drawn for another pane's tab");
+        // A refresh reordered the list between drawing and the click: follow the item.
+        t.entries.reverse();
+        assert_eq!(t.resolve_item(7, 0, &a), Some(2));
+        // The item went away: nothing, rather than whatever now sits at that index.
+        t.entries.retain(|e| e.path != b);
+        assert_eq!(t.resolve_item(7, 1, &b), None);
+    }
+
+    #[test]
+    fn modifier_changes_redo_the_drop_hint_and_the_drop_follows_it() {
+        let sources = Rc::new(DragSources::new(&[PathBuf::from(r"C:\a\file.txt")], |_| false));
+        let hover = HoverDrop { sources: sources.clone(), dest: PathBuf::from(r"C:\b"), position: Point::default(), external: false };
+        let mut cache = None;
+        let hint = drop_hint_for(&hover, false, false, &mut cache);
+        assert_eq!((hint.text.as_str(), hint.ok), ("Move to b", true), "same drive moves");
+        assert_eq!(shown_drop(cache.clone(), &hover.dest, sources.id), Some(Ok(Kind::Move)));
+        // Ctrl pressed with the pointer still: the label and the cached result both change.
+        let hint = drop_hint_for(&hover, true, false, &mut cache);
+        assert_eq!(hint.text, "Copy to b");
+        assert_eq!(shown_drop(cache.clone(), &hover.dest, sources.id), Some(Ok(Kind::Copy)));
+        // Released again: back to a move.
+        let hint = drop_hint_for(&hover, false, false, &mut cache);
+        assert_eq!(hint.text, "Move to b");
+        assert_eq!(shown_drop(cache.clone(), &hover.dest, sources.id), Some(Ok(Kind::Move)));
+        // Another app's items always copy, whatever the keys.
+        let ext = HoverDrop { external: true, ..hover.clone() };
+        assert_eq!(drop_hint_for(&ext, false, true, &mut cache).text, "Copy to b");
+        assert_eq!(shown_drop(cache.clone(), &ext.dest, sources.id), Some(Ok(Kind::Copy)));
+        // The cached result is used only for the same target and drag.
+        assert_eq!(shown_drop(cache.clone(), Path::new(r"C:\c"), sources.id), None);
+        assert_eq!(shown_drop(cache, &hover.dest, sources.id + 1), None);
     }
 }

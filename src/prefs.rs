@@ -378,6 +378,13 @@ pub const COLLECTION_ICONS: [(&str, &str, &str); 36] = [
 /// Longest collection name (characters).
 pub const MAX_COLLECTION_NAME: usize = 60;
 
+/// Reads a saved pane arrangement, or none when it can't be read (e.g. written by a newer
+/// version), so an odd layout never costs the rest of the settings.
+fn lenient_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::panes::SessionLayout>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -415,6 +422,10 @@ pub struct Prefs {
     pub session_tabs: Vec<PathBuf>,
     pub session: Vec<SessionTab>,
     pub session_active: usize,
+    /// How `session`'s tabs were split into panes (none: one pane). Older versions ignore it
+    /// and restore every tab in one pane.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_layout")]
+    pub session_layout: Option<crate::panes::SessionLayout>,
     /// Default view for folders without a remembered one.
     pub default_view: ViewMode,
     /// Per-folder view and sort (key: normalized lower-case path).
@@ -542,6 +553,7 @@ impl Default for Prefs {
             session_tabs: Vec::new(),
             session: Vec::new(),
             session_active: 0,
+            session_layout: None,
             default_view: ViewMode::Details,
             folder_views: HashMap::new(),
             folder_view_clock: 0,
@@ -1035,6 +1047,12 @@ impl Prefs {
     /// Tabs to restore at startup, if enabled. Paths aren't probed here (a disconnected
     /// share would block startup); a tab that can't load shows its own recovery options.
     pub fn session(&self) -> Option<(Vec<fs::Location>, usize)> {
+        self.session_with_layout().map(|(tabs, active, _)| (tabs, active))
+    }
+
+    /// The session's tabs, active tab and pane arrangement (dropped when it was saved for a
+    /// different set of tabs, e.g. by the old flat format).
+    pub fn session_with_layout(&self) -> Option<(Vec<fs::Location>, usize, Option<crate::panes::SessionLayout>)> {
         if !self.restore_tabs {
             return None;
         }
@@ -1043,14 +1061,21 @@ impl Prefs {
         } else {
             self.session_tabs.iter().cloned().map(fs::Location::Dir).collect()
         };
-        (!tabs.is_empty()).then(|| (tabs.clone(), self.session_active.min(tabs.len() - 1)))
+        let layout = self.session_layout.clone().filter(|_| !self.session.is_empty());
+        (!tabs.is_empty()).then(|| (tabs.clone(), self.session_active.min(tabs.len() - 1), layout))
     }
 
     /// Records the tabs of the window being closed (replaces the old format).
     pub fn set_session(&mut self, tabs: &[Location], active: usize) {
+        self.set_session_layout(tabs, active, None);
+    }
+
+    /// Records the tabs (in pane order) and how they're split into panes.
+    pub fn set_session_layout(&mut self, tabs: &[Location], active: usize, layout: Option<crate::panes::SessionLayout>) {
         self.session = tabs.iter().map(SessionTab::from_location).collect();
         self.session_tabs.clear();
         self.session_active = active.min(self.session.len().saturating_sub(1));
+        self.session_layout = layout;
     }
 
     pub fn folder_key(p: &Path) -> String {
@@ -1287,6 +1312,44 @@ mod tests {
         let mut p: Prefs = serde_json::from_str(json).unwrap();
         p.migrate(0);
         assert_eq!(p.web_fallback, Some(4));
+    }
+
+    /// The pane arrangement rides along the flat tab list: older settings (and older versions
+    /// reading newer ones) see one pane with every tab; a layout that doesn't fit is dropped.
+    #[test]
+    fn session_layout_is_optional_and_backward_compatible() {
+        use crate::panes::{Axis, SessionLayout, SessionNode};
+        let old: Prefs = serde_json::from_str(r#"{"session":[{"kind":"Dir","path":"C:\\A"},{"kind":"ThisPc"}],"session_active":1}"#).unwrap();
+        let (tabs, active, layout) = old.session_with_layout().unwrap();
+        assert_eq!((tabs.len(), active, layout), (2, 1, None));
+        let mut p = Prefs::default();
+        let layout = SessionLayout {
+            root: SessionNode::Split {
+                axis: Axis::Row,
+                ratio: 0.4,
+                a: Box::new(SessionNode::Pane { tabs: 1, active: 0 }),
+                b: Box::new(SessionNode::Pane { tabs: 2, active: 1 }),
+            },
+            focused: 1,
+        };
+        let three = [Location::ThisPc, Location::Dir(PathBuf::from(r"C:\A")), Location::RecycleBin];
+        p.set_session_layout(&three, 2, Some(layout.clone()));
+        let json = serde_json::to_string(&p).unwrap();
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        let (tabs, active, saved) = back.session_with_layout().unwrap();
+        assert_eq!((tabs.len(), active), (3, 2));
+        assert_eq!(saved, Some(layout.clone()));
+        // The flat list alone (what older versions read) still has every tab.
+        assert_eq!(back.session().unwrap().0.len(), 3);
+        // Ids for the restored tabs: the layout applies only if it covers them exactly.
+        assert!(crate::panes::Layout::from_session(&[1, 2, 3], &layout).is_some());
+        assert!(crate::panes::Layout::from_session(&[1, 2], &layout).is_none());
+        // One pane writes no layout at all.
+        p.set_session(&three, 0);
+        assert!(!serde_json::to_string(&p).unwrap().contains("session_layout"));
+        // An unknown layout shape from a newer version doesn't cost the rest of the settings.
+        let odd: Prefs = serde_json::from_str(r#"{"session_layout":{"root":{"kind":"Tabs"}},"default_view":"List"}"#).unwrap();
+        assert_eq!((odd.session_layout, odd.default_view), (None, ViewMode::List));
     }
 
     /// Settings written before views / sessions / themes existed keep their meaning.
