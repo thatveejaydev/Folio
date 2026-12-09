@@ -451,7 +451,7 @@ impl Explorer {
         items
     }
 
-    /// Single / Side by side / Four panes (View menu, pane menu, title bar).
+    /// Single / Side by side / Four panes (View menu, pane menu, single-pane layout button).
     pub fn layout_items(&self) -> Vec<MenuItem> {
         let count = self.layout.count();
         vec![

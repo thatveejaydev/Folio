@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, FocusableExt as _, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, FocusableExt as _, Icon, IconName, Sizable, TITLE_BAR_HEIGHT, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -28,6 +28,7 @@ fn icon(path: &'static str) -> Icon {
 const SIDEBAR_ROW_HEIGHT: f32 = 26.;
 const SIDEBAR_ROW_GAP: f32 = 6.;
 const SIDEBAR_PADDING: f32 = 8.;
+const PANE_TAB_HEIGHT: Pixels = px(36.);
 
 fn explorer_text_size(cx: &App) -> Rems {
     rems(cx.global::<Prefs>().text_size.rem_scale())
@@ -711,7 +712,7 @@ impl Explorer {
                 .pr(px(48.))
                 .h_full()
         } else {
-            h_flex().id(("pane-strip", pane as usize)).w_full().flex_shrink_0().h(px(36.)).pt(px(4.)).px_1().bg(cx.theme().title_bar)
+            h_flex().id(("pane-strip", pane as usize)).w_full().flex_shrink_0().h(PANE_TAB_HEIGHT).pt(px(4.)).px_1().bg(cx.theme().title_bar)
         };
         bar.relative()
             .min_w_0()
@@ -751,14 +752,18 @@ impl Explorer {
                             cx,
                             move |this, _, w, cx| this.toggle_maximize(pane, w, cx),
                         )
-                        .mb(px(1.)),
+                        .occlude()
+                        .mb(px(1.))
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
                     )
                     .child(
                         self.button("pane-menu", Some("icons/ellipsis.svg"), None, "Pane options (Alt+Shift+M)", true, cx, move |this, ev, w, cx| {
                             let items = this.pane_menu(pane);
                             this.open_menu("Pane", ev.position(), items, w, cx);
                         })
-                        .mb(px(1.)),
+                        .occlude()
+                        .mb(px(1.))
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
                     )
             })
             // Windows hit-tests the top ~8px of a restored window as the resize edge, which
@@ -4462,15 +4467,21 @@ impl Explorer {
         let is_settings = self.tab().location == Location::Settings;
         let side = if is_settings { None } else { self.render_side_pane(cx) };
         let tree = self.layout.visible_root();
-        let body = self.render_node(&tree, window, cx);
-        let muted = cx.theme().muted_foreground;
-        root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_workspace_bar(window, cx)))
-            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
+        // Track the width of the top-right pane when it has to share its strip with the
+        // window controls. An open Preview or Details pane already leaves room for them.
+        let caption_width = side.is_none().then(|| window.viewport_size().width - px(cx.global::<Prefs>().sidebar_width + 5.));
+        let body = self.render_node(&tree, true, caption_width, window, cx);
+        let (sidebar_bg, sidebar_border) = (cx.theme().sidebar, cx.theme().sidebar_border);
+        root.child(div().absolute().top_0().left_0().right_0().child(TitleBar::new().h(PANE_TAB_HEIGHT).border_b_0()))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_sidebar(window, cx))
+                    .child(
+                        div().relative().h_full().flex_shrink_0().pt(PANE_TAB_HEIGHT).bg(sidebar_bg)
+                            .child(div().absolute().top_0().right_0().h(PANE_TAB_HEIGHT).w(px(1.)).bg(sidebar_border))
+                            .child(self.render_sidebar(window, cx)),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -4478,58 +4489,27 @@ impl Explorer {
                             .h_full()
                             .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
                             .child(self.render_ops(cx))
-                            // Screen-reader only (each pane's status line has its own counts): drawn
-                            // like the one-pane status bar's, with transparent text, in one fixed place.
+                            // Keep one screen-reader announcer without reserving a second status row.
                             .child(
-                                h_flex()
-                                    .h(px(20.))
-                                    .px_4()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .child(LiveRegion::new("announcer", self.announcement.clone()).flex_1().min_w_0().truncate().text_color(muted.opacity(0.))),
+                                LiveRegion::new("announcer", self.announcement.clone())
+                                    .absolute()
+                                    .size_0()
+                                    .overflow_hidden(),
                             ),
                     )
-                    .children(side),
+                    .children(side.map(|side| div().h_full().flex_shrink_0().pt(PANE_TAB_HEIGHT).child(side))),
             )
+            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
     }
 
-    /// The title bar with several panes: the window's name and the layout presets.
-    fn render_workspace_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, active, fg) = (theme.muted_foreground, theme.list_active, theme.foreground);
-        let count = self.layout.count();
-        let preset = |this: &Self, n: usize, icon_path: &'static str, label: &'static str, cx: &mut Context<Self>| {
-            this.button(("layout", n), Some(icon_path), Some(label), &format!("{label} layout"), true, cx, move |this, _, w, cx| this.apply_preset(n, w, cx))
-                .occlude()
-                .text_xs()
-                .text_color(if count == n { fg } else { muted })
-                .when(count == n, |d| d.bg(active))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        };
-        h_flex()
-            .relative()
-            .w_0()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .pr(px(48.))
-            .gap_1()
-            .items_center()
-            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted).child(format!("{} — {count} panes", self.tab().location.title())))
-            .child(preset(self, 1, "icons/square.svg", "Single", cx))
-            .child(preset(self, 2, "icons/columns-2.svg", "Side by side", cx))
-            .child(preset(self, 4, "icons/grid-2x2.svg", "Four panes", cx))
-            .when(!window.is_maximized(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(9.)).occlude()))
-    }
-
-    fn render_node(&mut self, node: &crate::panes::Node, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_node(&mut self, node: &crate::panes::Node, top: bool, caption_width: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::panes::{Axis, Node};
         match node {
-            Node::Leaf(p) => self.render_pane(*p, window, cx),
+            Node::Leaf(p) => self.render_pane(*p, top, caption_width, window, cx),
             Node::Split { id, axis, ratio, a, b } => {
                 let (sid, row, ratio) = (*id, *axis == Axis::Row, *ratio);
-                let first = self.render_node(a, window, cx);
-                let second = self.render_node(b, window, cx);
+                let first = self.render_node(a, top, caption_width.filter(|_| !row), window, cx);
+                let second = self.render_node(b, top && row, caption_width.filter(|_| row).map(|width| width * (1. - ratio) - px(5.)), window, cx);
                 let theme = cx.theme();
                 let (border, accent) = (theme.border, accent_color(cx));
                 let geom = self.split_geom.clone();
@@ -4540,11 +4520,11 @@ impl Explorer {
                     .aria_numeric_value((ratio * 100.).round() as f64)
                     .focusable()
                     .tab_stop(true)
+                    .occlude()
                     .flex_shrink_0()
                     .when(row, |d| d.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight))
                     .when(!row, |d| d.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown))
                     .bg(border.opacity(0.5))
-                    .hover(move |d| d.bg(accent.opacity(0.6)))
                     .focus_visible(move |d| d.bg(accent))
                     .when(self.split_drag == Some(sid), |d| d.bg(accent.opacity(0.6)))
                     .on_mouse_down(
@@ -4587,7 +4567,11 @@ impl Explorer {
 
     /// One pane of several, drawn as if it were focused (`in_pane`), but without the live
     /// inputs, focus ring, rename box or marquee unless it is.
-    fn render_pane(&mut self, pane: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&mut self, pane: u64, top: bool, caption_width: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Keep a tab and its pane buttons accessible when the last pane gets too narrow
+        // to share a row with the three square window controls.
+        let below_caption = caption_width.is_some_and(|width| width < px(340.));
+        let caption_inset = if caption_width.is_some() && !below_caption { TITLE_BAR_HEIGHT * 3. } else { px(0.) };
         let focused = pane == self.layout.focused;
         let muted = cx.theme().muted_foreground;
         let focused_settings = self.tab().location == Location::Settings;
@@ -4638,7 +4622,14 @@ impl Explorer {
                     .absolute()
                     .size_full(),
                 )
-                .child(this.render_tab_strip(pane, false, window, cx))
+                .child(
+                    div().relative().flex_shrink_0().pr(caption_inset)
+                        .when(below_caption, |d| d.pt(PANE_TAB_HEIGHT))
+                        .child(div().min_w_0().overflow_hidden().child(this.render_tab_strip(pane, false, window, cx)))
+                        .when(top && !below_caption && !window.is_maximized(), |d| {
+                            d.child(div().absolute().top_0().left_0().right(caption_inset).h(px(9.)).occlude())
+                        }),
+                )
                 .child(
                     v_flex()
                         .relative()

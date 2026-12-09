@@ -89,8 +89,10 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
   bar and the Preview / Details pane. Shortcuts such as Ctrl+T act on it. Pressing anywhere in another pane
   focuses that pane first, so a click, right-click, drag or Ctrl+wheel there acts on that pane. Only the focused
   pane has the live address and filter boxes; the others show their path and filter text (click to edit there).
-- Layouts: **Single**, **Side by side** and **Four panes** (title bar buttons with several panes, the layout
-  button next to the tabs with one, the View menu, or a pane's ⋯ menu). Switching keeps every tab: the focused
+- The top panes' tab strips share the title bar with the window controls. If the rightmost strip is too narrow,
+  it sits below the controls. The command bar, when shown, sits below the workspace in split view.
+- Layouts: **Single**, **Side by side** and **Four panes** (the layout button next to the tabs in a single-pane
+  window, the View menu, or a pane's ⋯ menu). Switching keeps every tab: the focused
   pane comes first, panes beyond the new count hand their tabs to it, and new panes open a copy of the focused
   pane's tab.
 - Splitters between panes drag to resize (each side keeps at least a quarter); Tab reaches a splitter, and the
