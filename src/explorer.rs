@@ -957,6 +957,10 @@ pub struct OpCard {
     pub kind: Kind,
     pub state: CardState,
     pub title: String,
+    /// The same second line as while it ran ("To Desktop\sample").
+    pub context: String,
+    /// How far it got (the bar).
+    pub fraction: f32,
     pub note: String,
     /// Failed items: name and reason.
     pub problems: Vec<(String, String)>,
@@ -1088,6 +1092,8 @@ pub fn finished_card(
         (_, Some(d)) => format!("To {}", short_dir(d, home)),
         (_, None) => op_context(kind, sources, None, home),
     };
+    let context = op_context(kind, sources, dest, home);
+    let fraction = if total == 0 { 1.0 } else { done as f32 / total as f32 };
     let (state, title, note, left, ttl) = if !problems.is_empty() {
         let n = problems.len();
         let title = format!("{} couldn\u{2019}t be {}", items_text(n), op_passive(kind));
@@ -1098,10 +1104,15 @@ pub fn finished_card(
         (CardState::Cancelled, format!("{} cancelled", op_noun(kind)), note, Some(CARD_BRIEF_TTL), CARD_BRIEF_TTL)
     } else {
         let title = format!("{} {}", op_past(kind), items_text(done));
-        let note = if skipped > 0 { format!("{base} \u{b7} {skipped} skipped") } else { base };
+        // The context line already says where; this says what happened.
+        let what = match kind {
+            Kind::Recycle => "Moved to Recycle Bin".to_string(),
+            _ => format!("{done} of {total} {}", op_passive(kind)),
+        };
+        let note = if skipped > 0 { format!("{what} \u{b7} {skipped} skipped") } else { what };
         (CardState::Done, title, note, Some(CARD_DONE_TTL), CARD_DONE_TTL)
     };
-    OpCard { id, kind, state, title, note, problems, retryable, record, undo_depth, done, left, ttl, hovered: false, receiver }
+    OpCard { id, kind, state, title, context, fraction, note, problems, retryable, record, undo_depth, done, left, ttl, hovered: false, receiver }
 }
 
 /// A finished operation kept for the History dialog (retry / details), saved across restarts.
@@ -9525,7 +9536,8 @@ mod tests {
         let card = finished_card(1, Kind::Copy, &srcs, Some(&dest), None, &s, key(), Some(3), None);
         assert_eq!(card.state, CardState::Done);
         assert_eq!(card.title, "Copied 2 items");
-        assert_eq!(card.note, "To E:\\out \u{b7} 1 skipped");
+        assert_eq!(card.context, "To E:\\out");
+        assert_eq!(card.note, "2 of 3 copied \u{b7} 1 skipped");
         assert_eq!(card.left, Some(CARD_DONE_TTL));
 
         s.results[2] = result(r"D:\x\c", Outcome::Failed("Access is denied".into()));

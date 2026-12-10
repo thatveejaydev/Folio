@@ -2766,33 +2766,50 @@ impl Explorer {
         }
         let left = if s.preparing { "Calculating size\u{2026}".to_string() } else { s.current.clone() };
         let right = format!("{} of {} \u{b7} {percent}%", s.done_items, s.total_items);
-        // Bytes, speed and time left for copies and moves that measure them.
+        // Speed and time left for copies and moves that measure bytes, beside the context.
         let speed = (s.total_bytes > 0 && !s.preparing && matches!(e.op.kind, crate::ops::Kind::Copy | crate::ops::Kind::Move)).then(|| {
             let secs = e.started.elapsed().map(|d| d.as_secs_f64()).unwrap_or(0.);
             let rate = if secs >= 1.5 && s.done_bytes > 0 { format!("{}/s", fs::format_size((s.done_bytes as f64 / secs) as u64)) } else { String::new() };
             let left = time_left(e.started, s.done_bytes, s.total_bytes);
-            let right = if rate.is_empty() { left.trim_start_matches(" \u{b7} ").to_string() } else { format!("{rate}{left}") };
-            (format!("{} of {}", fs::format_size(s.done_bytes), fs::format_size(s.total_bytes)), right)
+            if rate.is_empty() { left.trim_start_matches(" \u{b7} ").to_string() } else { format!("{rate}{left}") }
         });
+        let body = Self::card_body(context.clone(), speed, fraction, track, accent, div().flex_1().min_w_0().truncate().child(left.clone()).into_any_element(), div().flex_shrink_0().child(right).into_any_element(), muted);
         self.card_frame(("op", id as usize), None, cx)
             .role(Role::ProgressIndicator)
             .aria_label(SharedString::from(format!("{title}, {context}: {percent}%. {left}")))
             .aria_numeric_value(percent as f64)
             .child(self.card_head("icons/loader-circle.svg", fg, title, actions(self, cx)))
-            .child(div().mt(px(-3.)).text_xs().text_color(muted).truncate().child(context))
-            .child(Self::card_bar(fraction, track, accent))
-            .child(
-                h_flex()
-                    .gap(px(10.))
-                    .text_xs()
-                    .text_color(muted)
-                    .child(div().flex_1().min_w_0().truncate().child(left))
-                    .child(div().flex_shrink_0().child(right)),
-            )
-            .when_some(speed, |d, (bytes, rate)| {
-                d.child(h_flex().mt(px(-3.)).gap_2().justify_between().text_xs().text_color(muted.opacity(0.8)).child(bytes).child(rate))
-            })
+            .children(body)
             .into_any_element()
+    }
+
+    /// The rows under a card's title, shared by running and finished cards so a card keeps
+    /// its height from start to finish and the stack never shifts: context (with an
+    /// optional right part), progress bar, then a fixed-height bottom row.
+    #[allow(clippy::too_many_arguments)]
+    fn card_body(context: String, context_right: Option<String>, fraction: f32, track: Hsla, bar: Hsla, bottom_left: AnyElement, bottom_right: AnyElement, muted: Hsla) -> [AnyElement; 3] {
+        [
+            h_flex()
+                .mt(px(-3.))
+                .h(px(16.))
+                .flex_shrink_0()
+                .gap_2()
+                .text_xs()
+                .text_color(muted)
+                .child(div().flex_1().min_w_0().truncate().child(context))
+                .children(context_right.map(|r| div().flex_shrink_0().text_color(muted.opacity(0.8)).child(r)))
+                .into_any_element(),
+            Self::card_bar(fraction, track, bar).into_any_element(),
+            h_flex()
+                .h(px(20.))
+                .flex_shrink_0()
+                .gap(px(10.))
+                .text_xs()
+                .text_color(muted)
+                .child(bottom_left)
+                .child(bottom_right)
+                .into_any_element(),
+        ]
     }
 
     /// A finished operation: done (with Undo), cancelled, undone, or failed items.
@@ -2806,27 +2823,24 @@ impl Explorer {
             .card_frame(("card", id as usize), if matches!(c.state, CardState::Problem { .. }) { Some(danger) } else { None }, cx)
             .role(Role::Status)
             .aria_label(SharedString::from(format!("{}. {}", c.title, c.note)))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_card(id, *hovered, cx)))
-            .when(c.state == CardState::Done, |d| d.border_color(success.opacity(0.36)));
-        let note = |text: String| div().mt(px(-3.)).text_xs().text_color(muted).truncate().child(text);
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_card(id, *hovered, cx)));
+        let note = |text: String| div().flex_1().min_w_0().truncate().child(text).into_any_element();
         let el = match &c.state {
             CardState::Done => {
-                let undo = self.card_can_undo(c).then(|| {
-                    self.card_button(("card-undo", id as usize), "Undo", None, cx, move |this, _, w, cx| this.undo_card(id, w, cx))
-                });
+                let undo = match self.card_can_undo(c) {
+                    true => self.card_button(("card-undo", id as usize), "Undo", None, cx, move |this, _, w, cx| this.undo_card(id, w, cx)).h(px(20.)).into_any_element(),
+                    false => div().into_any_element(),
+                };
                 frame
                     .child(self.card_head("icons/circle-check.svg", success, c.title.clone(), vec![dismiss]))
-                    .child(
-                        h_flex()
-                            .mt(px(1.))
-                            .gap_2()
-                            .justify_between()
-                            .child(div().flex_1().min_w_0().text_xs().text_color(muted).truncate().child(c.note.clone()))
-                            .children(undo),
-                    )
+                    .children(Self::card_body(c.context.clone(), None, 1.0, track, success, note(c.note.clone()), undo, muted))
             }
-            CardState::Cancelled => frame.child(self.card_head("icons/ban.svg", muted, c.title.clone(), vec![dismiss])).child(note(c.note.clone())),
-            CardState::Undone => frame.child(self.card_head("icons/undo-2.svg", muted, c.title.clone(), vec![dismiss])).child(note(c.note.clone())),
+            CardState::Cancelled => frame
+                .child(self.card_head("icons/ban.svg", muted, c.title.clone(), vec![dismiss]))
+                .children(Self::card_body(c.context.clone(), None, c.fraction, track, muted, note(c.note.clone()), div().into_any_element(), muted)),
+            CardState::Undone => frame
+                .child(self.card_head("icons/undo-2.svg", muted, c.title.clone(), vec![dismiss]))
+                .children(Self::card_body(c.context.clone(), None, 1.0, track, muted, note(c.note.clone()), div().into_any_element(), muted)),
             CardState::Problem { expanded } => {
                 let expanded = *expanded;
                 let n = c.problems.len();
@@ -2876,7 +2890,7 @@ impl Explorer {
                 });
                 frame
                     .child(self.card_head("icons/circle-alert.svg", danger, c.title.clone(), vec![dismiss]))
-                    .child(note(c.note.clone()))
+                    .child(div().mt(px(-3.)).text_xs().text_color(muted).truncate().child(c.note.clone()))
                     .child(Self::card_bar(1.0, track, danger))
                     .child(toggle)
                     .children(list)
