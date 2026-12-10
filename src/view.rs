@@ -200,6 +200,38 @@ fn time_left(started: std::time::SystemTime, done: u64, total: u64) -> String {
     format!(" · {text} left")
 }
 
+/// A 12 px progress ring (the minimized operations chip): a track and an arc from the top.
+fn progress_ring(fraction: f32, track: Hsla, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let center = b.center();
+            let r = px(4.5);
+            let mut arc = |from: f32, to: f32, color: Hsla| {
+                if to <= from {
+                    return;
+                }
+                let steps = ((to - from) * 48.).ceil().max(2.) as usize;
+                let points: Vec<Point<Pixels>> = (0..=steps)
+                    .map(|i| {
+                        let a = (from + (to - from) * i as f32 / steps as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                        point(center.x + r * a.cos(), center.y + r * a.sin())
+                    })
+                    .collect();
+                let mut path = PathBuilder::stroke(px(1.6));
+                path.add_polygon(&points, false);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            arc(0., 1., track);
+            arc(0., fraction.clamp(0., 1.), color);
+        },
+    )
+    .size(px(12.))
+    .flex_shrink_0()
+}
+
 /// "UTF-8 · 1,234 lines · beginning of the file" under a text preview.
 fn text_note(doc: &preview::TextDoc) -> String {
     let mut note = format!("{} · {} line{}", doc.encoding.label(), doc.line_count(), if doc.line_count() == 1 { "" } else { "s" });
@@ -604,12 +636,6 @@ impl Explorer {
                 let tab = &self.tabs[ix];
                 let is_active = tab.id == shown;
                 let title = tab.location.title();
-                let full = match &tab.location {
-                    Location::Dir(p) => p.display().to_string(),
-                    Location::Search { root, query } => format!("Search for “{query}” in {}", root.display()),
-                    other => other.title(),
-                };
-                let shortcut = if pos < 8 { format!(" (Ctrl+{})", pos + 1) } else { String::new() };
                 let tab_icon: AnyElement = if tab.show_loading() {
                     icon("icons/loader-circle.svg").small().flex_shrink_0().into_any_element()
                 } else {
@@ -646,7 +672,6 @@ impl Explorer {
                     .when(!is_active, |d| d.hover(move |d| d.bg(hover_bg)))
                     // The tab being dragged is dimmed, so it's clear which one is moving.
                     .when(dragging == Some(tab.id), |d| d.opacity(0.5))
-                    .tooltip(tip(format!("{full}{shortcut}\nDrag to reorder or out to a new window · middle-click to close · right-click for more")))
                     // Stop the title bar from treating clicks on a tab as a window drag.
                     // Occlude the title bar's drag region below; otherwise Windows treats the
                     // press as a caption click and swallows the release, so clicks never fire.
@@ -1114,7 +1139,8 @@ impl Explorer {
             })
     }
 
-    fn render_command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `bottom`: drawn under the panes in split view, so the divider goes on top.
+    fn render_command_bar(&self, bottom: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let has_dir = self.tab().location.dir().is_some();
         let memo = self.render_selection();
         let sel = &memo.entries;
@@ -1138,7 +1164,8 @@ impl Explorer {
             .px_2()
             .gap_0p5()
             .flex_shrink_0()
-            .border_b_1()
+            .when(bottom, |d| d.border_t_1())
+            .when(!bottom, |d| d.border_b_1())
             .border_color(border)
             .overflow_x_scroll();
         let bar = if in_bin {
@@ -2500,55 +2527,565 @@ impl Explorer {
         }
     }
 
-    /// Progress rows for running operations (finished ones are removed at once).
-    fn render_ops(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted, track, warning) = (theme.border, theme.muted_foreground, theme.foreground.opacity(0.1), theme.warning);
-        let accent = win_accent(cx).0;
-        v_flex().flex_shrink_0().children(self.ops.iter().map(|e| {
-            let id = e.op.id;
-            let s = &e.status;
-            let fraction = s.fraction();
-            let waiting = s.conflict.is_some();
-            let percent = format!("{}%", (fraction * 100.0) as u32);
-            let (left, right) = if waiting {
-                ("Waiting for your choice…".to_string(), format!("{} of {} items", s.done_items, s.total_items))
-            } else if s.preparing {
-                ("Calculating size…".to_string(), String::new())
-            } else if s.total_bytes > 0 {
-                (s.current.clone(), format!("{} of {}{}", fs::format_size(s.done_bytes), fs::format_size(s.total_bytes), time_left(e.started, s.done_bytes, s.total_bytes)))
-            } else {
-                (s.current.clone(), format!("{} of {} items", s.done_items, s.total_items))
-            };
-            let bar = if waiting { warning } else { accent };
+    // ---- operation cards ---------------------------------------------------------------------
+
+    /// The floating operation cards, bottom-right over the files: they never take layout
+    /// space. Finished cards sit above the running ones; more than two running operations
+    /// fold into one summary card unless expanded.
+    fn render_ops_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.ops_minimized || (self.ops.is_empty() && self.op_cards.is_empty()) {
+            return None;
+        }
+        let overlay = self.ops_overlay.clone();
+        let many = self.ops.len() > 2;
+        let mut cards: Vec<AnyElement> = Vec::new();
+        if many && self.ops_expanded {
+            cards.push(self.render_stack_header(cx));
+        }
+        cards.extend(self.op_cards.iter().map(|c| self.render_done_card(c, cx)));
+        if many && !self.ops_expanded {
+            cards.push(self.render_summary_card(cx));
+        } else {
+            cards.extend(self.ops.iter().map(|e| self.render_op_card(e, cx)));
+        }
+        Some(
             v_flex()
-                .id(("op", id as usize))
-                .role(Role::ProgressIndicator)
-                .aria_label(SharedString::from(format!("{}: {percent}. {left} {right}", e.op.label())))
-                .aria_numeric_value((fraction * 100.0) as f64)
-                .px_4()
-                .py_2()
-                .gap_1p5()
-                .text_sm()
-                .border_t_1()
-                .border_color(border)
+                .id("op-cards")
+                .role(Role::Region)
+                .aria_label("File operations")
+                .absolute()
+                // Clear of the status line under the files.
+                .bottom(px(38.))
+                .right(px(12.))
+                .w(px(320.))
+                .gap_2()
+                .justify_end()
+                .child(canvas(move |b, _, _| overlay.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
+    /// One card's frame. `edge`: a warning / error colour for its border and top line.
+    fn card_frame(&self, id: impl Into<ElementId>, edge: Option<Hsla>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (bg, border) = (theme.popover, theme.border);
+        v_flex()
+            .id(id.into())
+            .relative()
+            .w_full()
+            .pt(px(11.))
+            .pb(px(11.))
+            .pl(px(13.))
+            .pr(px(12.))
+            .gap(px(7.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(edge.map(|c| c.opacity(0.6)).unwrap_or(border))
+            // A thicker top edge for warnings / errors. As a border (not a child bar) it follows
+            // the rounded corners: GPUI doesn't clip children to them.
+            .when(edge.is_some(), |d| d.border_t_2())
+            .shadow_lg()
+            .overflow_hidden()
+            .text_sm()
+            .occlude()
+    }
+
+    /// Icon, bold title and the card's small buttons.
+    fn card_head(&self, icon_path: &'static str, icon_color: Hsla, title: String, actions: Vec<AnyElement>) -> Div {
+        h_flex()
+            .gap_2()
+            .min_w_0()
+            .child(icon(icon_path).small().flex_shrink_0().text_color(icon_color))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(h_flex().gap_0p5().flex_shrink_0().mr(px(-3.)).children(actions))
+    }
+
+    fn card_icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        icon_path: &'static str,
+        a11y: &str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        self.button(id, Some(icon_path), None, a11y, true, cx, move |this, ev, w, cx| {
+            cx.stop_propagation();
+            on_click(this, ev, w, cx);
+            // The card may be gone: keys go back to the files.
+            w.focus(&this.list_focus, cx);
+        })
+        .h(px(24.))
+        .w(px(24.))
+        .px_0()
+        .justify_center()
+        .into_any_element()
+    }
+
+    /// A text button on a card. `tone`: tinted (Replace, Retry); None: plain.
+    fn card_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &str,
+        tone: Option<Hsla>,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (bg, edge, fg, ring) = match tone {
+            Some(c) => (c.opacity(0.16), c.opacity(0.45), c, theme.ring),
+            None => (theme.secondary, theme.foreground.opacity(0.14), theme.foreground, theme.ring),
+        };
+        h_flex()
+            .id(id.into())
+            .role(Role::Button)
+            .aria_label(SharedString::from(label.to_string()))
+            .focusable()
+            .tab_stop(true)
+            .flex_shrink_0()
+            .h(px(25.))
+            .px(px(10.))
+            .justify_center()
+            .rounded(px(4.))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .bg(bg)
+            .text_color(fg)
+            .border_1()
+            .border_color(edge)
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(|d| d.opacity(0.85))
+            .on_click(cx.listener(move |this, ev, w, cx| {
+                cx.stop_propagation();
+                on_click(this, ev, w, cx);
+                // The card may be gone: keys go back to the files (unless a dialog opened).
+                if this.modal.is_none() {
+                    w.focus(&this.list_focus, cx);
+                }
+            }))
+            .child(label.to_string())
+    }
+
+    fn card_bar(fraction: f32, track: Hsla, fill: Hsla) -> Div {
+        div().h(px(4.)).w_full().flex_shrink_0().rounded(px(2.)).bg(track).overflow_hidden().child(div().h_full().rounded(px(2.)).bg(fill).w(relative(fraction.clamp(0., 1.))))
+    }
+
+    /// A running operation, or the conflict it waits on.
+    fn render_op_card(&self, e: &OpEntry, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, fg, track, warning) = (theme.muted_foreground, theme.foreground, theme.foreground.opacity(0.1), theme.warning);
+        let (box_bg, box_border, check_ring) = (theme.background, theme.border, theme.ring);
+        let accent = accent_color(cx);
+        let id = e.op.id;
+        let s = &e.status;
+        let fraction = if s.preparing { 0.02 } else { s.fraction().max(0.02) };
+        let percent = (s.fraction() * 100.0) as u32;
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let title = op_title(e.op.kind, &e.op.sources);
+        let context = op_context(e.op.kind, &e.op.sources, e.op.dest.as_deref(), home.as_deref());
+        let actions = |this: &Self, cx: &mut Context<Self>| {
+            vec![
+                this.card_icon_button(("op-min", id as usize), "icons/minus.svg", "Minimize to the status bar", cx, |this, _, _, cx| this.set_ops_minimized(true, cx)),
+                this.card_icon_button(("op-cancel", id as usize), "icons/x.svg", "Cancel this operation", cx, move |this, _, _, cx| this.cancel_op(id, cx)),
+            ]
+        };
+        if let Some(c) = &s.conflict {
+            let name = c.target.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let size = |size: Option<u64>, is_dir: bool| match size {
+                None if is_dir => "Folder".to_string(),
+                None => "\u{2014}".to_string(),
+                Some(n) => fs::format_size(n),
+            };
+            let line = |label: &str, (sz, time): (Option<u64>, Option<std::time::SystemTime>), other: Option<std::time::SystemTime>, is_dir: bool| {
+                let newer = matches!((time, other), (Some(t), Some(o)) if t > o);
+                let when = time.map(|t| format!(" \u{b7} {}{}", fs::format_time(t), if newer { " (newer)" } else { "" })).unwrap_or_default();
+                h_flex().text_xs().text_color(muted).child(div().min_w_0().truncate().child(format!("{label}: {}{when}", size(sz, is_dir))))
+            };
+            let all = e.apply_all;
+            let first_conflict = self.ops.iter().find(|e| e.status.conflict.is_some()).map(|e| e.op.id) == Some(id);
+            return self
+                .card_frame(("op", id as usize), Some(warning), cx)
+                .role(Role::Group)
+                .aria_label(SharedString::from(format!("{title}: an item named {name} already exists. Choose Replace, Skip or Keep both.")))
+                .child(self.card_head("icons/triangle-alert.svg", warning, "File already exists".into(), actions(self, cx)))
+                .child(div().mt(px(-3.)).text_xs().text_color(muted).truncate().child(context))
+                .child(Self::card_bar(fraction, track, warning))
                 .child(
-                    h_flex()
-                        .gap_3()
-                        .child(div().flex_1().min_w_0().truncate().child(e.op.label()))
-                        .child(div().text_xs().text_color(if waiting { warning } else { muted }).child(if waiting { "Waiting".to_string() } else { percent.clone() }))
-                        .child(self.inline_button(("op-cancel", id as usize), "Cancel", "Cancel this operation", cx, move |this, _, _, cx| this.cancel_op(id, cx))),
+                    v_flex()
+                        .gap(px(3.))
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .bg(box_bg)
+                        .border_1()
+                        .border_color(box_border)
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(name.clone()))
+                        .child(line("Incoming", c.source_stat, c.target_stat.1, c.source_is_dir))
+                        .child(line("Already there", c.target_stat, c.source_stat.1, c.target_is_dir)),
                 )
-                .child(div().h(px(3.)).w_full().rounded_full().bg(track).child(div().h_full().rounded_full().bg(bar).w(relative(if s.preparing { 0.02 } else { fraction.max(0.02) }))))
+                .when(c.source_is_dir && c.target_is_dir, |d| {
+                    d.child(div().text_xs().text_color(muted).whitespace_normal().child("Replace merges the folders; files with the same names inside are overwritten."))
+                })
+                .when(c.more_items, |d| {
+                    d.child(
+                        h_flex()
+                            .id(("op-all", id as usize))
+                            .role(Role::CheckBox)
+                            .aria_toggled(if all { Toggled::True } else { Toggled::False })
+                            .aria_label("Apply to all remaining conflicts")
+                            .focusable()
+                            .tab_stop(true)
+                            .gap(px(7.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .focus_visible(move |s| s.border_color(check_ring))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_conflict_apply_all(id, cx)))
+                            .child(icon(if all { "icons/square-check.svg" } else { "icons/square.svg" }).small().text_color(if all { warning } else { muted }))
+                            .child("Apply to all"),
+                    )
+                })
                 .child(
                     h_flex()
-                        .gap_3()
+                        .gap(px(6.))
+                        .child(self.card_button(("op-replace", id as usize), "Replace", Some(warning), cx, move |this, _, _, cx| this.answer_conflict(id, Resolution::Replace, cx)).flex_1())
+                        .child(self.card_button(("op-skip", id as usize), "Skip", None, cx, move |this, _, _, cx| this.answer_conflict(id, Resolution::Skip, cx)).flex_1())
+                        .child(
+                            self.card_button(("op-keep", id as usize), "Keep both", None, cx, move |this, _, _, cx| this.answer_conflict(id, Resolution::KeepBoth, cx))
+                                .flex_1()
+                                // The default choice gets keyboard focus when the conflict appears.
+                                .when(first_conflict, |d| d.track_focus(&self.conflict_focus)),
+                        ),
+                )
+                .into_any_element();
+        }
+        let left = if s.preparing { "Calculating size\u{2026}".to_string() } else { s.current.clone() };
+        let right = format!("{} of {} \u{b7} {percent}%", s.done_items, s.total_items);
+        // Bytes, speed and time left for copies and moves that measure them.
+        let speed = (s.total_bytes > 0 && !s.preparing && matches!(e.op.kind, crate::ops::Kind::Copy | crate::ops::Kind::Move)).then(|| {
+            let secs = e.started.elapsed().map(|d| d.as_secs_f64()).unwrap_or(0.);
+            let rate = if secs >= 1.5 && s.done_bytes > 0 { format!("{}/s", fs::format_size((s.done_bytes as f64 / secs) as u64)) } else { String::new() };
+            let left = time_left(e.started, s.done_bytes, s.total_bytes);
+            let right = if rate.is_empty() { left.trim_start_matches(" \u{b7} ").to_string() } else { format!("{rate}{left}") };
+            (format!("{} of {}", fs::format_size(s.done_bytes), fs::format_size(s.total_bytes)), right)
+        });
+        self.card_frame(("op", id as usize), None, cx)
+            .role(Role::ProgressIndicator)
+            .aria_label(SharedString::from(format!("{title}, {context}: {percent}%. {left}")))
+            .aria_numeric_value(percent as f64)
+            .child(self.card_head("icons/loader-circle.svg", fg, title, actions(self, cx)))
+            .child(div().mt(px(-3.)).text_xs().text_color(muted).truncate().child(context))
+            .child(Self::card_bar(fraction, track, accent))
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().flex_1().min_w_0().truncate().child(left))
+                    .child(div().flex_shrink_0().child(right)),
+            )
+            .when_some(speed, |d, (bytes, rate)| {
+                d.child(h_flex().mt(px(-3.)).gap_2().justify_between().text_xs().text_color(muted.opacity(0.8)).child(bytes).child(rate))
+            })
+            .into_any_element()
+    }
+
+    /// A finished operation: done (with Undo), cancelled, undone, or failed items.
+    fn render_done_card(&self, c: &OpCard, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, fg, track, success, danger) = (theme.muted_foreground, theme.foreground, theme.foreground.opacity(0.1), theme.success, theme.danger);
+        let (box_bg, box_border) = (theme.background, theme.border);
+        let id = c.id;
+        let dismiss = self.card_icon_button(("card-x", id as usize), "icons/x.svg", "Dismiss", cx, move |this, _, _, cx| this.dismiss_card(id, cx));
+        let frame = self
+            .card_frame(("card", id as usize), if matches!(c.state, CardState::Problem { .. }) { Some(danger) } else { None }, cx)
+            .role(Role::Status)
+            .aria_label(SharedString::from(format!("{}. {}", c.title, c.note)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_card(id, *hovered, cx)))
+            .when(c.state == CardState::Done, |d| d.border_color(success.opacity(0.36)));
+        let note = |text: String| div().mt(px(-3.)).text_xs().text_color(muted).truncate().child(text);
+        let el = match &c.state {
+            CardState::Done => {
+                let undo = self.card_can_undo(c).then(|| {
+                    self.card_button(("card-undo", id as usize), "Undo", None, cx, move |this, _, w, cx| this.undo_card(id, w, cx))
+                });
+                frame
+                    .child(self.card_head("icons/circle-check.svg", success, c.title.clone(), vec![dismiss]))
+                    .child(
+                        h_flex()
+                            .mt(px(1.))
+                            .gap_2()
+                            .justify_between()
+                            .child(div().flex_1().min_w_0().text_xs().text_color(muted).truncate().child(c.note.clone()))
+                            .children(undo),
+                    )
+            }
+            CardState::Cancelled => frame.child(self.card_head("icons/ban.svg", muted, c.title.clone(), vec![dismiss])).child(note(c.note.clone())),
+            CardState::Undone => frame.child(self.card_head("icons/undo-2.svg", muted, c.title.clone(), vec![dismiss])).child(note(c.note.clone())),
+            CardState::Problem { expanded } => {
+                let expanded = *expanded;
+                let n = c.problems.len();
+                const SHOWN: usize = 6;
+                let toggle = h_flex()
+                    .id(("card-more", id as usize))
+                    .role(Role::Button)
+                    .aria_label(if expanded { "Hide details" } else { "Show the failed items" })
+                    .focusable()
+                    .tab_stop(true)
+                    .gap_1()
+                    .py(px(2.))
+                    .text_xs()
+                    .text_color(danger.opacity(0.85))
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(danger))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_card_details(id, cx)))
+                    .child(icon(if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }).xsmall())
+                    .child(if expanded { "Hide details".to_string() } else { format!("View {} failed {}", n, if n == 1 { "item" } else { "items" }) });
+                let list = expanded.then(|| {
+                    v_flex()
+                        .gap(px(5.))
+                        .px_2()
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .bg(box_bg)
+                        .border_1()
+                        .border_color(box_border)
                         .text_xs()
-                        .text_color(muted)
-                        .child(div().flex_1().min_w_0().truncate().child(left))
-                        .child(div().flex_shrink_0().child(right)),
-                )
-        }))
+                        .children(c.problems.iter().take(SHOWN).map(|(name, why)| {
+                            v_flex().gap(px(1.)).child(div().text_color(fg).truncate().child(name.clone())).child(div().text_color(muted).whitespace_normal().child(why.clone()))
+                        }))
+                        .when(n > SHOWN, |d| {
+                            d.child(
+                                div()
+                                    .id(("card-all", id as usize))
+                                    .role(Role::Link)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(move |d| d.text_color(fg))
+                                    .on_click(cx.listener(move |this, _, w, cx| this.card_details(id, w, cx)))
+                                    .child(format!("and {} more \u{2014} show all", n - SHOWN)),
+                            )
+                        })
+                });
+                frame
+                    .child(self.card_head("icons/circle-alert.svg", danger, c.title.clone(), vec![dismiss]))
+                    .child(note(c.note.clone()))
+                    .child(Self::card_bar(1.0, track, danger))
+                    .child(toggle)
+                    .children(list)
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .when(c.retryable > 0, |d| {
+                                d.child(
+                                    self.card_button(("card-retry", id as usize), &format!("Retry {}", crate::explorer::items_text(c.retryable)), Some(danger), cx, move |this, _, w, cx| this.retry_card(id, w, cx))
+                                        .flex_1(),
+                                )
+                            })
+                            .child(self.card_button(("card-dismiss", id as usize), "Dismiss", None, cx, move |this, _, _, cx| this.dismiss_card(id, cx)).flex_1()),
+                    )
+            }
+        };
+        // The fade-out countdown along the bottom edge (grey while paused by hovering).
+        // Drawn as the bottom border of a card-high box with the card's rounding, so it bends
+        // with the bottom-left corner (and the right one while it's still full).
+        let countdown = c.left.map(|left| {
+            let share = (left.as_secs_f32() / c.ttl.as_secs_f32().max(0.001)).clamp(0., 1.);
+            let color = if c.hovered { muted.opacity(0.7) } else { success.opacity(0.55) };
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(relative(share))
+                .rounded_bl(px(7.))
+                .when(share > 0.98, |d| d.rounded_br(px(7.)))
+                .border_b_2()
+                .border_color(color)
+        });
+        // Fade over the last 300 ms.
+        let opacity = c.left.map(|l| (l.as_secs_f32() / 0.3).clamp(0., 1.)).unwrap_or(1.);
+        el.children(countdown).opacity(opacity).into_any_element()
+    }
+
+    /// More than two running operations, folded into one card (click to expand).
+    fn render_summary_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, track, hover, chip, warning) = (theme.muted_foreground, theme.foreground.opacity(0.1), theme.list_hover, theme.secondary, theme.warning);
+        let accent = accent_color(cx);
+        let n = self.ops.len();
+        let fraction = self.ops.iter().map(|e| e.status.fraction()).sum::<f32>() / n.max(1) as f32;
+        let percent = (fraction * 100.) as u32;
+        let list = self.ops.iter().map(|e| format!("{} {}", if e.op.kind == crate::ops::Kind::Undo { "Undoing" } else { e.op.kind.verb() }, e.op.sources.len())).collect::<Vec<_>>().join(" \u{b7} ");
+        let waiting = self.ops.iter().any(|e| e.status.conflict.is_some());
+        self.card_frame("op-summary", None, cx)
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("{n} operations, {percent}%. Show them one by one.")))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .on_click(cx.listener(|this, _, _, cx| this.set_ops_expanded(true, cx)))
+            .child(self.card_head(
+                "icons/layers.svg",
+                accent,
+                format!("{n} operations \u{b7} {percent}%"),
+                vec![
+                    self.card_icon_button("ops-expand", "icons/chevron-up.svg", "Show the operations one by one", cx, |this, _, _, cx| this.set_ops_expanded(true, cx)),
+                    self.card_icon_button("ops-min", "icons/minus.svg", "Minimize to the status bar", cx, |this, _, _, cx| this.set_ops_minimized(true, cx)),
+                ],
+            ))
+            .child(Self::card_bar(fraction.max(0.02), track, if waiting { warning } else { accent }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().flex_1().min_w_0().truncate().child(list))
+                    .child(div().flex_shrink_0().px(px(6.)).py(px(1.)).rounded(px(3.)).bg(chip).child("Expand")),
+            )
+            .into_any_element()
+    }
+
+    /// Above the expanded stack: "4 operations running · Collapse".
+    fn render_stack_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (bg, border, muted) = (theme.popover, theme.border, theme.muted_foreground);
+        h_flex()
+            .id("ops-header")
+            .self_end()
+            .gap(px(6.))
+            .pl(px(10.))
+            .pr(px(4.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .occlude()
+            .text_xs()
+            .text_color(muted)
+            .child(format!("{} operations running", self.ops.len()))
+            .child(self.card_button("ops-collapse", "Collapse", None, cx, |this, _, _, cx| this.set_ops_expanded(false, cx)).h(px(20.)).px(px(6.)))
+            .into_any_element()
+    }
+
+    /// The minimized cards as a chip in the focused pane's status line (click to restore).
+    fn render_ops_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.ops_minimized || self.drawing_unfocused || (self.ops.is_empty() && self.op_cards.is_empty()) {
+            return None;
+        }
+        let theme = cx.theme();
+        let (warning, danger, success, fg, track) = (theme.warning, theme.danger, theme.success, theme.foreground, theme.foreground.opacity(0.18));
+        let accent = accent_color(cx);
+        let errors = self.op_cards.iter().any(|c| matches!(c.state, CardState::Problem { .. }));
+        let conflict = self.ops.iter().find(|e| e.status.conflict.is_some());
+        let n = self.ops.len();
+        let avg = self.ops.iter().map(|e| e.status.fraction()).sum::<f32>() / n.max(1) as f32;
+        let (fraction, label, tone) = if errors {
+            (0.75, "Attention \u{b7} Error".to_string(), Some(danger))
+        } else if let Some(e) = conflict {
+            let f = e.status.fraction();
+            (f, format!("Conflict \u{b7} {}%", (f * 100.) as u32), Some(warning))
+        } else if n == 1 {
+            (avg, format!("{}%", (avg * 100.) as u32), None)
+        } else if n > 1 {
+            (avg, format!("{n} ops \u{b7} {}%", (avg * 100.) as u32), None)
+        } else {
+            (1.0, "Done".to_string(), Some(success))
+        };
+        let ring_color = tone.unwrap_or(accent);
+        let (bg, edge, text) = match tone {
+            Some(c) => (c.opacity(0.12), c.opacity(0.5), c),
+            None => (theme.secondary, theme.foreground.opacity(0.14), fg),
+        };
+        let ring = theme.ring;
+        Some(
+            h_flex()
+                .id("ops-chip")
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("File operations: {label}. Show the operation cards.")))
+                .focusable()
+                .tab_stop(true)
+                .h(px(19.))
+                .pl(px(5.))
+                .pr(px(7.))
+                .gap(px(5.))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .bg(bg)
+                .border_1()
+                .border_color(edge)
+                .text_color(text)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .focus_visible(move |s| s.border_color(ring))
+                .hover(|d| d.opacity(0.85))
+                .on_click(cx.listener(|this, _, _, cx| this.set_ops_minimized(false, cx)))
+                .tooltip(tip("Show the operation cards"))
+                .child(progress_ring(fraction, track, ring_color))
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
+    /// The cue in a pane's status line while an operation works on its tab: a thin progress
+    /// line along the top and a short label on the right.
+    fn render_pane_cue(&self, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+        let tab = self.tab().id;
+        let theme = cx.theme();
+        let (muted, warning, danger) = (theme.muted_foreground, theme.warning, theme.danger);
+        let accent = accent_color(cx);
+        let running: Vec<&OpEntry> = self.ops.iter().filter(|e| e.receiver == Some(tab)).collect();
+        let errors: usize = self.op_cards.iter().filter(|c| c.receiver == Some(tab) && matches!(c.state, CardState::Problem { .. })).map(|c| c.problems.len()).sum();
+        let (fraction, color, label, spin) = if errors > 0 {
+            (1.0, danger, format!("{errors} error{}", if errors == 1 { "" } else { "s" }), false)
+        } else if let Some(e) = running.iter().find(|e| e.status.conflict.is_some()) {
+            (e.status.fraction().max(0.12), warning, "Conflict paused".to_string(), false)
+        } else if !running.is_empty() {
+            let f = running.iter().map(|e| e.status.fraction()).sum::<f32>() / running.len() as f32;
+            let label = match running.as_slice() {
+                [one] => format!("{}\u{2026}", op_title(one.op.kind, &one.op.sources)),
+                many => format!("{} active ops\u{2026}", many.len()),
+            };
+            (f.max(0.04), accent, label, true)
+        } else {
+            return (None, None);
+        };
+        let line = div().absolute().top_0().left_0().h(px(2.)).w(relative(fraction.clamp(0., 1.))).bg(color).into_any_element();
+        let text_color = if spin { muted } else { color };
+        let label = h_flex()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .text_color(text_color)
+            .map(|d| {
+                if spin {
+                    d.child(
+                        svg()
+                            .path("icons/loader-circle.svg")
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(accent)
+                            .with_animation(("op-cue-spin", tab as usize), Animation::new(std::time::Duration::from_millis(750)).repeat(), |s, t| {
+                                s.with_transformation(Transformation::rotate(percentage(t)))
+                            }),
+                    )
+                } else {
+                    d.child(div().size(px(6.)).rounded_full().bg(color))
+                }
+            })
+            .child(label)
+            .into_any_element();
+        (Some(line), Some(label))
     }
 
     fn render_status(&self, announcer: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2568,19 +3105,31 @@ impl Explorer {
         if let Some(sel) = &self.render_selection().summary {
             text.push_str(&format!("   ·   {sel}"));
         }
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let (cue_line, cue_label) = self.render_pane_cue(cx);
+        let chip = self.render_ops_chip(cx);
         h_flex()
+            .relative()
             .h(px(26.))
             .px_4()
             .gap_4()
             .flex_shrink_0()
             .text_xs()
-            .text_color(theme.muted_foreground)
+            .text_color(muted)
             .border_t_1()
-            .border_color(theme.border)
-            .child(div().flex_shrink_0().min_w_0().truncate().child(text))
+            .border_color(border)
+            .children(cue_line)
+            .child(div().flex_shrink(1.).min_w_0().truncate().child(text))
+            .children(chip)
             // Screen-reader only: kept in the accessibility tree but not drawn.
-            .when(announcer, |d| d.child(LiveRegion::new("announcer", self.announcement.clone()).flex_1().min_w_0().truncate()
-                .text_color(theme.muted_foreground.opacity(0.))))
+            .map(|d| {
+                if announcer {
+                    d.child(LiveRegion::new("announcer", self.announcement.clone()).flex_1().min_w_0().truncate().text_color(muted.opacity(0.)))
+                } else {
+                    d.child(div().flex_1())
+                }
+            })
+            .children(cue_label)
     }
 
     // ---- preview & details panes ---------------------------------------------------------------
@@ -3825,103 +4374,6 @@ impl Explorer {
                         .into_any_element(),
                 )
             }
-            Modal::Conflict { conflict, apply_all, .. } => {
-                let name = conflict.target.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let dest = conflict.target.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                let (src_size, src_time) = conflict.source_stat;
-                let (dst_size, dst_time) = conflict.target_stat;
-                let size_text = |size: Option<u64>, other: Option<u64>, is_dir: bool| -> String {
-                    match size {
-                        None if is_dir => "Folder".into(),
-                        None => "—".into(),
-                        Some(n) => match other {
-                            Some(o) if n > o => format!("{} (+{})", fs::format_size(n), fs::format_size(n - o)),
-                            _ => fs::format_size(n),
-                        },
-                    }
-                };
-                let date_text = |t: Option<std::time::SystemTime>, other: Option<std::time::SystemTime>| -> String {
-                    let Some(t) = t else { return String::new() };
-                    let newer = other.is_some_and(|o| t > o);
-                    format!("Modified {}{}", fs::format_time(t), if newer { " (newer)" } else { "" })
-                };
-                let column = |heading: &'static str, path: &Path, is_dir: bool, size: String, date: String| {
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
-                        .child(
-                            h_flex()
-                                .items_start()
-                                .gap_2()
-                                .child(self.type_icon(path, is_dir, 24., muted))
-                                .child(v_flex().min_w_0().child(div().child(size)).child(div().text_xs().text_color(muted).whitespace_normal().child(date))),
-                        )
-                };
-                let incoming = column(
-                    "Incoming",
-                    &conflict.source,
-                    conflict.source_is_dir,
-                    size_text(src_size, dst_size, conflict.source_is_dir),
-                    date_text(src_time, dst_time),
-                );
-                let existing = column(
-                    "Already there",
-                    &conflict.target,
-                    conflict.target_is_dir,
-                    size_text(dst_size, src_size, conflict.target_is_dir),
-                    date_text(dst_time, src_time),
-                );
-                let all = *apply_all;
-                (
-                    "Replace or skip?".into(),
-                    None,
-                    500.,
-                    v_flex()
-                        .gap_3()
-                        .text_sm()
-                        .child(
-                            v_flex()
-                                .child(div().whitespace_normal().child(format!("The destination already has an item named “{name}”.")))
-                                .child(div().id("conflict-dest").text_xs().text_color(muted).child(middle_ellipsis(&dest, 72)).tooltip(dialog_tip(dest.clone()))),
-                        )
-                        .child(h_flex().items_start().gap_4().child(incoming).child(div().w(px(1.)).self_stretch().bg(hairline)).child(existing))
-                        .when(conflict.source_is_dir && conflict.target_is_dir, |d| {
-                            d.child(div().text_xs().text_color(muted).child("Replace merges the folders; files with the same names inside are overwritten."))
-                        })
-                        .when(conflict.more_items, |d| {
-                            d.child(
-                                h_flex()
-                                    .id("apply-all")
-                                    .role(Role::CheckBox)
-                                    .aria_toggled(if all { Toggled::True } else { Toggled::False })
-                                    .aria_label("Do this for all remaining conflicts")
-                                    .tab_stop(true)
-                                    .focusable()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(Modal::Conflict { apply_all, .. }) = &mut this.modal {
-                                            *apply_all = !*apply_all;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(icon(if all { "icons/square-check.svg" } else { "icons/square.svg" }).small())
-                                    .child("Do this for all remaining conflicts"),
-                            )
-                        })
-                        .into_any_element(),
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(self.dialog_button("dlg-replace", "Replace", false, false, cx, |this, _, w, cx| this.answer_conflict(Resolution::Replace, w, cx)))
-                        .child(self.dialog_button("dlg-keep", "Keep both", true, true, cx, |this, _, w, cx| this.answer_conflict(Resolution::KeepBoth, w, cx)))
-                        .child(self.dialog_button("dlg-skip", "Skip", false, false, cx, |this, _, w, cx| this.answer_conflict(Resolution::Skip, w, cx)))
-                        .child(self.dialog_button("dlg-stop", "Cancel operation", false, false, cx, |this, _, w, cx| this.close_modal(w, cx)))
-                        .into_any_element(),
-                )
-            }
             Modal::Properties(info) => {
                 let mut rows = info.rows.clone();
                 if info.needs_stats {
@@ -4224,7 +4676,7 @@ impl Explorer {
             }
         };
 
-        let alert = matches!(modal, Modal::Confirm { .. } | Modal::Conflict { .. });
+        let alert = matches!(modal, Modal::Confirm { .. });
         Some(
             deferred(
                 div()
@@ -4434,10 +4886,12 @@ impl Explorer {
             self.render_list(window, cx).into_any_element()
         };
         let geom = self.pane_geom.clone();
+        self.ops_overlay.set(None);
+        let ops_overlay = self.render_ops_overlay(cx);
         // No title bar bottom border: it would draw a line between the active tab and the toolbar.
         root.child(TitleBar::new().pl(px(8.)).border_b_0().child(self.render_tab_strip(pane, true, window, cx)))
             .child(self.render_toolbar(cx))
-            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
+            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(false, cx)))
             .when(!is_settings, |d| d.child(self.render_banners(cx)))
             .child(
                 h_flex()
@@ -4453,9 +4907,9 @@ impl Explorer {
                             .child(canvas(move |b, _, _| geom.borrow_mut().entry(pane).or_default().body = b, |_, _, _, _| {}).absolute().size_full())
                             .children(header)
                             .child(main)
-                            .child(self.render_ops(cx))
                             .child(self.render_status(true, cx))
-                            .children(self.dock_overlay(pane, cx)),
+                            .children(self.dock_overlay(pane, cx))
+                            .children(ops_overlay),
                     )
                     .children(side),
             )
@@ -4471,6 +4925,8 @@ impl Explorer {
         // window controls. An open Preview or Details pane already leaves room for them.
         let caption_width = side.is_none().then(|| window.viewport_size().width - px(cx.global::<Prefs>().sidebar_width + 5.));
         let body = self.render_node(&tree, true, caption_width, window, cx);
+        self.ops_overlay.set(None);
+        let ops_overlay = self.render_ops_overlay(cx);
         let (sidebar_bg, sidebar_border) = (cx.theme().sidebar, cx.theme().sidebar_border);
         root.child(div().absolute().top_0().left_0().right_0().child(TitleBar::new().h(PANE_TAB_HEIGHT).border_b_0()))
             .child(
@@ -4487,8 +4943,8 @@ impl Explorer {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
-                            .child(self.render_ops(cx))
+                            .child(div().relative().flex().flex_1().min_h_0().min_w_0().child(body).children(ops_overlay))
+                            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(true, cx)))
                             // Keep one screen-reader announcer without reserving a second status row.
                             .child(
                                 LiveRegion::new("announcer", self.announcement.clone())
@@ -4499,7 +4955,6 @@ impl Explorer {
                     )
                     .children(side.map(|side| div().h_full().flex_shrink_0().pt(PANE_TAB_HEIGHT).child(side))),
             )
-            .when(!is_settings && cx.global::<Prefs>().show_command_bar, |d| d.child(self.render_command_bar(cx)))
     }
 
     fn render_node(&mut self, node: &crate::panes::Node, top: bool, caption_width: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -4611,7 +5066,9 @@ impl Explorer {
                             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture && b.contains(&ev.position) {
                                     let _ = weak.update(cx, |this, cx| {
-                                        if this.menu.is_none() && this.modal.is_none() {
+                                        // Not for presses on the floating operation cards above it.
+                                        let on_cards = this.ops_overlay.get().is_some_and(|o| o.contains(&ev.position));
+                                        if this.menu.is_none() && this.modal.is_none() && !on_cards {
                                             this.focus_pane(pane, window, cx)
                                         }
                                     });
@@ -4716,6 +5173,10 @@ impl Render for Explorer {
         if self.focus_dialog && self.modal.is_some() {
             self.focus_dialog = false;
             cx.defer_in(window, |this, window, cx| window.focus(&this.dialog_focus, cx));
+        }
+        if self.focus_conflict && self.modal.is_none() && self.menu.is_none() {
+            self.focus_conflict = false;
+            cx.defer_in(window, |this, window, cx| window.focus(&this.conflict_focus, cx));
         }
         let hint = cx.has_active_drag().then(|| self.drop_hint.clone()).flatten();
         if !cx.has_active_drag() && self.drop_hint.is_some() {

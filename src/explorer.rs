@@ -862,11 +862,6 @@ pub enum Modal {
         danger: bool,
         on_confirm: Handler,
     },
-    Conflict {
-        op_id: u64,
-        conflict: ops::Conflict,
-        apply_all: bool,
-    },
     Properties(PropsInfo),
     History,
     Results {
@@ -914,7 +909,199 @@ pub struct OpEntry {
     pub started: std::time::SystemTime,
     /// The tab the operation was started from or dropped on (captured when it started): the
     /// only one whose selection shows what arrived, and only if it still shows `dest`.
+    /// Its pane's status line also shows the operation's progress cue.
+    pub receiver: Option<u64>,
+    /// The card's "Apply to all" box for the conflict it shows.
+    pub apply_all: bool,
+    /// The conflict just answered (source, target) and when: the worker's next snapshots may
+    /// still carry it for a moment, and the card mustn't flash it again.
+    answered: Option<(PathBuf, PathBuf, Instant)>,
+    /// The conflict last announced, so it's announced once, not on every tick.
+    announced_conflict: Option<(PathBuf, PathBuf)>,
+}
+
+impl OpEntry {
+    fn new(op: Operation, clip_seq: Option<u32>, record_undo: bool, receiver: Option<u64>) -> Self {
+        let status = op.snapshot();
+        OpEntry {
+            op,
+            status,
+            clip_seq,
+            record_undo,
+            announced: 0,
+            started: std::time::SystemTime::now(),
+            receiver,
+            apply_all: false,
+            answered: None,
+            announced_conflict: None,
+        }
+    }
+}
+
+/// How a finished operation's card reads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CardState {
+    /// Everything that wasn't skipped by choice was done; fades out on its own.
+    Done,
+    /// Stopped by the user; fades out on its own.
+    Cancelled,
+    /// Some items failed: stays until dismissed. `expanded` shows the list.
+    Problem { expanded: bool },
+    /// Undo was chosen on the card; fades out on its own.
+    Undone,
+}
+
+/// A finished operation's card in the floating stack (live ones are drawn from `ops`).
+pub struct OpCard {
+    pub id: u64,
+    pub kind: Kind,
+    pub state: CardState,
+    pub title: String,
+    pub note: String,
+    /// Failed items: name and reason.
+    pub problems: Vec<(String, String)>,
+    /// Failed / cancelled items Retry would try again.
+    pub retryable: usize,
+    /// The History record (title, when): Retry and Details look it up by this.
+    pub record: (String, String),
+    /// Undo stack depth right after this operation's step was pushed: Undo on the card
+    /// is offered only while that step is still the top one.
+    pub undo_depth: Option<usize>,
+    /// Items the Recycle Bin undo restores (for the Undone note).
+    pub done: usize,
+    /// Time left before it fades out (None: stays until dismissed). Paused while hovered.
+    pub left: Option<Duration>,
+    pub ttl: Duration,
+    pub hovered: bool,
+    pub receiver: Option<u64>,
+}
+
+/// How long finished cards stay: done, cancelled / undone.
+pub const CARD_DONE_TTL: Duration = Duration::from_secs(5);
+pub const CARD_BRIEF_TTL: Duration = Duration::from_secs(3);
+/// Finished cards kept at once (older ones go first).
+const MAX_CARDS: usize = 3;
+
+/// A folder for the operation card: relative to the user profile (`Desktop\sample`) when it's
+/// inside it, else the full path (`D:\CORE ASSETS`).
+pub fn short_dir(path: &Path, home: Option<&Path>) -> String {
+    if let Some(rest) = home.and_then(|h| path.strip_prefix(h).ok()) {
+        if !rest.as_os_str().is_empty() {
+            return rest.display().to_string();
+        }
+    }
+    path.display().to_string()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(PathBuf::from)
+}
+
+/// "Copying 12 items" / "Recycling \"report.pdf\"".
+pub fn op_title(kind: Kind, sources: &[PathBuf]) -> String {
+    let what = match sources {
+        [one] => format!("\u{201c}{}\u{201d}", one.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()),
+        _ => items_text(sources.len()),
+    };
+    let verb = if kind == Kind::Undo { "Undoing" } else { kind.verb() };
+    format!("{verb} {what}")
+}
+
+/// The card's second line while running: where items go, or where they come from.
+pub fn op_context(kind: Kind, sources: &[PathBuf], dest: Option<&Path>, home: Option<&Path>) -> String {
+    match (kind, dest) {
+        (Kind::Undo, _) => "Back to where they were".into(),
+        (_, Some(d)) => format!("To {}", short_dir(d, home)),
+        (_, None) => match sources.first().and_then(|s| s.parent()) {
+            Some(p) => format!("From {}", short_dir(p, home)),
+            None => String::new(),
+        },
+    }
+}
+
+/// The past-tense verb for a finished card ("Recycled 607 items").
+pub fn op_past(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Copy => "Copied",
+        Kind::Move => "Moved",
+        Kind::Recycle => "Recycled",
+        Kind::DeletePermanently => "Deleted",
+        Kind::Undo => "Undid",
+    }
+}
+
+/// "copied" / "moved"… for "3 items couldn't be copied".
+fn op_passive(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Copy => "copied",
+        Kind::Move => "moved",
+        Kind::Recycle => "recycled",
+        Kind::DeletePermanently => "deleted",
+        Kind::Undo => "undone",
+    }
+}
+
+/// "Copy cancelled".
+fn op_noun(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Copy => "Copy",
+        Kind::Move => "Move",
+        Kind::Recycle => "Recycle",
+        Kind::DeletePermanently => "Delete",
+        Kind::Undo => "Undo",
+    }
+}
+
+/// Builds the card for a finished operation from its counts.
+#[allow(clippy::too_many_arguments)]
+pub fn finished_card(
+    id: u64,
+    kind: Kind,
+    sources: &[PathBuf],
+    dest: Option<&Path>,
+    home: Option<&Path>,
+    status: &ops::Status,
+    record: (String, String),
+    undo_depth: Option<usize>,
     receiver: Option<u64>,
+) -> OpCard {
+    let done = status.count(|o| *o == Outcome::Done);
+    let skipped = status.count(|o| matches!(o, Outcome::Skipped(_)));
+    let cancelled = status.count(|o| *o == Outcome::Cancelled);
+    let total = status.results.len();
+    let problems: Vec<(String, String)> = status
+        .results
+        .iter()
+        .chain(status.details.iter())
+        .filter_map(|r| match &r.outcome {
+            Outcome::Failed(why) | Outcome::Partial(why) => {
+                Some((r.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| r.source.display().to_string()), why.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let failed_top = status.count(|o| matches!(o, Outcome::Failed(_) | Outcome::Partial(_)));
+    let retryable = if kind == Kind::Undo { 0 } else { failed_top + cancelled };
+    let base = match (kind, dest) {
+        (Kind::Recycle, _) => "Moved to Recycle Bin".to_string(),
+        (Kind::Undo, _) => "Put back where they were".to_string(),
+        (_, Some(d)) => format!("To {}", short_dir(d, home)),
+        (_, None) => op_context(kind, sources, None, home),
+    };
+    let (state, title, note, left, ttl) = if !problems.is_empty() {
+        let n = problems.len();
+        let title = format!("{} couldn\u{2019}t be {}", items_text(n), op_passive(kind));
+        let note = format!("{base} \u{b7} {done} of {total} {}", op_passive(kind));
+        (CardState::Problem { expanded: false }, title, note, None, CARD_DONE_TTL)
+    } else if cancelled > 0 {
+        let note = format!("{done} of {} completed before cancel", items_text(total));
+        (CardState::Cancelled, format!("{} cancelled", op_noun(kind)), note, Some(CARD_BRIEF_TTL), CARD_BRIEF_TTL)
+    } else {
+        let title = format!("{} {}", op_past(kind), items_text(done));
+        let note = if skipped > 0 { format!("{base} \u{b7} {skipped} skipped") } else { base };
+        (CardState::Done, title, note, Some(CARD_DONE_TTL), CARD_DONE_TTL)
+    };
+    OpCard { id, kind, state, title, note, problems, retryable, record, undo_depth, done, left, ttl, hovered: false, receiver }
 }
 
 /// A finished operation kept for the History dialog (retry / details), saved across restarts.
@@ -1188,6 +1375,17 @@ pub struct Explorer {
     last_drive_poll: Instant,
     last_drive_refresh: Instant,
     pub ops: Vec<OpEntry>,
+    /// Finished operations' cards (done, cancelled, failed) until they fade or are dismissed.
+    pub op_cards: Vec<OpCard>,
+    /// The operation cards are folded into a chip in the focused pane's status line.
+    pub ops_minimized: bool,
+    /// More than two running operations are shown one by one instead of as a summary.
+    pub ops_expanded: bool,
+    /// Where the floating operation cards were drawn (None: not shown): presses there
+    /// mustn't refocus the pane underneath.
+    pub ops_overlay: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// When the cards' fade-out timers were last advanced.
+    cards_tick: Instant,
     pub menu: Option<Menu>,
     pub modal: Option<Modal>,
     pub announcement: String,
@@ -1242,6 +1440,10 @@ pub struct Explorer {
     tab_drop_over: Option<(Entity<Explorer>, (u64, usize))>,
     /// Move keyboard focus into the dialog on the next render (dialogs opened from the ticker).
     pub focus_dialog: bool,
+    /// Move keyboard focus to the conflict card's Keep both on the next render.
+    pub focus_conflict: bool,
+    /// Keep both on the first conflict card (focused when the conflict appears).
+    pub conflict_focus: FocusHandle,
     pub list_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Right edge of the Name column in Details (content x): box selection starts beyond it.
     pub name_end: Cell<f32>,
@@ -1523,6 +1725,11 @@ impl Explorer {
             last_drive_poll: Instant::now(),
             last_drive_refresh: Instant::now(),
             ops: Vec::new(),
+            op_cards: Vec::new(),
+            ops_minimized: false,
+            ops_expanded: false,
+            ops_overlay: Rc::new(Cell::new(None)),
+            cards_tick: Instant::now(),
             menu: None,
             modal: None,
             announcement: String::new(),
@@ -1551,6 +1758,8 @@ impl Explorer {
             pin_drop_hit: false,
             tab_drop_over: None,
             focus_dialog: false,
+            focus_conflict: false,
+            conflict_focus: cx.focus_handle(),
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             name_end: Cell::new(400.),
             name_start: Cell::new(16.),
@@ -2002,9 +2211,26 @@ impl Explorer {
         // Operations: progress, conflicts, completion.
         let mut finished = Vec::new();
         let mut progress_note = None;
+        let mut conflict_note = false;
         for (i, entry) in self.ops.iter_mut().enumerate() {
             entry.status = entry.op.snapshot();
             changed = true;
+            // The conflict the card shows: not one just answered (the worker may not have
+            // taken the answer yet), announced once when it appears.
+            let shown = entry.status.conflict.as_ref().map(|c| (c.source.clone(), c.target.clone()));
+            match (&shown, &entry.answered) {
+                (Some((s, t)), Some((as_, at, when))) if s == as_ && t == at && when.elapsed() < Duration::from_secs(1) => {
+                    entry.status.conflict = None;
+                }
+                _ => {
+                    entry.answered = None;
+                    if shown.is_some() && shown != entry.announced_conflict {
+                        entry.announced_conflict = shown.clone();
+                        entry.apply_all = false;
+                        conflict_note = true;
+                    }
+                }
+            }
             let quarter = (entry.status.fraction() * 4.0) as u8;
             if quarter > entry.announced && quarter < 4 && !entry.status.preparing {
                 entry.announced = quarter;
@@ -2032,17 +2258,32 @@ impl Explorer {
             window.remove_window();
             return;
         }
-        if self.modal.is_none() {
-            if let Some(entry) = self.ops.iter().find(|e| e.status.conflict.is_some()) {
-                self.modal = Some(Modal::Conflict {
-                    op_id: entry.op.id,
-                    conflict: entry.status.conflict.clone().unwrap(),
-                    apply_all: false,
-                });
-                self.focus_dialog = true;
-                self.announce("An item with the same name already exists. Choose Replace, Keep both or Skip.");
-                changed = true;
+        // A conflict waits on the operation's card: bring the cards back if they were folded away.
+        if conflict_note {
+            self.ops_minimized = false;
+            // Its card must be drawn, and keyboard focus goes to its default button (Keep both).
+            self.ops_expanded = self.ops.len() > 2;
+            self.focus_conflict = true;
+            self.announce("An item with the same name already exists. Choose Replace, Skip or Keep both on the operation card.");
+            changed = true;
+        }
+        // Finished cards fade out on their own (not while hovered or needing attention).
+        let delta = now.duration_since(self.cards_tick);
+        self.cards_tick = now;
+        if !self.op_cards.is_empty() {
+            for card in &mut self.op_cards {
+                if let (Some(left), false) = (card.left, card.hovered) {
+                    card.left = Some(left.saturating_sub(delta));
+                }
             }
+            self.op_cards.retain(|c| c.left != Some(Duration::ZERO));
+            changed = true;
+        }
+        if self.ops.len() <= 2 {
+            self.ops_expanded = false;
+        }
+        if self.ops.is_empty() && self.op_cards.is_empty() {
+            self.ops_minimized = false;
         }
         if self.tabs.iter().any(|t| t.loading) {
             changed = true; // keep the loading indicator ticking
@@ -6093,8 +6334,8 @@ impl Explorer {
         }
         let op = ops::start(kind, sources, dest);
         self.announce(format!("{}…", op.label()));
-        let status = op.snapshot();
-        self.ops.push(OpEntry { op, status, clip_seq, record_undo, announced: 0, started: std::time::SystemTime::now(), receiver });
+        self.ops.push(OpEntry::new(op, clip_seq, record_undo, receiver));
+        self.ops_minimized = false;
         cx.notify();
     }
 
@@ -6102,22 +6343,100 @@ impl Explorer {
         if let Some(e) = self.ops.iter().find(|e| e.op.id == id) {
             e.op.cancel();
         }
-        if matches!(&self.modal, Some(Modal::Conflict { op_id, .. }) if *op_id == id) {
-            self.modal = None;
-        }
         self.announce("Cancelling…");
         cx.notify();
     }
 
-    pub fn answer_conflict(&mut self, resolution: Resolution, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Modal::Conflict { op_id, apply_all, .. }) = self.modal.take() {
-            if let Some(e) = self.ops.iter_mut().find(|e| e.op.id == op_id) {
-                e.op.answer(resolution, apply_all);
-                // Don't re-open the dialog for the conflict we just answered.
-                e.status.conflict = None;
+    /// Answers the conflict shown on operation `op_id`'s card.
+    pub fn answer_conflict(&mut self, op_id: u64, resolution: Resolution, cx: &mut Context<Self>) {
+        if let Some(e) = self.ops.iter_mut().find(|e| e.op.id == op_id) {
+            if let Some(c) = e.status.conflict.take() {
+                e.op.answer(resolution, e.apply_all);
+                // Don't show the conflict we just answered again.
+                e.answered = Some((c.source, c.target, Instant::now()));
             }
         }
-        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_conflict_apply_all(&mut self, op_id: u64, cx: &mut Context<Self>) {
+        if let Some(e) = self.ops.iter_mut().find(|e| e.op.id == op_id) {
+            e.apply_all = !e.apply_all;
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.op_cards.retain(|c| c.id != id);
+        cx.notify();
+    }
+
+    pub fn hover_card(&mut self, id: u64, hovered: bool, cx: &mut Context<Self>) {
+        if let Some(c) = self.op_cards.iter_mut().find(|c| c.id == id) {
+            c.hovered = hovered;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_card_details(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(CardState::Problem { expanded }) = self.op_cards.iter_mut().find(|c| c.id == id).map(|c| &mut c.state) {
+            *expanded = !*expanded;
+        }
+        cx.notify();
+    }
+
+    /// Whether the card's Undo still undoes its operation (its step is the top one).
+    pub fn card_can_undo(&self, card: &OpCard) -> bool {
+        card.state == CardState::Done && card.undo_depth.is_some_and(|d| d == self.undo_stack.len())
+    }
+
+    pub fn undo_card(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.op_cards.iter().find(|c| c.id == id) else { return };
+        if !self.card_can_undo(card) {
+            return;
+        }
+        let recycled = card.kind == Kind::Recycle;
+        let before = self.undo_stack.len();
+        self.undo(&Undo, window, cx);
+        if self.undo_stack.len() == before {
+            // Blocked (e.g. a rename box is open): nothing was undone.
+            return;
+        }
+        if recycled {
+            if let Some(c) = self.op_cards.iter_mut().find(|c| c.id == id) {
+                c.state = CardState::Undone;
+                c.title = "Undone".into();
+                c.note = format!("Restoring {} from the Recycle Bin", items_text(c.done));
+                c.ttl = CARD_BRIEF_TTL;
+                c.left = Some(CARD_BRIEF_TTL);
+            }
+        } else {
+            // Undoing a copy / move runs as an operation with its own card.
+            self.op_cards.retain(|c| c.id != id);
+        }
+        cx.notify();
+    }
+
+    pub fn retry_card(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(record) = self.op_cards.iter().find(|c| c.id == id).map(|c| c.record.clone()) else { return };
+        self.op_cards.retain(|c| c.id != id);
+        self.retry_record(&record, window, cx);
+    }
+
+    pub fn card_details(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(record) = self.op_cards.iter().find(|c| c.id == id).map(|c| c.record.clone()) else { return };
+        if let Some(i) = self.history.iter().position(|r| r.title == record.0 && r.when == record.1) {
+            self.show_history_details(i, window, cx);
+        }
+    }
+
+    pub fn set_ops_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        self.ops_minimized = minimized;
+        cx.notify();
+    }
+
+    pub fn set_ops_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.ops_expanded = expanded;
         cx.notify();
     }
 
@@ -6174,11 +6493,13 @@ impl Explorer {
         }
 
         // History and undo.
+        let when = chrono::Local::now().format("%m/%d/%Y %I:%M:%S %p").to_string();
+        let undo_before = self.undo_stack.len();
         self.history.insert(
             0,
             HistoryRecord {
                 title: text.clone(),
-                when: chrono::Local::now().format("%m/%d/%Y %I:%M:%S %p").to_string(),
+                when: when.clone(),
                 kind,
                 dest: dest.clone(),
                 results: status.results.clone(),
@@ -6219,6 +6540,18 @@ impl Explorer {
             if self.undo_stack.len() > 50 {
                 self.undo_stack.remove(0);
             }
+        }
+        let pushed = record_undo && matches!(kind, Kind::Recycle | Kind::Copy | Kind::Move) && self.undo_stack.len() != undo_before
+            || (self.undo_stack.len() == 50 && undo_before == 50 && record_undo && matches!(kind, Kind::Copy | Kind::Move) && !status.effects.is_empty());
+        let undo_depth = pushed.then_some(self.undo_stack.len());
+        let id = self.ops[i].op.id;
+        let card = finished_card(id, kind, &sources, dest.as_deref(), home_dir().as_deref(), &status, (text.clone(), when), undo_depth, receiver);
+        self.op_cards.retain(|c| c.id != id);
+        self.op_cards.push(card);
+        // Keep the stack short: drop the oldest card, preferring ones that fade anyway.
+        while self.op_cards.len() > MAX_CARDS {
+            let i = self.op_cards.iter().position(|c| !matches!(c.state, CardState::Problem { .. })).unwrap_or(0);
+            self.op_cards.remove(i);
         }
 
         // Select what landed in the destination, like Explorer: in the tab it was pasted or
@@ -6335,9 +6668,9 @@ impl Explorer {
                     self.announce(format!("Undoing the {what}"));
                 }
                 let op = ops::start_undo(effects);
-                let status = op.snapshot();
                 let receiver = Some(self.tab().id);
-                self.ops.push(OpEntry { op, status, clip_seq: None, record_undo: false, announced: 0, started: std::time::SystemTime::now(), receiver });
+                self.ops.push(OpEntry::new(op, None, false, receiver));
+                self.ops_minimized = false;
             }
         }
         cx.notify();
@@ -8174,7 +8507,6 @@ impl Explorer {
     pub fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
         let label = match &modal {
             Modal::Confirm { title, message, .. } => format!("{title} {message}"),
-            Modal::Conflict { .. } => "Replace or skip files".into(),
             Modal::Properties(p) => format!("Properties: {}", p.title),
             Modal::History => format!("Operation history, {} entries", self.history.len()),
             Modal::Results { title, .. } => title.clone(),
@@ -8192,7 +8524,6 @@ impl Explorer {
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.modal.take() {
-            Some(Modal::Conflict { op_id, .. }) => self.cancel_op(op_id, cx),
             Some(Modal::Properties(info)) => info.cancel.store(true, Ordering::Relaxed),
             _ => {}
         }
@@ -9166,6 +9497,51 @@ mod tests {
     use super::*;
     // gpui's own `test` macro is glob-imported above; use the standard one.
     use core::prelude::v1::test;
+
+    fn result(source: &str, outcome: Outcome) -> ops::ItemResult {
+        ops::ItemResult { source: PathBuf::from(source), target: None, outcome, source_is_dir: false, holders: Vec::new() }
+    }
+
+    #[test]
+    fn op_card_text() {
+        let home = PathBuf::from(r"C:\Users\me");
+        let srcs: Vec<PathBuf> = [r"D:\CORE ASSETS\a.mp4", r"D:\CORE ASSETS\b.mp4"].iter().map(PathBuf::from).collect();
+        assert_eq!(short_dir(Path::new(r"C:\Users\me\Desktop\sample"), Some(&home)), r"Desktop\sample");
+        assert_eq!(short_dir(Path::new(r"D:\CORE ASSETS"), Some(&home)), r"D:\CORE ASSETS");
+        assert_eq!(short_dir(&home, Some(&home)), r"C:\Users\me");
+        assert_eq!(op_title(Kind::Recycle, &srcs), "Recycling 2 items");
+        assert_eq!(op_title(Kind::Copy, &srcs[..1]), "Copying \u{201c}a.mp4\u{201d}");
+        assert_eq!(op_context(Kind::Recycle, &srcs, None, Some(&home)), r"From D:\CORE ASSETS");
+        assert_eq!(op_context(Kind::Copy, &srcs, Some(Path::new(r"C:\Users\me\Desktop\sample")), Some(&home)), r"To Desktop\sample");
+    }
+
+    #[test]
+    fn finished_cards() {
+        let srcs: Vec<PathBuf> = [r"D:\x\a", r"D:\x\b", r"D:\x\c"].iter().map(PathBuf::from).collect();
+        let dest = PathBuf::from(r"E:\out");
+        let key = || ("t".to_string(), "w".to_string());
+        let mut s = ops::Status::default();
+        s.results = vec![result(r"D:\x\a", Outcome::Done), result(r"D:\x\b", Outcome::Done), result(r"D:\x\c", Outcome::Skipped("exists".into()))];
+        let card = finished_card(1, Kind::Copy, &srcs, Some(&dest), None, &s, key(), Some(3), None);
+        assert_eq!(card.state, CardState::Done);
+        assert_eq!(card.title, "Copied 2 items");
+        assert_eq!(card.note, "To E:\\out \u{b7} 1 skipped");
+        assert_eq!(card.left, Some(CARD_DONE_TTL));
+
+        s.results[2] = result(r"D:\x\c", Outcome::Failed("Access is denied".into()));
+        let card = finished_card(2, Kind::Copy, &srcs, Some(&dest), None, &s, key(), None, None);
+        assert_eq!(card.state, CardState::Problem { expanded: false });
+        assert_eq!(card.title, "1 item couldn\u{2019}t be copied");
+        assert_eq!(card.problems, vec![("c".to_string(), "Access is denied".to_string())]);
+        assert_eq!(card.retryable, 1);
+        assert_eq!(card.left, None, "failures stay until dismissed");
+
+        s.results[2] = result(r"D:\x\c", Outcome::Cancelled);
+        let card = finished_card(3, Kind::Recycle, &srcs, None, None, &s, key(), None, None);
+        assert_eq!(card.state, CardState::Cancelled);
+        assert_eq!(card.title, "Recycle cancelled");
+        assert_eq!(card.note, "2 of 3 items completed before cancel");
+    }
 
     #[test]
     fn same_named_items_get_where_they_are() {

@@ -12,11 +12,21 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
 - Cut / Copy / Paste (Ctrl+X / C / V) use the Windows file clipboard (CF_HDROP + Preferred DropEffect), so
   copying or cutting works both ways with Windows Explorer. Cut items are dimmed; a completed cut-paste clears
   the clipboard.
-- Copy / move run in the background with a progress bar (percentage, bytes, current file, estimated time left)
-  and Cancel; progress is announced in 25% steps. Same-drive moves are instant renames (no size pre-scan).
-- Name collisions ask **Replace / Keep both / Skip** (optionally for all remaining) — for top-level items and
-  for every file inside merged folders. The dialog compares both sides (type icon, size, modified date, which
-  is newer or larger); Keep both is the default. Copying into the same folder makes "name - Copy". Moving a folder into
+- Copy / move / recycle / delete run in the background, each on a floating card at the bottom right of the
+  files (over them, so nothing shifts): title, where items go or come from, progress bar, current file,
+  "107 of 607 · 17%", and for copies and moves bytes, speed and time left; minimize (–) and Cancel (✕).
+  Cards stack upward; more than two running operations fold into one "3 operations · 42%" card (click to
+  show them one by one, Collapse to fold again). Minimize folds the cards into a progress-ring chip in the
+  focused pane's status line (click to restore); a new operation or a conflict brings them back. While an
+  operation works on a tab, that pane's status line shows a thin progress line and a short label. Progress
+  is announced in 25% steps. Same-drive moves are instant renames (no size pre-scan).
+- A finished operation's card shows "Recycled 607 items" with **Undo** (while it's still the latest undo
+  step) and fades out after 5 seconds (hovering pauses it); a cancelled one shows how many items completed.
+  Failed items turn the card red and keep it until dismissed: it lists them with reasons and offers
+  **Retry** for the items that didn't finish.
+- Name collisions ask **Replace / Skip / Keep both** on the operation's card (with "Apply to all" when more
+  may follow) — for top-level items and for every file inside merged folders. The card compares both sides
+  (size, modified date, which is newer). Copying into the same folder makes "name - Copy". Moving a folder into
   itself or a subfolder is refused.
 - Transfer safety: copies go to a hidden staging file next to the target and are published with one rename,
   so a cancelled or failed copy never damages an existing file and a file that appears meanwhile is never
@@ -90,7 +100,8 @@ The complete, detailed list of what Folio does. For a short overview, see the [R
   focuses that pane first, so a click, right-click, drag or Ctrl+wheel there acts on that pane. Only the focused
   pane has the live address and filter boxes; the others show their path and filter text (click to edit there).
 - The top panes' tab strips share the title bar with the window controls. If the rightmost strip is too narrow,
-  it sits below the controls. The command bar, when shown, sits below the workspace in split view.
+  it sits below the controls. The command bar, when shown, sits below the panes in split view
+  (beside the sidebar, which keeps the full window height).
 - Layouts: **Single**, **Side by side** and **Four panes** (the layout button next to the tabs in a single-pane
   window, the View menu, or a pane's ⋯ menu). Switching keeps every tab: the focused
   pane comes first, panes beyond the new count hand their tabs to it, and new panes open a copy of the focused
